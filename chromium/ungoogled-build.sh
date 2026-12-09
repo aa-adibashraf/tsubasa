@@ -58,7 +58,10 @@ if ! $skip_tools; then
   ln -s "$mod" third_party/devtools-frontend/src/node_modules/esbuild
 
   step "gn bootstrap"
-  ./tools/gn/bootstrap/bootstrap.py -o out/Default/gn --skip-generate-buildfiles || fail "gn bootstrap"
+  # CXX set: since 159, gn's gen.py otherwise fetches a pinned clang with cipd (not in the
+  # source archive); the system clang++ builds gn just as well.
+  CXX=${CXX:-clang++} ./tools/gn/bootstrap/bootstrap.py -o out/Default/gn --skip-generate-buildfiles ||
+    fail "gn bootstrap"
   step "bindgen"
   ./tools/rust/build_bindgen.py --skip-test || fail "bindgen"
   step "crubit"

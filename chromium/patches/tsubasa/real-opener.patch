@@ -75,14 +75,14 @@ Index: src/chrome/browser/ui/navigator/browser_navigator.cc
  
  #include "chrome/browser/tsubasa/navigate_hook.h"
  
-@@ -1102,6 +1103,10 @@ base::WeakPtr<content::NavigationHandle>
-         group = params->browser->GetTabStripModel()->GetFocusedGroup();
+@@ -1152,6 +1153,10 @@ base::WeakPtr<content::NavigationHandle>
+           group = params->browser->GetTabStripModel()->GetFocusedGroup();
+         }
        }
-     }
-+    // Tsubasa: the page that really opened it (the tab strip names the active tab).
-+    if (params->source_contents) {
-+      tsubasa::SetRealOpener(tab_to_insert->GetContents(), params->source_contents);
-+    }
-     // The navigation should insert a new tab into the target Browser.
-     params->browser->GetTabStripModel()->AddTab(
-         std::move(tab_to_insert), params->tabstrip_index, params->transition,
++      // Tsubasa: the page that really opened it (the tab strip names the active tab).
++      if (params->source_contents) {
++        tsubasa::SetRealOpener(tab_to_insert->GetContents(), params->source_contents);
++      }
+       // The navigation should insert a new tab into the target Browser.
+       params->browser->GetTabStripModel()->AddTab(
+           std::move(tab_to_insert), params->tabstrip_index, params->transition,
