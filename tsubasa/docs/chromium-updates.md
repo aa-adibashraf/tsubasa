@@ -47,6 +47,18 @@ The build then found one more: `WindowOpenDisposition` values were renamed (`NEW
 `kNewForegroundTab`, `NEW_POPUP` → `kNewPopup`, `NEW_WINDOW` → `kNewWindow`), in lines that
 surface-export.patch and extension-windows.patch add. gn gen can't catch these: only compiling does.
 
+159 (2026-12-10), with no macOS pull request yet, so the macOS layer was bumped by hand: the
+`ungoogled-chromium` submodule to 159.0.8154.58-1, Rust nightly 2026-10-30 (the first with
+`RUST_REVISION` 96a18bf5), Crubit 6cdbd6b4 (its tarball's sha512 recomputed), the macOS patches
+applying as they were. Two build changes: gn's `gen.py` now fetches a pinned clang with `cipd`
+unless `CXX` is set (ungoogled-build.sh sets `CXX=clang++` for the bootstrap), and the prebuilt
+LLVM 23.1.0 doesn't know `-falloc-token-mode=typefunchashpointersplit`, so `flags.macos.gn` gets
+`use_alloc_token=false` until a newer LLVM is out. Tsubasa's patches needed three hand fixes:
+`HoverCardUpdateType` moved out of `TabSlotController` (no-hover-cards), the navigator's tab
+insertion is a level deeper (real-opener), and `windows_api.cc`'s includes changed
+(extension-windows). On a slow or flaky connection, GitHub clones of big repos can break
+mid-way: the submodule and bindgen were cloned from the 158 tree instead (same bindgen revision).
+
 Run long builds in a terminal window of their own (`rex run --focus=false -- ...`), not as an agent's
 background job, which can be stopped when memory runs short. ungoogled-build.sh caps Blink's binding
 generators (`PYTHON_CPU_COUNT=2`; uncapped, ~150 Python workers crashed WindowServer) and runs ninja
