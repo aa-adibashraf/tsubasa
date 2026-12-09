@@ -1,0 +1,132 @@
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -66,6 +66,10 @@
+ #include "chrome/browser/tsubasa/extension_popup.h"
+ #include "chrome/browser/tsubasa/permission_hook.h"
+ #include "chrome/browser/tsubasa/importer.h"
++#include "chrome/browser/ui/browser_tabrestore.h"
++#include "components/sessions/core/serialized_navigation_entry.h"
++#include "components/sessions/core/serialized_user_agent_override.h"
++#include "base/auto_reset.h"
+ #include "base/timer/timer.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "services/resource_coordinator/public/cpp/memory_instrumentation/memory_instrumentation.h"
+@@ -195,6 +199,7 @@ API_AVAILABLE(macos(14.0))
+ @property(copy) void (^renameDownload)(uint32_t download, NSString* name);
+ @property(copy) void (^openIn)(NSString* text, uint64_t partition);
+ @property(copy) void (^restoreIn)(NSString* url, uint64_t partition);
++@property(copy) void (^restoreAsleep)(NSString* url, NSString* title);
+ @property(copy) void (^reopen)(TsubasaTab tab, uint64_t partition);
+ @property(copy) void (^clearPartition)(uint64_t partition);
+ @property(copy) void (^extension)(NSString* extensionId, uint32_t action);
+@@ -267,6 +272,13 @@ API_AVAILABLE(macos(14.0))
+     self.open(text, tab);
+   }
+ }
++- (void)tsubasaRestoreURL:(NSString*)url title:(NSString*)title partition:(uint64_t)partition asleep:(BOOL)asleep {
++  if (asleep && !partition && self.restoreAsleep) {
++    self.restoreAsleep(url, title);
++  } else {
++    [self tsubasaRestoreURL:url partition:partition];
++  }
++}
+ - (void)tsubasaRestoreURL:(NSString*)url partition:(uint64_t)partition {
+   if (self.restoreIn) {
+     self.restoreIn(url, partition);
+@@ -473,6 +485,28 @@ NSMutableArray<NSWindow*>* PageWindows()
+   return windows;
+ }
+ 
++// An asleep page back the way Chrome's session restore brings background tabs back: its address
++// and title, no page process, nothing loaded until it's woken.
++// True while RestoreAsleepTab adds a tab: Chrome shows its view before the tab knows its window
++// (Owns() can't tell it's Tsubasa's yet), and showing it would load it.
++bool g_restoring_asleep = false;
++
++void RestoreAsleepTab(BrowserWindowInterface* browser, const GURL& url, NSString* title) {
++  base::AutoReset<bool> restoring(&g_restoring_asleep, true);
++  sessions::SerializedNavigationEntry entry;
++  entry.set_index(0);
++  entry.set_virtual_url(url);
++  entry.set_original_request_url(url);
++  entry.set_title(base::SysNSStringToUTF16(title ?: @""));
++  entry.set_transition_type(ui::PAGE_TRANSITION_RELOAD);
++  entry.set_timestamp(base::Time::Now());
++  chrome::AddRestoredTab(browser, base::span_from_ref(entry), /*tab_index=*/-1, /*selected_navigation=*/0,
++                         /*extension_app_id=*/std::string(), /*group=*/std::nullopt, /*select=*/false,
++                         /*pin=*/false, base::TimeTicks(), base::Time(), /*storage_namespace=*/nullptr,
++                         sessions::SerializedUserAgentOverride(), /*extra_data=*/{},
++                         /*from_session_restore=*/false, /*is_active_browser=*/std::nullopt);
++}
++
+ // Tsubasa's UI is libtsubasa_mac.dylib (tsubasa/host/build.sh), loaded at run time so
+ // UI changes never need a Chromium rebuild. Its controller class is reached by
+ // name: nothing here links against it.
+@@ -2118,8 +2152,8 @@ void PageHost::StartBrowserStrip() {
+     // Tsubasa wakes its pages itself (the activate block above): Chrome's own load-when-shown
+     // would wake every asleep page whose window comes back from behind another app.
+     content::SetTsubasaHoldReload([](content::WebContents* contents) {
+-      return g_page_host && g_page_host->browser_strip_ &&
+-             g_page_host->browser_strip_->Owns(contents);
++      return g_restoring_asleep || (g_page_host && g_page_host->browser_strip_ &&
++                                    g_page_host->browser_strip_->Owns(contents));
+     });
+     BrowserWindowInterface* browser = CreateBrowserWindow(
+         BrowserWindowCreateParams(profile_.get(), /*from_user_gesture=*/true));
+@@ -2455,6 +2489,27 @@ void PageHost::StartBrowserStrip() {
+       }
+       return false;
+     };
++    // An asleep page coming back (launch): the way Chrome's session restore brings background tabs
++    // back, with the page's address and title and no page process; it loads when Tsubasa wakes
++    // it (SetTsubasaHoldReload keeps showing it from loading it). Pages with their space's own
++    // logins come back the usual way (their storage is chosen as they load).
++    delegate.restoreAsleep = ^(NSString* url, NSString* title) {
++      const GURL gurl(base::SysNSStringToUTF8(url));
++      if (!gurl.is_valid()) {
++        return;
++      }
++      // Not now: at launch this runs from PostProfileInit, and a restored tab then initialises the
++      // session navigation driver before Chrome sets its own (a DCHECK in
++      // ContentSerializedNavigationDriver::SetInstance, as for sleepTab). Once the loop runs, in
++      // order.
++      NSString* saved_title = [title copy];
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce(^{
++        if (!g_page_host || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->browser_) {
++          return;
++        }
++        RestoreAsleepTab(g_page_host->browser_strip_->browser_, gurl, saved_title);
++      }));
++    };
+     delegate.restoreIn = ^(NSString* url, uint64_t partition) {
+       g_next_partition = partition;
+       chrome::AddTabAt(browser_window, GURL(base::SysNSStringToUTF8(url)), -1, /*foreground=*/false);
+@@ -2615,7 +2670,10 @@ void PageHost::StartBrowserStrip() {
+             if (!contents) {
+               return;
+             }
+-            if (HasCommitted(contents)) {
++            if (contents->GetController().NeedsReload() && !contents->IsLoading()) {
++              // Already unloaded (brought back asleep, or discarded before): nothing to free, and a
++              // discard would swap in a fresh page that loads as its view is shown.
++            } else if (HasCommitted(contents)) {
+               DiscardTab(contents);
+             } else if (contents->IsLoading()) {
+               SleepWhenCommitted::Start(contents);
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -68,6 +68,10 @@ typedef uint64_t TsubasaTab;
+ // every page uses the shared one.
+ - (void)tsubasaOpenText:(NSString*)text intoTab:(TsubasaTab)tab partition:(uint64_t)partition;
+ - (void)tsubasaRestoreURL:(NSString*)url partition:(uint64_t)partition;
++// A saved page coming back; `asleep`: as a tab that knows its address and title but has no page
++// process and loads nothing until Tsubasa wakes it (Chrome's own restore does this), so hundreds of
++// saved pages cost almost nothing at launch.
++- (void)tsubasaRestoreURL:(NSString*)url title:(NSString*)title partition:(uint64_t)partition asleep:(BOOL)asleep;
+ // Load the tab's page again with `partition`'s storage: same tab, a fresh page
+ // at its address. Report the storage with -setTab:partition: when it has it.
+ - (void)tsubasaReopenTab:(TsubasaTab)tab partition:(uint64_t)partition;

@@ -1,0 +1,135 @@
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -32,6 +32,7 @@
+ #include "ui/views/controls/webview/webview.h"
+ #include "ui/views/view.h"
+ #include "ui/views/widget/widget.h"
++#include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+@@ -1587,6 +1588,7 @@ class TsubasaSuggester : public Autocomp
+     AutocompleteInput input(base::SysNSStringToUTF16(text), metrics::OmniboxEventProto::OTHER,
+                             ChromeAutocompleteSchemeClassifier(profile_));
+     autocomplete_->Start(input);
++    LoadSites();
+   }
+ 
+   // The History scope: pages matching `text` (empty: all) visited before
+@@ -1638,6 +1640,7 @@ class TsubasaSuggester : public Autocomp
+       };
+       [search ? searches : pages addObject:item];
+     }
++    AddContaining(pages);
+     if (getenv("TSUBASA_TEST_QUERY")) {
+       LOG(WARNING) << "tsubasa: suggestions for \"" << base::SysNSStringToUTF8(query_) << "\": " << pages.count
+                    << " pages, " << searches.count << " searches"
+@@ -1698,6 +1701,106 @@ class TsubasaSuggester : public Autocomp
+     }
+   }
+ 
++  // Chrome's history matches the starts of words only ("chat" finds chatgpt.com, "gpt" doesn't):
++  // the sites visited lately whose address or title has the text anywhere in it come after its
++  // answers, the most visited page of each site.
++  void LoadSites() {
++    if (sites_loading_ || (!sites_.empty() && base::TimeTicks::Now() - sites_at_ < base::Seconds(30))) {
++      return;
++    }
++    history::HistoryService* history =
++        HistoryServiceFactory::GetForProfile(profile_, ServiceAccessType::EXPLICIT_ACCESS);
++    if (!history) {
++      return;
++    }
++    sites_loading_ = true;
++    history::QueryOptions options;
++    options.max_count = 1500;
++    options.duplicate_policy = history::QueryOptions::REMOVE_ALL_DUPLICATES;
++    history->QueryHistory(u"", options, base::BindOnce(&TsubasaSuggester::OnSites, weak_factory_.GetWeakPtr()),
++                          &sites_tracker_);
++  }
++
++  void OnSites(history::QueryResults results) {
++    sites_loading_ = false;
++    sites_at_ = base::TimeTicks::Now();
++    sites_.clear();
++    for (const history::URLResult& r : results) {
++      if (r.url().SchemeIsHTTPOrHTTPS()) {
++        sites_.push_back({base::ToLowerASCII(r.title()), r.title(), r.url(), r.visit_count()});
++      }
++    }
++    // Typed while they loaded: the answer again, with them.
++    if (query_.length) {
++      OnResultChanged(autocomplete_.get(), false);
++    }
++  }
++
++  void AddContaining(NSMutableArray* pages) {
++    std::u16string q;
++    base::TrimWhitespace(base::ToLowerASCII(base::SysNSStringToUTF16(query_)), base::TRIM_ALL, &q);
++    if (q.size() < 2 || q.find(u' ') != std::u16string::npos || sites_.empty()) {
++      return;
++    }
++    NSMutableSet* have = [NSMutableSet set];
++    NSMutableSet* hosts = [NSMutableSet set];
++    for (NSDictionary* p in pages) {
++      [have addObject:p[@"url"]];
++      const GURL u(base::SysNSStringToUTF8(p[@"url"]));
++      if (u.is_valid()) {
++        [hosts addObject:base::SysUTF8ToNSString(u.host())];
++      }
++    }
++    // The best page of each site that has the text in its host (or, failing that, in a title).
++    std::map<std::string, const Site*> best;
++    std::vector<std::string> order;
++    for (const Site& s : sites_) {
++      std::string host(s.url.host());
++      if (base::StartsWith(host, "www.")) {
++        host = host.substr(4);
++      }
++      const bool in_host = base::UTF8ToUTF16(host).find(q) != std::u16string::npos;
++      if (!in_host && s.lower.find(q) == std::u16string::npos) {
++        continue;
++      }
++      const std::string key = in_host ? host : s.url.spec();
++      auto it = best.find(key);
++      if (it == best.end()) {
++        best[key] = &s;
++        order.push_back(key);
++      } else if (s.visits > it->second->visits) {
++        it->second = &s;
++      }
++    }
++    // Sites by visits, then single pages.
++    std::stable_sort(order.begin(), order.end(), [&](const std::string& a, const std::string& b) {
++      return best[a]->visits > best[b]->visits;
++    });
++    int added = 0;
++    for (const std::string& key : order) {
++      const Site* s = best[key];
++      NSString* url = base::SysUTF8ToNSString(s->url.spec());
++      if ([have containsObject:url] || ([hosts containsObject:base::SysUTF8ToNSString(s->url.host())] && key.find('/') == std::string::npos)) {
++        continue;
++      }
++      [pages addObject:@{@"title" : base::SysUTF16ToNSString(s->title), @"url" : url, @"search" : @NO}];
++      if (++added == 4) {
++        break;
++      }
++    }
++  }
++
++  struct Site {
++    std::u16string lower;
++    std::u16string title;
++    GURL url;
++    int visits;
++  };
++  std::vector<Site> sites_;
++  base::TimeTicks sites_at_;
++  bool sites_loading_ = false;
++  base::CancelableTaskTracker sites_tracker_;
++
+   raw_ptr<Profile> profile_;
+   __weak id controller_;
+   NSString* query_ = @"";

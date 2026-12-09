@@ -1,0 +1,18 @@
+// Copyright 2026 Adib Ashraf
+// You can use, redistribute, and/or modify this source code under
+// the terms of the GPL-3.0 license that can be found in the LICENSE file.
+
+CANVAS_DIMENSIONS, 56,
+FILL_RULE_NONZERO,
+MOVE_TO, 7.98f, 43.86f,
+CUBIC_TO, 13.89f, 29.2f, 27.02f, 14.98f, 46.92f, 8.2f,
+CUBIC_TO, 40.14f, 21.11f, 26.14f, 32.48f, 10.39f, 44.95f,
+CLOSE,
+MOVE_TO, 13.89f, 44.95f,
+CUBIC_TO, 22.64f, 34.23f, 33.58f, 26.8f, 48.02f, 23.95f,
+CUBIC_TO, 40.8f, 32.48f, 29.2f, 39.27f, 15.64f, 46.27f,
+CLOSE,
+MOVE_TO, 19.8f, 46.7f,
+CUBIC_TO, 28.55f, 41.23f, 37.95f, 38.39f, 47.36f, 38.17f,
+CUBIC_TO, 40.58f, 43.86f, 31.61f, 46.92f, 21.33f, 47.8f,
+CLOSE

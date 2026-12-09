@@ -1,0 +1,30 @@
+Index: src/chrome/browser/tsubasa/extension_popup.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/extension_popup.mm
++++ src/chrome/browser/tsubasa/extension_popup.mm
+@@ -3,6 +3,8 @@
+ 
+ #include "chrome/browser/tsubasa/extension_popup.h"
+ 
++#import <AppKit/AppKit.h>
++
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
+@@ -103,6 +105,16 @@ bool ExtensionPopup::HandleKeyboardEvent
+     CloseCurrent();
+     return true;
+   }
++  // A ⌘ key the page didn't take (⌘V, ⌘C, ⌘X, ⌘A, ⌘Z…) goes to the main menu, as Chrome's own popups
++  // pass it on (UnhandledKeyboardEventHandler): its Edit items act on the popup's focused field.
++  // Without this, pasting (and the other editing keys) did nothing in a popup's text fields.
++  if (event.skip_if_unhandled) {
++    return false;
++  }
++  NSEvent* ns_event = event.os_event.Get();
++  if (ns_event && ns_event.type == NSEventTypeKeyDown && (ns_event.modifierFlags & NSEventModifierFlagCommand)) {
++    return [NSApp.mainMenu performKeyEquivalent:ns_event];
++  }
+   return false;
+ }
+ 

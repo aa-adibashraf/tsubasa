@@ -1,0 +1,594 @@
+// Copyright 2026 The Tsubasa Authors
+// Use of this source code is governed by a GPL-3.0 license.
+//
+// The parts of Tsubasa's window (internal to libtsubasa_mac): the strip (wallpaper,
+// folders, shadows, page columns, the focus ring, grips), the tab bar with its
+// popovers, and the command panel. The controller (tsubasa_window.mm) owns the
+// core and calls these once lists change (rebuild) and once a frame while
+// something moves (place).
+
+#ifndef TSUBASA_VIEWS_H_
+#define TSUBASA_VIEWS_H_
+
+#import "tsubasa_style.h"
+
+#import <IOSurface/IOSurface.h>
+
+#include <vector>
+
+NS_ASSUME_NONNULL_BEGIN
+
+// What the parts need from the controller.
+@protocol TsubasaViewsHost <NSObject>
+// Gives the keyboard back to the focused page (after a popover or panel had it).
+- (void)focusPageBeforeKey;
+// The person names a page (its menu's Rename, a double-click in the tab bar): edited in place.
+- (void)renameTab:(TsubasaTab)tab;
+// Opens text (an address) in an existing page.
+- (void)openText:(NSString*)text inTab:(TsubasaTab)tab;
+// Find in page (the grip's find bar): a search (`next`: the next or previous match of the same
+// text), and closing it.
+- (void)findInTab:(TsubasaTab)tab text:(NSString*)text forward:(BOOL)forward next:(BOOL)next;
+// Separate logins: deletes a space's own cookies, logins and site data.
+- (void)clearPartition:(uint64_t)partition;
+- (void)stopFinding;
+// Where the click that opened a link was, in the root view (a small rect around it), if one was
+// on a page in the last few seconds; NSZeroRect otherwise. Peek grows out of it and shrinks back.
+- (NSRect)peekOrigin;
+@property(readonly) TsubasaCore* core;
+@property(readonly) NSWindow* window;
+// Something changed in the core: run the display link.
+- (void)wake;
+// Something outside the core changed what the chrome shows (a tab's short title): lists again.
+- (void)relist;
+- (nullable NSImage*)faviconForTab:(TsubasaTab)tab;
+// A site's icon by its address (⌘T's pinned sites): cached, or nil now and `done` when the browser
+// has it (never called if it has none).
+- (nullable NSImage*)iconForSite:(NSString*)url done:(void (^)(NSImage* _Nullable image))done;
+// ⌘L's site card (the browser's answers; nil when it has none).
+- (nullable NSDictionary<NSString*, id>*)siteInfoForTab:(TsubasaTab)tab;
+- (void)site:(TsubasaTab)tab zoom:(int)step;
+- (void)site:(TsubasaTab)tab permission:(NSString*)key setting:(int)setting;
+// Page pictures (cached; `refresh` asks for a new one). The block runs when
+// one arrives (maybe at once).
+- (nullable NSImage*)snapshotForTab:(TsubasaTab)tab;
+- (void)refreshSnapshotOfTab:(TsubasaTab)tab done:(nullable void (^)(NSImage* _Nullable image))done;
+// An asleep page's last picture (taken as it went to sleep; nil: none).
+- (nullable NSImage*)sleepPictureForTab:(TsubasaTab)tab;
+// The browser's downloads and extensions (see tsubasa_window.h for the keys).
+@property(readonly) NSArray<NSDictionary<NSString*, id>*>* downloads;
+@property(readonly) NSArray<NSDictionary<NSString*, id>*>* extensions;
+- (void)download:(uint32_t)download action:(uint32_t)action;
+- (void)extension:(NSString*)extensionId action:(uint32_t)action;
+// The extension popup's popover closed (a click elsewhere): the browser lets the popup go.
+- (void)extensionPopupClosed;
+// The player: pages playing something, the newest first (setTab:media:'s keys and "tab"), and
+// its buttons (TsubasaWindowDelegate's tsubasaMedia:action:).
+@property(readonly) NSArray<NSDictionary<NSString*, id>*>* media;
+- (void)media:(TsubasaTab)tab action:(uint32_t)action;
+- (void)media:(TsubasaTab)tab volume:(double)volume;
+// Apple Passwords: where it stands (setApplePasswords:; nil when the browser says nothing), and
+// TsubasaWindowDelegate's tsubasaApplePasswords: (0 again, 1 set up, 2 fill on the focused page).
+@property(readonly, nullable) NSDictionary<NSString*, id>* applePasswords;
+- (void)applePasswords:(uint32_t)action;
+// The browser's search engines (TsubasaWindowDelegate's tsubasaSearchEngines; nil: it can't say),
+// and choosing one.
+@property(readonly, nullable) NSDictionary<NSString*, id>* searchEngines;
+// Importing from other browsers (TsubasaWindowDelegate's tsubasaImportSources: and
+// tsubasaImportFrom:…): the sources found, and importing one. `spaces`: Arc's spaces and pinned
+// tabs (Tsubasa makes those). `done` gets a sentence saying what came in.
+- (void)importSources:(void (^)(NSArray<NSDictionary<NSString*, id>*>* sources))done;
+// The agent at work (tsubasa_agent.mm): nil when there's none; @"title" (its page), @"busy" (a
+// command running), @"needs" (a handoff's words), @"tab" (its page). The bar shows it.
+@property(readonly, nullable) NSDictionary<NSString*, id>* agentState;
+- (void)setAgentState:(nullable NSDictionary<NSString*, id>*)state;
+// The agent's page in front: its space, the page focused.
+- (void)showAgentPage;
+- (void)agentPointer:(NSPoint)point tab:(TsubasaTab)tab click:(BOOL)click;
+// The person's pages agents may use (shared from a page's menu); a violet rim marks them.
+- (BOOL)tabSharedWithAgents:(TsubasaTab)tab;
+- (void)shareTab:(TsubasaTab)tab withAgents:(BOOL)share;
+// "Watch this page…": the agent chat with the page in it and "Tell me when " typed.
+- (void)watchTab:(TsubasaTab)tab;
+@property(readonly) NSSet<NSNumber*>* agentSharedTabs;
+// The person's pages the agent chat runs on (0: none now): rimmed meanwhile.
+- (void)setAgentTaskTab:(TsubasaTab)tab;
+// The page an agent is on now (its ring, inner glow and named pointer); 0: none.
+- (TsubasaTab)agentInUseTab;
+// The agent chat changed what its capsule (in the bar) shows.
+- (void)agentChatChanged;
+// Page watches changed (the bar's dots on watched pages).
+- (void)watchesChanged;
+// Boosts changed (a page's wand in its grip, Settings › Boosts).
+- (void)boostsChanged;
+// A short word in a page's grip about a boost.
+- (void)boostToast:(NSString*)text symbol:(NSString*)symbol tab:(TsubasaTab)tab;
+// The agent chat about a page, with `text` in its field (`send`: asked at once).
+- (void)boostWithAgent:(TsubasaTab)tab text:(NSString*)text send:(BOOL)send;
+// Where the bar's agent capsule is (window coordinates); NSZeroRect when it has none.
+- (NSRect)agentCapsuleWindowFrame;
+// An agent asks for the page the person is looking at (Settings: ask each time): a card on it;
+// `done` gets YES when they allow it.
+- (void)agentAsksForTab:(TsubasaTab)tab why:(NSString*)why done:(void (^)(BOOL allowed))done;
+// Asks the person to take over a page (a login, a code, a payment); `done` gets 1 (done) or 0 (stop).
+- (void)agentHandoff:(NSString*)message tab:(TsubasaTab)tab done:(void (^)(uint32_t answer))done;
+// Translates a page into the person's language (or shows its original); whether it's translated.
+- (void)translateTab:(TsubasaTab)tab original:(BOOL)original;
+- (BOOL)tabTranslated:(TsubasaTab)tab;
+- (void)importFrom:(NSDictionary<NSString*, id>*)source
+         bookmarks:(BOOL)bookmarks
+           history:(BOOL)history
+            spaces:(BOOL)spaces
+              done:(void (^)(NSString* summary))done;
+// Developer tools (TsubasaWindowDelegate's tsubasaDeveloper:action:), and a page's settings as
+// the browser last said (setTab:developer:; nil: none yet), and whether its DevTools is open.
+- (void)developer:(TsubasaTab)tab action:(uint32_t)action;
+- (nullable NSDictionary<NSString*, id>*)developerStateForTab:(TsubasaTab)tab;
+// The shield on a page, as the browser last said (setTab:shield:): @"blocked", @"on"; nil: none.
+- (nullable NSDictionary<NSString*, id>*)shieldStateForTab:(TsubasaTab)tab;
+// Turns the shield off (or back on) for the site of a page, and reloads it.
+- (void)toggleShieldForTab:(TsubasaTab)tab;
+// Picture in picture for a page: 0 it plays no video, 1 on (its video floats when you leave the
+// page), 2 turned off for this page. Toggling says so in its grip.
+- (int)pipStateForTab:(TsubasaTab)tab;
+- (void)togglePipForTab:(TsubasaTab)tab;
+- (BOOL)devToolsOpenForTab:(TsubasaTab)tab;
+// The drawer's width was dragged (points) or reset (-1): the next DevTools opens at it.
+- (void)devToolsWidthChosen:(CGFloat)width;
+- (void)setSearchEngine:(NSUInteger)index;
+// Views owned by the controller that parts open.
+- (void)showSettings:(int)tab;  // 0 this space, 1 layout, 2 behaviour, 3 passwords, 4 boosts
+- (void)showSpaceTheme;  // the space button's theme popover
+// The theme popover is changing the space's look: `live` while a drag goes on (the wallpaper follows
+// each change at once, without its cross-fade).
+- (void)themeEditing:(BOOL)live;
+// A permission card's answer (0 block, 1 allow, 2 allow this time, 3 closed).
+- (void)permissionForTab:(TsubasaTab)tab answer:(uint32_t)answer;
+- (void)closeOverlays;
+// The page's own view moves into a float (Peek, the mini window) and back.
+- (nullable NSView*)columnOf:(TsubasaTab)tab;
+- (void)returnColumn:(TsubasaTab)tab;
+// Activate a tab in the browser without moving the strip's focus (a float).
+- (void)activateBrowserTab:(TsubasaTab)tab;
+// The same without waking an asleep page (the keyboard only comes back to it).
+- (void)activateBrowserTabKeepingAsleep:(TsubasaTab)tab;
+// A key in the mini window (its page's shortcuts act on it). YES when Tsubasa took it.
+- (BOOL)handleMiniKey:(NSEvent*)event;
+@end
+
+// Space icons: the catalogue's symbol for an index (tsubasa_theme.mm).
+NSString* TsubasaSpaceSymbol(uint32_t icon);
+// The space's theme popover contents (Arc-like), and the icon picker.
+// `fresh`: a space just made (its name selected, a Done button calling onDone).
+// `onPicking`: the system's open panel is up (YES) or gone (NO): the popover stays open meanwhile.
+NSView* TsubasaThemePopoverView(id<TsubasaViewsHost> host, uint32_t space, const TsubasaLook& look, BOOL fresh,
+                                void (^onIcon)(void), void (^_Nullable onDone)(void),
+                                void (^_Nullable onPicking)(BOOL picking));
+NSView* TsubasaIconPickerView(id<TsubasaViewsHost> host, uint32_t space, void (^done)(void));
+
+// A page's right-click menu (pin, sleep, width, move to space, folder, archive, close).
+NSMenu* TsubasaPageMenu(id<TsubasaViewsHost> host, TsubasaTab tab);
+// Several pages at once (picked in the tab bar): 0 into a new folder, 1 sleep, 2 archive, 3 close,
+// 4 move to `space`, 5 pin or unpin. Tabs in strip order.
+void TsubasaPagesDo(id<TsubasaViewsHost> host, NSArray<NSNumber*>* tabs, int what, uint32_t space);
+// The other spaces, a click picking one.
+NSMenu* TsubasaSpacesMenu(id<TsubasaViewsHost> host, void (^pick)(uint32_t space));
+NSMenu* TsubasaPagesMenu(id<TsubasaViewsHost> host, NSArray<NSNumber*>* tabs, void (^_Nullable done)(void));
+// A folder's menu (its label in the tab bar, its spine): rename, fold.
+NSMenu* TsubasaFolderMenu(id<TsubasaViewsHost> host, TsubasaId folder, NSView* _Nullable anchor);
+// Asks for a folder's name: a popover by `anchor`, else a sheet on the window.
+void TsubasaRenameFolder(id<TsubasaViewsHost> host, TsubasaId folder, NSView* _Nullable anchor);
+// Apple's Passwords app, opened (or brought forward).
+void TsubasaOpenPasswordsApp(void);
+// The tab bar's own (bar position, layout, settings).
+NSMenu* TsubasaBandMenu(id<TsubasaViewsHost> host);
+// Apple Intelligence can name downloads on this Mac (macOS 26+, on, the model there).
+BOOL TsubasaCanNameDownloads(void);
+// Deleting a space: a sheet asking where its pages go (another space, or closed) and, for a space
+// with its own logins, whether they go too.
+void TsubasaDeleteSpace(id<TsubasaViewsHost> host, uint32_t space);
+// The spaces to move a page to (the current one ticked), and a new one.
+NSMenu* TsubasaMoveMenu(id<TsubasaViewsHost> host, TsubasaTab tab, uint32_t space);
+// A page's Developer menu (the grip's </> button, the page menu's Developer submenu).
+NSMenu* TsubasaDeveloperMenu(id<TsubasaViewsHost> host, TsubasaTab tab);
+// A page's Boosts menu (the grip's wand, the page menu's Boosts submenu): tsubasa_boosts.mm.
+NSMenu* TsubasaBoostsMenu(id<TsubasaViewsHost> host, TsubasaTab tab, NSString* _Nullable url);
+// Developer mode's colour (the pane's seam, the grip's mark, the tab bar's ring).
+NSColor* TsubasaDeveloperColor(void);
+
+// A snapshot of the core's lists, read when they change.
+struct TsubasaLists {
+  TsubasaLook look{};
+  // The current space, strip order. Its strings are valid only until the next
+  // tsubasa_core_pages call (the next frame): copy what you keep.
+  std::vector<TsubasaPageInfo> pages;
+  std::vector<TsubasaFoldInfo> folds;
+  std::vector<TsubasaSpaceInfo> spaces;
+  uint32_t memoryMb = 0;
+};
+
+// The strip: everything between the wallpaper and the tab bar.
+@interface TsubasaStrip : NSObject
+- (instancetype)initWithRoot:(NSView*)root host:(id<TsubasaViewsHost>)host;
+// Views in the root, bottom to top; the controller adds the bar and panel above.
+@property(readonly) NSView* wallpaperView;
+@property(readonly) NSView* topView;  // the grips: the strip's top-most view
+- (void)addTab:(TsubasaTab)tab view:(NSView*)view;
+// The next change of pages is another space's: push it in (1 from the right, -1 from the left).
+- (void)pushSpace:(int)direction;
+// Overview: the space's whole strip zoomed out to fit (live pages, not pictures); hover lifts a
+// page, a click goes there, Esc or a click outside closes it.
+@property(readonly) BOOL overviewShown;
+- (void)setOverview:(BOOL)on look:(const TsubasaLook&)look;
+- (void)removeTab:(TsubasaTab)tab;
+- (nullable NSView*)columnOf:(TsubasaTab)tab;
+// The link under the pointer in a page (empty: none): shown at the bottom left inside its frame.
+- (void)showLink:(NSString*)url forTab:(TsubasaTab)tab;
+// A column a float took, back in the strip.
+- (void)returnColumn:(TsubasaTab)tab;
+// The tab whose column holds `view` (0: none).
+- (TsubasaTab)tabOwning:(NSView*)view;
+// Find in page in a page's grip: opens its find bar (focused, with `text`); NO if the page has no
+// grip showing. The result ("3 of 12") as the browser reports it; the text while it's open.
+- (BOOL)beginFindIn:(TsubasaTab)tab text:(NSString*)text;
+// A site's permission request: a card growing out of the page's grip (answers go to the host's
+// permissionForTab:answer:), and closing it.
+- (void)showPrompt:(NSDictionary*)prompt forTab:(TsubasaTab)tab ui:(CGFloat)ui;
+// An agent's pointer in a page (page DIPs): it glides there; `click`, a ripple where it pressed.
+- (void)agentPointer:(NSPoint)point forTab:(TsubasaTab)tab click:(BOOL)click;
+// An agent asks the person to take over a page: a card under its grip (Stop agent, Done).
+- (void)showHandoff:(NSString*)message site:(NSString*)site forTab:(TsubasaTab)tab ui:(CGFloat)ui done:(void (^)(uint32_t answer))done;
+// The same card with a prompt of its own (an agent asking for a page).
+- (void)showHandoff:(nullable NSString*)message
+               site:(nullable NSString*)site
+             forTab:(TsubasaTab)tab
+                 ui:(CGFloat)ui
+             prompt:(nullable NSDictionary*)prompt
+               done:(void (^)(uint32_t answer))done;
+- (void)closePromptForTab:(TsubasaTab)tab;
+- (void)endFindIn:(TsubasaTab)tab;
+// A short word in a page's grip (it widens into a toast and settles back); NO if it has none showing.
+- (BOOL)toastIn:(TsubasaTab)tab text:(NSString*)text symbol:(NSString*)symbol;
+- (void)setFindResultIn:(TsubasaTab)tab ordinal:(int)ordinal count:(int)count;
+- (nullable NSString*)findTextIn:(TsubasaTab)tab;
+- (void)rebuild:(const TsubasaLists&)lists;
+// A page's DevTools frontend: its pane slides out from behind the page as the strip makes room
+// (nil: it slides back and goes).
+- (void)setDevTools:(nullable NSView*)view forTab:(TsubasaTab)tab;
+// A page moved to another space before its column had a size: the size of `other`'s (its opener).
+- (void)sizeTab:(TsubasaTab)tab like:(TsubasaTab)other;
+// The page's DevTools is picking an element: its Inspect button lit.
+- (void)setInspecting:(BOOL)on forTab:(TsubasaTab)tab;
+// Positions this frame (rects and alpha only; names come from rebuild).
+- (void)place:(const TsubasaPageInfo*)pages
+        count:(uint32_t)count
+        folds:(const TsubasaFoldInfo*)folds
+    foldCount:(uint32_t)foldCount
+         ring:(const TsubasaRect* _Nullable)ring
+         look:(const TsubasaLook&)look;
+// A wallpaper as the controller prepared it.
+struct TsubasaWallpaper {
+  id contents = nil;  // an IOSurface (colour) or an alpha-only CGImage (mask)
+  BOOL mask = NO;     // two-tone: ink through `contents` over paper
+  NSColor* paper = nil;
+  NSColor* ink = nil;
+  BOOL nearest = NO;  // dither cells: scale up sharp
+  CGRect crop = CGRectMake(0, 0, 1, 1);
+  float grain = 0;    // drawn over it at full sharpness (0: none)
+};
+- (void)setWallpaper:(const TsubasaWallpaper&)wallpaper animated:(BOOL)animated;
+// The window's size changed: the grain's tiles cover it again.
+- (void)layoutGrain;
+@end
+
+// The bar's right group: what it shows, by the person's choice (Settings › General, or a right-click
+// on the group). Items: "pins", "extensions", "downloads", "memory", "search", "searchWords",
+// "layout"; TsubasaBarItems pairs each with its name.
+BOOL TsubasaBarShows(NSString* item);
+void TsubasaBarSetShows(NSString* item, BOOL shows);
+NSArray<NSArray<NSString*>*>* TsubasaBarItems(void);
+NSMenu* TsubasaBarItemsMenu(void);
+
+// The tab bar: a band at the bottom (or top) with three glass groups.
+@interface TsubasaBar : NSObject
+// 2 downloads, 3 extensions, 4 spaces, 5 memory (kTsubasaCmdShow's ids).
+- (void)showPopover:(int)which;
+// Hover previews: the dock item under the pointer, and where it is (root coordinates).
+@property(copy, nullable) void (^onItemHover)(TsubasaTab tab, NSRect rootRect, BOOL hovered);
+// Where a page's dock item and the space button are, in window coordinates (tests).
+- (NSRect)windowFrameOfFolderLabel:(TsubasaId)folder;
+- (NSRect)windowFrameOfDockItem:(TsubasaTab)tab;
+- (NSRect)windowFrameOfSpaceButton;
+// The player's pill (NSZeroRect when nothing plays).
+- (NSRect)windowFrameOfPlayer;
+- (NSRect)windowFrameOfPlayerCard;  // NSZeroRect when it isn't out
+// The agent's capsule, left of the right group (NSZeroRect when there's none).
+- (NSRect)windowFrameOfAgentCapsule;
+// An extension's own popup (the browser's page) in a popover under its button.
+- (void)showExtensionPopup:(NSView*)view size:(NSSize)size extension:(NSString*)extensionId;
+- (void)setExtensionPopupSize:(NSSize)size;
+- (void)closeExtensionPopup;  // the browser closed it
+- (NSRect)windowFrameOfExtensionPopup;  // its window's screen frame (tests); NSZeroRect when none
+- (void)dismissExtensionPopupForTest;  // as a click elsewhere does
+// A new download: the file's icon flies from `from` (root coordinates) along an arc into the
+// downloads button, which bumps as it lands.
+- (void)flyDownload:(NSString*)name from:(NSPoint)from;
+- (instancetype)initWithRoot:(NSView*)root host:(id<TsubasaViewsHost>)host;
+@property(readonly) NSView* view;
+- (void)rebuild:(const TsubasaLists&)lists;
+- (void)layoutIn:(NSRect)bounds look:(const TsubasaLook&)look;
+- (void)closePopover;
+@property(readonly) BOOL popoverShown;
+// A popover meant to show didn't: an empty space's ⌘T needn't wait for it.
+- (void)releasePanelHold;
+// Hides the window's own buttons (again, after AppKit or Chrome laid out its title bar).
+- (void)hideWindowButtons;
+// Renames a page in place in the tab bar (focusing it first).
+- (void)beginRenameTab:(TsubasaTab)tab;
+@property(readonly) BOOL renaming;
+// Lets go of pages picked with ⌘/⇧-click (esc); NO if none were.
+- (BOOL)clearPicked;
+@end
+
+// The command panel (⌘T, ⌘L): scrim, blur, and a glass panel with a real
+// text field.
+@interface TsubasaPanel : NSObject <NSTextFieldDelegate>
+- (instancetype)initWithRoot:(NSView*)root host:(id<TsubasaViewsHost>)host;
+@property(readonly) BOOL shown;
+@property(readonly) NSTextField* field;
+// Where it shows: Tsubasa's window, or (anywhere) a window of its own over another app, without
+// the window's blur and dimming. While hidden.
+@property(readonly, weak) NSView* root;
+- (void)moveToRoot:(NSView*)root anywhere:(BOOL)anywhere;
+- (void)show:(const TsubasaLook&)look;
+- (void)hide;
+// The query, scope, selection and rows changed (or the favicons).
+- (void)reload:(const TsubasaLook&)look;
+- (void)layoutIn:(NSRect)bounds;
+// The field is composing (marked text from an input method).
+- (BOOL)composing;
+// ⌘M: the preview's "Move to…" menu, under its button.
+- (void)showMoveMenu;
+- (BOOL)containsView:(NSView*)view;
+@end
+
+// Tsubasa's file picker (a page asked for a file): ⌘T-style, likely files and Spotlight search,
+// a Quick Look preview; ⌘↵ hands over to the system's open panel.
+@interface TsubasaFilePicker : NSObject <NSTextFieldDelegate>
+- (instancetype)initWithRoot:(NSView*)root host:(id<TsubasaViewsHost>)host;
+@property(readonly) BOOL shown;
+// `extensions`: what the page accepts (empty: anything). `done` runs once: the files, nil
+// (cancelled), or useSystem (the system's panel instead).
+- (void)pickWithExtensions:(NSArray<NSString*>*)extensions
+                  multiple:(BOOL)multiple
+                     title:(nullable NSString*)title
+                      done:(void (^)(NSArray<NSURL*>* _Nullable files, BOOL useSystem))done;
+- (void)cancel;
+- (void)useSystem;  // ⌘↵
+- (void)layoutIn:(NSRect)bounds;
+- (BOOL)containsView:(NSView*)view;
+@end
+
+// Everything above the strip that isn't the panel: the Peek card, the mini
+// window, the ⌃⇥ switcher and the dock's hover previews.
+@interface TsubasaOverlays : NSObject
+- (instancetype)initWithRoot:(NSView*)root host:(id<TsubasaViewsHost>)host;
+// Floating pages this frame (kTsubasaPagePeek / kTsubasaPageMini).
+- (void)placeFloats:(const TsubasaPageInfo*)pages count:(uint32_t)count look:(const TsubasaLook&)look;
+@property(readonly) BOOL peekShown;
+- (NSRect)peekCardNow;
+@property(readonly) BOOL switcherShown;
+- (BOOL)ownsWindow:(NSWindow*)window;  // the mini window
+@property(readonly) TsubasaTab miniTab;  // the mini window's page (0: none)
+@property(readonly, nullable) NSWindow* miniWindow;
+- (void)focusMini;           // the mini window takes the keyboard again (⌘L's panel closed)
+- (void)openMiniEarly;        // a link from another app: the window now, its page when it comes
+- (void)miniCopiedLink;      // its copy button shows a tick for a moment (⌘⇧C)
+// Find in the mini window's page: its header's title becomes a find bar (a field, "3 of 12", ↑ ↓, ×).
+@property(readonly) BOOL miniFinding;
+- (void)beginMiniFind:(NSString*)text;  // opens it (or focuses its field, its text selected)
+- (void)endMiniFind;                    // closes it; the keyboard goes back to the page
+- (void)setMiniFindOrdinal:(int)ordinal count:(int)count;
+- (void)switcherStep:(int)step look:(const TsubasaLook&)look;
+- (void)switcherCommit;  // ⌃ released
+- (void)switcherCancel;
+- (void)closePeek;  // closes the peeked page
+- (void)keepPeek;   // ⌘↵: the peeked page into the space shown
+- (void)miniPeek;   // ⌥↵: the peeked page into the mini window
+- (void)previewTab:(TsubasaTab)tab at:(NSRect)rootRect shown:(BOOL)shown look:(const TsubasaLook&)look;
+- (void)layoutIn:(NSRect)bounds;
+@end
+
+// The Settings window (⌘,).
+@interface TsubasaSettingsWindow : NSObject
+- (instancetype)initWithHost:(id<TsubasaViewsHost>)host;
+- (void)show:(int)tab;
+// The core's lists changed: show the current space and settings.
+- (void)reload;
+@end
+
+// Starts the shield (tsubasa_shield.mm): loads its lists from `dir` (the profile's Shield folder)
+// and fetches them when they're missing or a day old.
+void TsubasaStartShield(NSString* dir);
+
+// Starts Sparkle's updater when the app carries it (tsubasa_updates.mm); nothing in a dev build.
+void TsubasaStartUpdates(void);
+
+// Search from anywhere (tsubasa_anywhere.mm): the person's shortcut opens ⌘T over any app.
+// TsubasaStartAnywhere registers it (again when Settings changes it); `fired` runs on the main
+// thread. The shortcut as shown ("⌥ ⇧ Space"; empty: off), Settings' field to change it, and where
+// the panel's links open (the mini window unless set to the browser) are this Mac's defaults.
+void TsubasaStartAnywhere(void (^fired)(void));
+NSString* TsubasaAnywhereShortcut(void);
+NSView* TsubasaAnywhereShortcutField(void);
+BOOL TsubasaAnywhereOpensInBrowser(void);
+void TsubasaSetAnywhereOpensInBrowser(BOOL browser);
+// The screen with the pointer.
+NSScreen* TsubasaPointerScreen(void);
+// The window ⌘T shows in from anywhere: borderless and clear over the screen's visible frame,
+// key without making Tsubasa the active app. Its keys go to `onKey` first (YES: taken); `onResign`
+// when another window or app takes the keyboard.
+@interface TsubasaAnywhereWindow : NSPanel
+- (instancetype)initOnScreen:(nullable NSScreen*)screen;
+- (void)moveToScreen:(nullable NSScreen*)screen;
+@property(copy, nullable) BOOL (^onKey)(NSEvent* event);
+@property(copy, nullable) void (^onResign)(void);
+@end
+
+// Tab titles (tsubasa_titles.mm): what a tab in the bar shows for its page's title. Tidied: the
+// site's own name ("– Wikipedia", "GitHub -") and unread counts ("(3)") come off. With `ai`, one
+// still longer than `longerThan` characters gets a short name from Apple Intelligence, made on this
+// Mac once per title: the tidied title until it comes, then `changed` runs (on the main queue).
+NSString* TsubasaTidyTitle(NSString* title, NSString* domain);
+NSString* TsubasaTabTitle(NSString* title, NSString* domain, NSString* url, BOOL ai, NSUInteger longerThan,
+                          dispatch_block_t changed);
+// Apple Intelligence is on and its model is on this Mac.
+BOOL TsubasaCanShortenTitles(void);
+// The short names are kept in this file (in the profile) and read from it now.
+void TsubasaKeepShortTitlesIn(NSString* path);
+
+// App icons (tsubasa_appicon.mm): the colourways linked into this library ("sky" … "paper"),
+// each one's name in Settings and its picture, and the person's choice (the app's defaults):
+// TsubasaApplyAppIcon shows it in the Dock (at launch), TsubasaSetAppIcon saves and shows one.
+NSArray<NSString*>* TsubasaAppIconNames(void);
+NSString* TsubasaAppIconTitle(NSString* name);
+NSImage* _Nullable TsubasaAppIconImage(NSString* name);
+// A built-in wallpaper ("tsubasa:sky", a wallpaper image path that names one), or nil.
+NSData* _Nullable TsubasaBuiltinWallpaper(NSString* path);
+NSString* TsubasaAppIcon(void);
+void TsubasaApplyAppIcon(void);
+void TsubasaSetAppIcon(NSString* name);
+
+// Translating pages on this Mac (tsubasa_translate.mm; macOS 26+): whether it can, and translating
+// a tab's page in place into the person's language (or, `original`, back). `say` gets what to
+// show (a short sentence and an SF Symbol), on the main thread, as it goes.
+@protocol TsubasaWindowDelegate;
+
+// Agents (tsubasa_agent.mm): the socket the `tsubasa` command talks to, `agent.sock` in `dir` (the
+// browser's user data folder; TSUBASA_AGENT_SOCKET overrides it), owner-only.
+void TsubasaStartAgents(NSString* dir,
+                        id<TsubasaViewsHost> host,
+                        id<TsubasaWindowDelegate> _Nullable (^delegate)(void),
+                        NSWindow* _Nullable (^window)(void));
+
+// Lets agents use one of the person's pages for a task (⌘T asked from it); its name (t5). Revoke
+// takes it back. The socket's path, for an agent Tsubasa starts itself.
+NSString* _Nullable TsubasaAgentGrant(TsubasaTab tab);
+// A page's name for agents (t3), without letting them use it.
+NSString* _Nullable TsubasaAgentName(TsubasaTab tab);
+// A page opened by a link on a page an agent is driving (its own, or one of the person's it was
+// given): the agent's too, a real page (never Peek). The page that really opened it (Chrome names
+// the tab in front for links from background pages), or 0 if it isn't an agent's.
+TsubasaTab TsubasaAgentAdopt(TsubasaTab tab, TsubasaTab opener);
+// About you (tsubasa_aboutyou.mm): what the person told their agents, in the keychain. Entries:
+// @"label", @"value", @"by" ("you" or an agent's name), @"time". Set adds or replaces by label
+// (`was`: the label it had, when renamed); passwords, codes and card numbers are refused (`error`).
+NSArray<NSDictionary*>* TsubasaAboutYou(void);
+NSString* _Nullable TsubasaAboutYouProblem(NSString* label, NSString* value);
+BOOL TsubasaAboutYouSet(NSString* label, NSString* value, NSString* _Nullable by, NSString* _Nullable was, NSString* _Nullable* _Nullable error);
+BOOL TsubasaAboutYouRemove(NSString* label);
+// Whether agents may read it (Settings › Agents; on unless the person turns it off).
+BOOL TsubasaAboutYouForAgents(void);
+void TsubasaSetAboutYouForAgents(BOOL on);
+// Servers running on this Mac (tsubasa_localhost.mm): this user's processes listening on localhost
+// TCP ports, newest scan (every 2 s at most, off the main thread): @"port", @"name" (the process),
+// @"url", and @"title" (the page's, once fetched). `changed` runs when a scan or a title came in.
+NSArray<NSDictionary*>* TsubasaLocalServers(void (^_Nullable changed)(void));
+BOOL TsubasaQueryWantsLocal(NSString* query);
+// The browser's history matching `query` (newest first: @"title", @"url", @"time", @"visits").
+void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* items));
+// An event from a page's DevTools protocol session (dialogs, file pickers) for agents.
+void TsubasaAgentProtocolEvent(TsubasaTab tab, NSString* method, NSDictionary* params);
+// A watch's check, out of sight (tsubasa_agent.mm): `mode` "fetch" or "page"; the rule's value or
+// an error.
+void TsubasaAgentWatchCheck(NSString* url, NSString* rule, NSString* mode,
+                            void (^done)(NSString* _Nullable value, NSString* _Nullable error));
+
+// Boosts (tsubasa_boosts.mm): the person's own changes to sites, kept in `dir` (Boosts.json).
+@protocol TsubasaWindowDelegate;
+void TsubasaBoostsStart(id<TsubasaViewsHost> host, NSString* dir, id<TsubasaWindowDelegate> _Nullable (^delegate)(void));
+// A page's address and loading (as updateTab: gets them): checks run once it has loaded.
+void TsubasaBoostsTab(TsubasaTab tab, NSString* _Nullable url, float loading);
+void TsubasaBoostsTabClosed(TsubasaTab tab);
+// The boosts on a page now (nil: none): @"count", @"broken" (BOOL), @"peek" (showing the original).
+NSDictionary<NSString*, id>* _Nullable TsubasaBoostsTabState(TsubasaTab tab);
+NSArray<NSDictionary*>* TsubasaBoostRows(void);
+NSString* TsubasaBoostPermissions(NSDictionary* boost);
+void TsubasaBoostSetOn(NSString* bid, BOOL on);
+BOOL TsubasaBoostRemove(NSString* bid);
+BOOL TsubasaBoostUndo(NSString* bid);
+void TsubasaBoostsZap(TsubasaTab tab);   // Hide elements…: the person points at what to hide
+void TsubasaBoostsPeek(TsubasaTab tab);  // the page as it is, without its boosts (again: back)
+// The editor for writing a boost yourself (`bid` nil: a new one), a sheet on `parent`; `tab`: the
+// page it's for (Try on Page, and its site as Where), 0 for none.
+void TsubasaBoostEdit(NSWindow* _Nullable parent, TsubasaTab tab, NSString* _Nullable bid);
+NSData* TsubasaBoostsExport(NSArray<NSString*>* _Nullable ids);
+NSArray<NSDictionary*>* _Nullable TsubasaBoostsRead(NSData* data);
+NSUInteger TsubasaBoostsImport(NSArray<NSDictionary*>* boosts);
+// `tsubasa boost …` (the agent socket): `tab` and `url` the agent's page (0/nil: none).
+void TsubasaBoostCommand(NSArray<NSString*>* args, TsubasaTab tab, NSString* _Nullable url, NSString* agent,
+                         void (^ok)(NSString* out), void (^fail)(NSString* error));
+
+// Page watches (tsubasa_watches.mm): kept in `dir`, checked while Tsubasa runs.
+void TsubasaWatchesStart(id<TsubasaViewsHost> host, NSString* dir);
+// What's wrong with a condition and interval, or nil.
+NSString* _Nullable TsubasaWatchProblem(NSString* when, NSString* _Nullable every);
+// Keeps a watch (@"url", @"title", @"what", @"rule", @"when", @"every", @"mode", @"value",
+// @"agent"); its id, and in `answer` what to tell the agent.
+NSString* _Nullable TsubasaWatchAdd(NSDictionary* watch, NSString* _Nullable* _Nullable answer);
+NSString* TsubasaWatchesList(void);
+BOOL TsubasaWatchRemove(NSString* _Nullable wid);
+void TsubasaWatchAgain(NSString* wid);  // watch again from what it says now
+void TsubasaWatchOpen(NSString* wid);   // its page, in front
+// For the list: each watch with @"status" and @"site" added.
+NSArray<NSDictionary*>* TsubasaWatchRows(void);
+NSArray<NSDictionary*>* TsubasaWatchesOn(NSString* url);
+void TsubasaAgentRevoke(TsubasaTab tab);
+NSString* _Nullable TsubasaAgentSocketPath(void);
+// Tsubasa's user data folder (where the agent chats are kept).
+NSString* _Nullable TsubasaAgentDataDir(void);
+// An agent in a terminal used the browser (its name, process and folder): the chat list finds its
+// conversation by them (Claude Code's own transcripts).
+void TsubasaAgentChatsNoteTerminal(NSString* agent, pid_t pid, NSString* cwd);
+
+// The agent chat (tsubasa_agent_chat.mm): ⌘T's Ask an agent, in ⌘T's place. `page`: already in its
+// field (⌘L's page; 0: none). Keys: 0 not the chat's, 1 taken, 2 its field's. The capsule (nil:
+// none): @"name", @"text", @"busy", @"needs", @"done", @"hold" (the chat is morphing into it).
+// Clicked: the chat back (NO when there's no chat). Needs: a handoff, answered in the chat too.
+void TsubasaAgentChatOpen(id<TsubasaViewsHost> host, NSView* root, TsubasaTab page);
+// The chat on its list of chats (⌘T's Agent chats).
+void TsubasaAgentChatOpenList(id<TsubasaViewsHost> host, NSView* root);
+BOOL TsubasaAgentChatShown(void);
+BOOL TsubasaAgentChatRunning(void);
+int TsubasaAgentChatKey(NSEvent* event);
+BOOL TsubasaAgentChatContains(NSView* _Nullable view);
+NSDictionary<NSString*, id>* _Nullable TsubasaAgentChatCapsule(void);
+BOOL TsubasaAgentChatCapsuleClicked(void);
+void TsubasaAgentChatNeeds(NSString* message, void (^answer)(uint32_t answer));
+void TsubasaAgentChatAnswered(void);
+void TsubasaAgentChatResized(void);
+void TsubasaAgentChatAsk(NSString* question);  // tests
+// Text put in the chat's field after its pages (when the person hasn't typed anything yet).
+void TsubasaAgentChatPrefill(NSString* text);
+// The page watches changed: the chats' list shows them.
+void TsubasaAgentChatWatchesChanged(void);
+void TsubasaAgentChatType(NSString* text);      // tests ("\n": Return)
+// The agents' mark: a four-pointed star (a template image), and a view of it tinted.
+NSImage* TsubasaAgentStarImage(CGFloat size);
+NSImageView* TsubasaAgentStarView(CGFloat size, NSColor* tint);
+
+// Settings › Agents (tsubasa_agent_setup.mm): agents installed on this Mac (@"name", @"connected",
+// @"detail"), and connecting one (only Tsubasa's own entry added to its settings).
+NSArray<NSDictionary<NSString*, id>*>* TsubasaAgentApps(void);
+BOOL TsubasaConnectAgentApp(NSString* name, NSString* _Nullable* _Nullable error);
+NSString* _Nullable TsubasaAgentCommandPath(void);
+
+BOOL TsubasaCanTranslate(void);
+void TsubasaTranslatePage(id<TsubasaWindowDelegate> delegate,
+                          TsubasaTab tab,
+                          BOOL original,
+                          void (^say)(NSString* text, NSString* symbol));
+
+NS_ASSUME_NONNULL_END
+
+#endif  // TSUBASA_VIEWS_H_

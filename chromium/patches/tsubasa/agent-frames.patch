@@ -1,0 +1,267 @@
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -214,6 +214,9 @@ API_AVAILABLE(macos(14.0))
+ @property(copy) void (^importSources)(void (^done)(NSArray<NSDictionary*>*));
+ @property(copy) void (^runScript)(NSString* script, TsubasaTab tab, void (^done)(id));
+ @property(copy) BOOL (^agentInput)(NSDictionary* event, TsubasaTab tab);
++@property(copy) NSArray* (^agentFrames)(TsubasaTab tab);
++@property(copy) void (^frameScript)(NSString* script, TsubasaTab tab, NSInteger frame, void (^done)(id));
++@property(copy) NSPoint (^framePoint)(NSPoint point, NSInteger frame, TsubasaTab tab);
+ @property(copy) void (^agentWorking)(TsubasaTab tab, BOOL working);
+ @property(copy) void (^importFrom)(NSString* sourceId, BOOL bookmarks, BOOL history, void (^done)(NSDictionary*));
+ @end
+@@ -295,6 +298,19 @@ API_AVAILABLE(macos(14.0))
+ - (void)tsubasaClearPartition:(uint64_t)partition {
+   if (self.clearPartition) self.clearPartition(partition);
+ }
++- (NSArray*)tsubasaFramesInTab:(TsubasaTab)tab {
++  return self.agentFrames ? self.agentFrames(tab) : @[];
++}
++- (void)tsubasaRunScript:(NSString*)script inTab:(TsubasaTab)tab frame:(NSInteger)frame done:(void (^)(id))done {
++  if (self.frameScript) {
++    self.frameScript(script, tab, frame, done);
++  } else {
++    done(nil);
++  }
++}
++- (NSPoint)tsubasaPoint:(NSPoint)point inFrame:(NSInteger)frame tab:(TsubasaTab)tab {
++  return self.framePoint ? self.framePoint(point, frame, tab) : point;
++}
+ - (BOOL)tsubasaAgentInput:(NSDictionary*)event tab:(TsubasaTab)tab {
+   return self.agentInput ? self.agentInput(event, tab) : NO;
+ }
+@@ -2586,28 +2602,99 @@ void PageHost::StartBrowserStrip() {
+     };
+     // Agents (tsubasa_agent.mm in the UI): real input into a page, and keeping its page running
+     // while it's off screen.
++    // A tab's embedded frames, depth first, in document order (the index agents name them by).
++    auto frames_of = [](content::WebContents* contents) {
++      std::vector<content::RenderFrameHost*> out;
++      if (!contents || !contents->GetPrimaryMainFrame()) {
++        return out;
++      }
++      contents->GetPrimaryMainFrame()->ForEachRenderFrameHost([&](content::RenderFrameHost* rfh) {
++        if (rfh->GetParent() && rfh->IsRenderFrameLive() && rfh->GetLastCommittedURL().SchemeIsHTTPOrHTTPS()) {
++          out.push_back(rfh);
++        }
++      });
++      return out;
++    };
++    // Input goes to the page's widget, or to a frame's own when it's from another site (@"frame":
++    // its index; the point is then in the frame's DIPs).
+     delegate.agentInput = ^BOOL(NSDictionary* event, TsubasaTab tab) {
+       content::WebContents* contents = strip->ContentsFor(tab);
+-      if (!contents) {
++      content::RenderWidgetHostView* root = contents ? contents->GetRenderWidgetHostView() : nullptr;
++      content::RenderWidgetHost* widget = root ? root->GetRenderWidgetHost() : nullptr;
++      if (NSNumber* f = event[@"frame"]) {
++        std::vector<content::RenderFrameHost*> all = frames_of(contents);
++        if (f.integerValue >= 0 && static_cast<size_t>(f.integerValue) < all.size() && all[f.integerValue]->GetView() &&
++            all[f.integerValue]->GetView() != root) {
++          widget = all[f.integerValue]->GetRenderWidgetHost();
++        }
++      }
++      if (!widget) {
+         return NO;
+       }
+       NSString* kind = event[@"kind"];
+       const float x = [event[@"x"] floatValue], y = [event[@"y"] floatValue];
+       if ([kind isEqualToString:@"click"]) {
+-        tsubasa::AgentClick(contents, x, y, [event[@"button"] intValue], std::max(1, [event[@"count"] intValue]));
++        tsubasa::AgentClick(widget, x, y, [event[@"button"] intValue], std::max(1, [event[@"count"] intValue]));
+       } else if ([kind isEqualToString:@"move"]) {
+-        tsubasa::AgentMove(contents, x, y);
++        tsubasa::AgentMove(widget, x, y);
+       } else if ([kind isEqualToString:@"wheel"]) {
+-        tsubasa::AgentWheel(contents, x, y, [event[@"dx"] floatValue], [event[@"dy"] floatValue]);
++        tsubasa::AgentWheel(widget, x, y, [event[@"dx"] floatValue], [event[@"dy"] floatValue]);
+       } else if ([kind isEqualToString:@"key"]) {
+-        return tsubasa::AgentKey(contents, base::SysNSStringToUTF8(event[@"key"] ?: @""));
++        return tsubasa::AgentKey(widget, base::SysNSStringToUTF8(event[@"key"] ?: @""));
+       } else if ([kind isEqualToString:@"text"]) {
+-        tsubasa::AgentType(contents, base::SysNSStringToUTF16(event[@"text"] ?: @""));
++        tsubasa::AgentType(widget, base::SysNSStringToUTF16(event[@"text"] ?: @""));
+       } else {
+         return NO;
+       }
+       return YES;
+     };
++    delegate.agentFrames = ^NSArray*(TsubasaTab tab) {
++      NSMutableArray* out = [NSMutableArray array];
++      for (content::RenderFrameHost* rfh : frames_of(strip->ContentsFor(tab))) {
++        [out addObject:@{@"url" : base::SysUTF8ToNSString(rfh->GetLastCommittedURL().spec())}];
++      }
++      return out;
++    };
++    delegate.frameScript = ^(NSString* script, TsubasaTab tab, NSInteger frame, void (^done)(id)) {
++      void (^reply)(id) = [done copy];
++      content::WebContents* contents = strip->ContentsFor(tab);
++      std::vector<content::RenderFrameHost*> all = frames_of(contents);
++      content::RenderFrameHost* rfh = frame < 0 ? (contents ? contents->GetPrimaryMainFrame() : nullptr)
++                                    : static_cast<size_t>(frame) < all.size() ? all[frame] : nullptr;
++      if (!rfh) {
++        reply(nil);
++        return;
++      }
++      rfh->ExecuteJavaScriptInIsolatedWorld(
++          base::SysNSStringToUTF16(script),
++          base::BindOnce(
++              [](void (^reply)(id), base::Value result) {
++                std::optional<std::string> json = base::WriteJson(result);
++                NSData* data = json ? [NSData dataWithBytes:json->data() length:json->size()] : nil;
++                id value = data ? [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:nil] : nil;
++                reply(value == NSNull.null ? nil : value);
++              },
++              reply),
++          ISOLATED_WORLD_ID_CHROME_INTERNAL);
++    };
++    delegate.framePoint = ^NSPoint(NSPoint point, NSInteger frame, TsubasaTab tab) {
++      std::vector<content::RenderFrameHost*> all = frames_of(strip->ContentsFor(tab));
++      if (frame < 0 || static_cast<size_t>(frame) >= all.size()) {
++        return point;
++      }
++      content::RenderWidgetHostView* view = all[frame]->GetView();
++      if (!view) {
++        return point;
++      }
++      // A frame in the page's own process shares its view: its point is relative to its frame's
++      // box, which the page's script adds itself (see tsubasa_agent.mm). One in another process has
++      // a view of its own, placed in the page.
++      if (view == strip->ContentsFor(tab)->GetRenderWidgetHostView()) {
++        return point;
++      }
++      const gfx::PointF p = view->TransformPointToRootCoordSpaceF(gfx::PointF(point.x, point.y));
++      return NSMakePoint(p.x(), p.y());
++    };
+     static base::NoDestructor<std::map<TsubasaTab, base::ScopedClosureRunner>> agent_awake;
+     delegate.agentWorking = ^(TsubasaTab tab, BOOL working) {
+       if (!working) {
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -144,6 +144,13 @@ typedef uint64_t TsubasaTab;
+ - (BOOL)tsubasaAgentInput:(NSDictionary<NSString*, id>*)event tab:(TsubasaTab)tab;
+ // An agent works in the tab: its page runs as if visible while off screen (or, NO, no longer).
+ - (void)tsubasaAgentTab:(TsubasaTab)tab working:(BOOL)working;
++// A tab's embedded frames (iframes, at any depth), in document order: @"url" each. Indexes are
++// what the two below take; they hold while the page's frames stay as they are.
++- (NSArray<NSDictionary<NSString*, id>*>*)tsubasaFramesInTab:(TsubasaTab)tab;
++// tsubasaRunScript:inTab:done: in one of those frames (-1: the page itself).
++- (void)tsubasaRunScript:(NSString*)script inTab:(TsubasaTab)tab frame:(NSInteger)frame done:(void (^)(id _Nullable result))done;
++// A point in a frame (its DIPs) in the page's own DIPs, where input to the page reaches it.
++- (NSPoint)tsubasaPoint:(NSPoint)point inFrame:(NSInteger)frame tab:(TsubasaTab)tab;
+ // Imports a source's bookmarks and/or history; `done` gets @"bookmarks" and @"pages" (counts; -1:
+ // imported, not counted) and @"error" (NSString, when something couldn't be read).
+ - (void)tsubasaImportFrom:(NSString*)sourceId
+Index: src/chrome/browser/tsubasa/agent_input.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/agent_input.h
++++ src/chrome/browser/tsubasa/agent_input.h
+@@ -3,7 +3,9 @@
+ //
+ // An agent's input into a page: real (trusted) mouse, key and wheel events sent to the page's
+ // widget, as a person's would be, so sites that ignore script-made clicks still answer. Points are
+-// in the page's DIPs (CSS pixels times its zoom). Works on pages off screen, in the background.
++// in the widget's DIPs (CSS pixels times its zoom): the page's own widget, or a frame's from another
++// site (it has a widget of its own; input sent to the page's would never reach it). Works on pages
++// off screen, in the background.
+ 
+ #ifndef CHROME_BROWSER_TSUBASA_AGENT_INPUT_H_
+ #define CHROME_BROWSER_TSUBASA_AGENT_INPUT_H_
+@@ -13,23 +15,24 @@
+ #include "base/functional/callback_helpers.h"
+ 
+ namespace content {
++class RenderWidgetHost;
+ class WebContents;
+ }
+ 
+ namespace tsubasa {
+ 
+ // A click (moves there first). `button`: 0 left, 1 middle, 2 right; `count`: 2 for a double click.
+-void AgentClick(content::WebContents* contents, float x, float y, int button, int count);
++void AgentClick(content::RenderWidgetHost* widget, float x, float y, int button, int count);
+ // The pointer moves there (hover).
+-void AgentMove(content::WebContents* contents, float x, float y);
++void AgentMove(content::RenderWidgetHost* widget, float x, float y);
+ // Scrolls by (dx, dy) DIPs at a point.
+-void AgentWheel(content::WebContents* contents, float x, float y, float dx, float dy);
++void AgentWheel(content::RenderWidgetHost* widget, float x, float y, float dx, float dy);
+ // A named key ("Enter", "Tab", "Escape", "Backspace", "ArrowDown", "a"…) with modifiers ("Meta+a",
+ // "Shift+Tab"). False when the name isn't a key.
+-bool AgentKey(content::WebContents* contents, const std::string& chord);
++bool AgentKey(content::RenderWidgetHost* widget, const std::string& chord);
+ // Types text into whatever has focus, a character at a time (key down, char, key up for ASCII;
+ // a char event for the rest, emoji included).
+-void AgentType(content::WebContents* contents, const std::u16string& text);
++void AgentType(content::RenderWidgetHost* widget, const std::u16string& text);
+ // While held, the page renders and runs timers as if visible (not throttled off screen), without
+ // being shown: what tab capture does.
+ base::ScopedClosureRunner AgentKeepAwake(content::WebContents* contents);
+Index: src/chrome/browser/tsubasa/agent_input.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/agent_input.mm
++++ src/chrome/browser/tsubasa/agent_input.mm
+@@ -29,11 +29,6 @@ namespace tsubasa {
+ 
+ namespace {
+ 
+-content::RenderWidgetHost* WidgetOf(content::WebContents* contents) {
+-  content::RenderWidgetHostView* view = contents ? contents->GetRenderWidgetHostView() : nullptr;
+-  return view ? view->GetRenderWidgetHost() : nullptr;
+-}
+-
+ blink::WebMouseEvent Mouse(blink::WebInputEvent::Type type, float x, float y, int modifiers) {
+   blink::WebMouseEvent event(type, modifiers, ui::EventTimeForNow());
+   event.SetPositionInWidget(x, y);
+@@ -95,14 +90,13 @@ void SendKey(content::RenderWidgetHost*
+ 
+ }  // namespace
+ 
+-void AgentMove(content::WebContents* contents, float x, float y) {
+-  if (content::RenderWidgetHost* widget = WidgetOf(contents)) {
++void AgentMove(content::RenderWidgetHost* widget, float x, float y) {
++  if (widget) {
+     widget->ForwardMouseEvent(Mouse(blink::WebInputEvent::Type::kMouseMove, x, y, 0));
+   }
+ }
+ 
+-void AgentClick(content::WebContents* contents, float x, float y, int button, int count) {
+-  content::RenderWidgetHost* widget = WidgetOf(contents);
++void AgentClick(content::RenderWidgetHost* widget, float x, float y, int button, int count) {
+   if (!widget) {
+     return;
+   }
+@@ -128,8 +122,7 @@ void AgentClick(content::WebContents* co
+   }
+ }
+ 
+-void AgentWheel(content::WebContents* contents, float x, float y, float dx, float dy) {
+-  content::RenderWidgetHost* widget = WidgetOf(contents);
++void AgentWheel(content::RenderWidgetHost* widget, float x, float y, float dx, float dy) {
+   if (!widget) {
+     return;
+   }
+@@ -148,8 +141,7 @@ void AgentWheel(content::WebContents* co
+   }
+ }
+ 
+-bool AgentKey(content::WebContents* contents, const std::string& chord) {
+-  content::RenderWidgetHost* widget = WidgetOf(contents);
++bool AgentKey(content::RenderWidgetHost* widget, const std::string& chord) {
+   if (!widget) {
+     return false;
+   }
+@@ -195,8 +187,7 @@ bool AgentKey(content::WebContents* cont
+   return false;
+ }
+ 
+-void AgentType(content::WebContents* contents, const std::u16string& text) {
+-  content::RenderWidgetHost* widget = WidgetOf(contents);
++void AgentType(content::RenderWidgetHost* widget, const std::u16string& text) {
+   if (!widget) {
+     return;
+   }

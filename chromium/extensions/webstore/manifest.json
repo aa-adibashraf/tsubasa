@@ -1,0 +1,21 @@
+{
+  "name": "Tsubasa Web Store",
+  "description": "The Chrome Web Store, for Tsubasa: Add to Tsubasa, without the Switch to Chrome banners.",
+  "version": "1.0",
+  "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyCTTZJrkTSvHAGF1U7A3UrgEc/BTHb/i2sVRd4eV+V2fc4IpEVZbjCC6EqKiaU+QvAW9ck+N4FQbiWTZ50M82gPJYVZwSCcjENXaoNimmHMx8xGsxLQQ7rVZNzAh+rAYg94RqSPq8wPJDTqZHkyasf32bwXQ9zHvKVw66ZoQzyy5yNAbBYAlFdbOopbyo1lCn8V72nmma80vYBxF7JAzfo+sN+ewfgK43GxEDYveevGhkgesmeZfNH7g83leGwQA5k61dFVw5jMrYMGWTkR0eEzGiDHugjm/K3d42M3FLY9vVo8kb9OpgiaoMCu+6jIINoghyJzdboAfuW39QmdLXQIDAQAB",
+  "content_scripts": [
+    {
+      "matches": [ "https://chromewebstore.google.com/*" ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "js": [ "chrome-webstore-main.js" ]
+    },
+    {
+      "matches": [ "https://chromewebstore.google.com/*" ],
+      "run_at": "document_start",
+      "world": "ISOLATED",
+      "js": [ "chrome-webstore.js" ]
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -66,6 +66,7 @@
+ #include "chrome/browser/tsubasa/extension_popup.h"
+ #include "chrome/browser/tsubasa/permission_hook.h"
+ #include "chrome/browser/tsubasa/agent_input.h"
++#include "chrome/browser/tsubasa/real_opener.h"
+ #include "chrome/browser/tsubasa/importer.h"
+ #include "chrome/browser/ui/browser_tabrestore.h"
+ #include "components/sessions/core/serialized_navigation_entry.h"
+@@ -1366,6 +1367,10 @@ class PageHost::BrowserStrip : public Ta
+             [controller peekTab:id];
+           } else if (browser_page && active) {
+             [controller peekTab:id];
++          } else if (content::WebContents* real = g_opening_typed ? nullptr : tsubasa::RealOpenerOf(added.contents)) {
++            // The page that really opened it (Chrome's opener is the active tab for a link from a
++            // page in the background).
++            [controller tabOpened:id fromTab:IdOf(real)];
+           } else if (tabs::TabInterface* opener = g_opening_typed ? nullptr : model->GetOpenerOfTabAt(added.index)) {
+             [controller tabOpened:id fromTab:IdOf(opener->GetContents())];
+           }
+Index: src/chrome/browser/tsubasa/real_opener.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/real_opener.h
+@@ -0,0 +1,37 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++//
++// The page that really opened a tab. Chrome's tab strip names the *active* tab as the opener of a
++// link opened from a page in the background (ADD_INHERIT_OPENER); Tsubasa needs the real one (an
++// agent's page in the background opening a link): the navigator tags the new tab with its source.
++
++#ifndef CHROME_BROWSER_TSUBASA_REAL_OPENER_H_
++#define CHROME_BROWSER_TSUBASA_REAL_OPENER_H_
++
++#include "base/memory/weak_ptr.h"
++#include "base/supports_user_data.h"
++#include "content/public/browser/web_contents.h"
++
++namespace tsubasa {
++
++inline const char kRealOpenerKey[] = "tsubasa-real-opener";
++
++struct RealOpener : public base::SupportsUserData::Data {
++  explicit RealOpener(content::WebContents* opener) : opener(opener->GetWeakPtr()) {}
++  base::WeakPtr<content::WebContents> opener;
++};
++
++inline void SetRealOpener(content::WebContents* contents, content::WebContents* opener) {
++  if (contents && opener && contents != opener) {
++    contents->SetUserData(kRealOpenerKey, std::make_unique<RealOpener>(opener));
++  }
++}
++
++inline content::WebContents* RealOpenerOf(content::WebContents* contents) {
++  auto* data = contents ? static_cast<RealOpener*>(contents->GetUserData(kRealOpenerKey)) : nullptr;
++  return data ? data->opener.get() : nullptr;
++}
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_REAL_OPENER_H_
+Index: src/chrome/browser/ui/navigator/browser_navigator.cc
+===================================================================
+--- src.orig/chrome/browser/ui/navigator/browser_navigator.cc
++++ src/chrome/browser/ui/navigator/browser_navigator.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/tsubasa/real_opener.h"
+ 
+ #include "chrome/browser/tsubasa/navigate_hook.h"
+ 
+@@ -1102,6 +1103,10 @@ base::WeakPtr<content::NavigationHandle>
+         group = params->browser->GetTabStripModel()->GetFocusedGroup();
+       }
+     }
++    // Tsubasa: the page that really opened it (the tab strip names the active tab).
++    if (params->source_contents) {
++      tsubasa::SetRealOpener(tab_to_insert->GetContents(), params->source_contents);
++    }
+     // The navigation should insert a new tab into the target Browser.
+     params->browser->GetTabStripModel()->AddTab(
+         std::move(tab_to_insert), params->tabstrip_index, params->transition,

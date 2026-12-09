@@ -1,0 +1,56 @@
+Index: src/chrome/browser/resource_coordinator/tab_lifecycle_unit.cc
+===================================================================
+--- src.orig/chrome/browser/resource_coordinator/tab_lifecycle_unit.cc
++++ src/chrome/browser/resource_coordinator/tab_lifecycle_unit.cc
+@@ -34,6 +34,9 @@
+ #include "chrome/browser/ui/tabs/tab_change_type.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/web_applications/web_app_tab_helper.h"
++#if BUILDFLAG(IS_MAC)
++#include "content/public/browser/tsubasa_ca_context_mac.h"
++#endif
+ #include "components/device_event_log/device_event_log.h"
+ #include "components/performance_manager/public/decorators/page_live_state_decorator.h"
+ #include "components/performance_manager/public/features.h"
+@@ -172,6 +175,14 @@ void TabLifecycleUnitSource::TabLifecycl
+ }
+ 
+ bool TabLifecycleUnitSource::TabLifecycleUnit::MaybeLoad() {
++#if BUILDFLAG(IS_MAC)
++  // Tsubasa: its asleep pages wake when Tsubasa says (Settings › Asleep pages wake: When clicked
++  // keeps one asleep while it's only switched to). Activating a discarded tab would load it here.
++  // The page stays marked discarded until it loads (DidStartLoading).
++  if (is_discarded_ && content::TsubasaHoldsReload(web_contents())) {
++    return false;
++  }
++#endif
+   if (is_discarded_) {
+     RecordDiscardReloadMetrics();
+     // Transition to the active state.
+Index: src/content/browser/web_contents/web_contents_impl.cc
+===================================================================
+--- src.orig/content/browser/web_contents/web_contents_impl.cc
++++ src/content/browser/web_contents/web_contents_impl.cc
+@@ -295,6 +295,9 @@ TsubasaHoldReloadFn g_tsubasa_hold_reloa
+ void SetTsubasaHoldReload(TsubasaHoldReloadFn fn) {
+   g_tsubasa_hold_reload = fn;
+ }
++bool TsubasaHoldsReload(WebContents* contents) {
++  return g_tsubasa_hold_reload && g_tsubasa_hold_reload(contents);
++}
+ 
+ namespace {
+ 
+Index: src/content/public/browser/tsubasa_ca_context_mac.h
+===================================================================
+--- src.orig/content/public/browser/tsubasa_ca_context_mac.h
++++ src/content/public/browser/tsubasa_ca_context_mac.h
+@@ -52,6 +52,8 @@ CONTENT_EXPORT void SetTsubasaOwnsWebCon
+ // NavigationController::LoadIfNecessary itself). `fn` returns true to keep `contents` unloaded.
+ using TsubasaHoldReloadFn = bool (*)(WebContents* contents);
+ CONTENT_EXPORT void SetTsubasaHoldReload(TsubasaHoldReloadFn fn);
++// Whether Tsubasa keeps `contents` asleep until it wakes it (the function above says so).
++CONTENT_EXPORT bool TsubasaHoldsReload(WebContents* contents);
+ 
+ // Tsubasa: a picture in picture window's "back to tab" goes to the page in Tsubasa (its space,
+ // its column) before Chrome activates the tab, which Tsubasa only follows within a space.

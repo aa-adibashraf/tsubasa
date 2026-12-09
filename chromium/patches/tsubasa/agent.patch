@@ -1,0 +1,401 @@
+Index: src/chrome/browser/tsubasa/BUILD.gn
+===================================================================
+--- src.orig/chrome/browser/tsubasa/BUILD.gn
++++ src/chrome/browser/tsubasa/BUILD.gn
+@@ -8,6 +8,8 @@ assert(is_mac)
+ 
+ source_set("tsubasa") {
+   sources = [
++    "agent_input.h",
++    "agent_input.mm",
+     "apple_passwords.h",
+     "apple_passwords.mm",
+     "builtin_extensions.h",
+Index: src/chrome/browser/tsubasa/agent_input.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/agent_input.h
+@@ -0,0 +1,39 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++//
++// An agent's input into a page: real (trusted) mouse, key and wheel events sent to the page's
++// widget, as a person's would be, so sites that ignore script-made clicks still answer. Points are
++// in the page's DIPs (CSS pixels times its zoom). Works on pages off screen, in the background.
++
++#ifndef CHROME_BROWSER_TSUBASA_AGENT_INPUT_H_
++#define CHROME_BROWSER_TSUBASA_AGENT_INPUT_H_
++
++#include <string>
++
++#include "base/functional/callback_helpers.h"
++
++namespace content {
++class WebContents;
++}
++
++namespace tsubasa {
++
++// A click (moves there first). `button`: 0 left, 1 middle, 2 right; `count`: 2 for a double click.
++void AgentClick(content::WebContents* contents, float x, float y, int button, int count);
++// The pointer moves there (hover).
++void AgentMove(content::WebContents* contents, float x, float y);
++// Scrolls by (dx, dy) DIPs at a point.
++void AgentWheel(content::WebContents* contents, float x, float y, float dx, float dy);
++// A named key ("Enter", "Tab", "Escape", "Backspace", "ArrowDown", "a"…) with modifiers ("Meta+a",
++// "Shift+Tab"). False when the name isn't a key.
++bool AgentKey(content::WebContents* contents, const std::string& chord);
++// Types text into whatever has focus, a character at a time (key down, char, key up for ASCII;
++// a char event for the rest, emoji included).
++void AgentType(content::WebContents* contents, const std::u16string& text);
++// While held, the page renders and runs timers as if visible (not throttled off screen), without
++// being shown: what tab capture does.
++base::ScopedClosureRunner AgentKeepAwake(content::WebContents* contents);
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_AGENT_INPUT_H_
+Index: src/chrome/browser/tsubasa/agent_input.mm
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/agent_input.mm
+@@ -0,0 +1,246 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#include "chrome/browser/tsubasa/agent_input.h"
++
++#include <utility>
++#include <vector>
++
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "components/input/native_web_keyboard_event.h"
++#include "content/public/browser/render_widget_host.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/web_contents.h"
++#include "third_party/blink/public/common/input/web_input_event.h"
++#include "third_party/blink/public/common/input/web_keyboard_event.h"
++#include "third_party/blink/public/common/input/web_mouse_event.h"
++#include "third_party/blink/public/common/input/web_mouse_wheel_event.h"
++#include "ui/events/base_event_utils.h"
++#include "ui/events/keycodes/dom/dom_code.h"
++#include "ui/events/keycodes/dom/dom_key.h"
++#include "ui/events/keycodes/dom/keycode_converter.h"
++#include "ui/events/keycodes/keyboard_code_conversion.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace tsubasa {
++
++namespace {
++
++content::RenderWidgetHost* WidgetOf(content::WebContents* contents) {
++  content::RenderWidgetHostView* view = contents ? contents->GetRenderWidgetHostView() : nullptr;
++  return view ? view->GetRenderWidgetHost() : nullptr;
++}
++
++blink::WebMouseEvent Mouse(blink::WebInputEvent::Type type, float x, float y, int modifiers) {
++  blink::WebMouseEvent event(type, modifiers, ui::EventTimeForNow());
++  event.SetPositionInWidget(x, y);
++  event.SetPositionInScreen(x, y);
++  event.pointer_type = blink::WebPointerProperties::PointerType::kMouse;
++  return event;
++}
++
++struct NamedKey {
++  const char* name;
++  ui::KeyboardCode code;
++};
++constexpr NamedKey kKeys[] = {
++    {"enter", ui::VKEY_RETURN},    {"return", ui::VKEY_RETURN}, {"tab", ui::VKEY_TAB},
++    {"escape", ui::VKEY_ESCAPE},   {"esc", ui::VKEY_ESCAPE},    {"backspace", ui::VKEY_BACK},
++    {"delete", ui::VKEY_DELETE},   {"space", ui::VKEY_SPACE},   {"arrowup", ui::VKEY_UP},
++    {"arrowdown", ui::VKEY_DOWN},  {"arrowleft", ui::VKEY_LEFT}, {"arrowright", ui::VKEY_RIGHT},
++    {"up", ui::VKEY_UP},           {"down", ui::VKEY_DOWN},     {"left", ui::VKEY_LEFT},
++    {"right", ui::VKEY_RIGHT},     {"home", ui::VKEY_HOME},     {"end", ui::VKEY_END},
++    {"pageup", ui::VKEY_PRIOR},    {"pagedown", ui::VKEY_NEXT},
++};
++
++void SendKey(content::RenderWidgetHost* widget,
++             ui::KeyboardCode code,
++             const std::u16string& text,
++             int modifiers) {
++  const ui::DomCode dom_code = ui::UsLayoutKeyboardCodeToDomCode(code);
++  ui::DomKey dom_key = ui::DomKey::UNIDENTIFIED;
++  if (text.size() == 1 && text[0] >= 0x20) {
++    dom_key = ui::DomKey::FromCharacter(text[0]);
++  } else {
++    ui::KeyboardCode unused;
++    int flags = 0;
++    if (modifiers & blink::WebInputEvent::kShiftKey) {
++      flags |= ui::EF_SHIFT_DOWN;
++    }
++    if (!ui::DomCodeToUsLayoutDomKey(dom_code, flags, &dom_key, &unused)) {
++      dom_key = ui::DomKey::UNIDENTIFIED;
++    }
++  }
++  auto make = [&](blink::WebInputEvent::Type type) {
++    input::NativeWebKeyboardEvent event(type, modifiers, ui::EventTimeForNow());
++    event.windows_key_code = code;
++    event.dom_code = static_cast<int>(dom_code);
++    event.dom_key = dom_key;
++    for (size_t i = 0; i < text.size() && i + 1 < blink::WebKeyboardEvent::kTextLengthCap; ++i) {
++      event.text[i] = text[i];
++      event.unmodified_text[i] = text[i];
++    }
++    return event;
++  };
++  widget->ForwardKeyboardEvent(make(blink::WebInputEvent::Type::kRawKeyDown));
++  const bool chord = modifiers & (blink::WebInputEvent::kMetaKey | blink::WebInputEvent::kControlKey);
++  if (!text.empty() && !chord) {
++    widget->ForwardKeyboardEvent(make(blink::WebInputEvent::Type::kChar));
++  }
++  widget->ForwardKeyboardEvent(make(blink::WebInputEvent::Type::kKeyUp));
++}
++
++}  // namespace
++
++void AgentMove(content::WebContents* contents, float x, float y) {
++  if (content::RenderWidgetHost* widget = WidgetOf(contents)) {
++    widget->ForwardMouseEvent(Mouse(blink::WebInputEvent::Type::kMouseMove, x, y, 0));
++  }
++}
++
++void AgentClick(content::WebContents* contents, float x, float y, int button, int count) {
++  content::RenderWidgetHost* widget = WidgetOf(contents);
++  if (!widget) {
++    return;
++  }
++  blink::WebPointerProperties::Button which = blink::WebPointerProperties::Button::kLeft;
++  int held = blink::WebInputEvent::kLeftButtonDown;
++  if (button == 1) {
++    which = blink::WebPointerProperties::Button::kMiddle;
++    held = blink::WebInputEvent::kMiddleButtonDown;
++  } else if (button == 2) {
++    which = blink::WebPointerProperties::Button::kRight;
++    held = blink::WebInputEvent::kRightButtonDown;
++  }
++  widget->ForwardMouseEvent(Mouse(blink::WebInputEvent::Type::kMouseMove, x, y, 0));
++  for (int i = 1; i <= std::max(1, count); ++i) {
++    blink::WebMouseEvent down = Mouse(blink::WebInputEvent::Type::kMouseDown, x, y, held);
++    down.button = which;
++    down.click_count = i;
++    widget->ForwardMouseEvent(down);
++    blink::WebMouseEvent up = Mouse(blink::WebInputEvent::Type::kMouseUp, x, y, 0);
++    up.button = which;
++    up.click_count = i;
++    widget->ForwardMouseEvent(up);
++  }
++}
++
++void AgentWheel(content::WebContents* contents, float x, float y, float dx, float dy) {
++  content::RenderWidgetHost* widget = WidgetOf(contents);
++  if (!widget) {
++    return;
++  }
++  for (auto phase : {blink::WebMouseWheelEvent::kPhaseBegan, blink::WebMouseWheelEvent::kPhaseEnded}) {
++    blink::WebMouseWheelEvent event(blink::WebInputEvent::Type::kMouseWheel, 0, ui::EventTimeForNow());
++    event.SetPositionInWidget(x, y);
++    event.SetPositionInScreen(x, y);
++    const bool began = phase == blink::WebMouseWheelEvent::kPhaseBegan;
++    event.delta_x = began ? -dx : 0;
++    event.delta_y = began ? -dy : 0;
++    event.wheel_ticks_x = event.delta_x / 40.0f;
++    event.wheel_ticks_y = event.delta_y / 40.0f;
++    event.delta_units = ui::ScrollGranularity::kScrollByPrecisePixel;
++    event.phase = phase;
++    widget->ForwardWheelEvent(event);
++  }
++}
++
++bool AgentKey(content::WebContents* contents, const std::string& chord) {
++  content::RenderWidgetHost* widget = WidgetOf(contents);
++  if (!widget) {
++    return false;
++  }
++  std::vector<std::string> parts = base::SplitString(chord, "+", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++  if (parts.empty()) {
++    return false;
++  }
++  int modifiers = 0;
++  for (size_t i = 0; i + 1 < parts.size(); ++i) {
++    const std::string m = base::ToLowerASCII(parts[i]);
++    if (m == "shift") {
++      modifiers |= blink::WebInputEvent::kShiftKey;
++    } else if (m == "control" || m == "ctrl") {
++      modifiers |= blink::WebInputEvent::kControlKey;
++    } else if (m == "alt" || m == "option") {
++      modifiers |= blink::WebInputEvent::kAltKey;
++    } else if (m == "meta" || m == "cmd" || m == "command") {
++      modifiers |= blink::WebInputEvent::kMetaKey;
++    } else {
++      return false;
++    }
++  }
++  const std::string key = parts.back();
++  const std::string lower = base::ToLowerASCII(key);
++  for (const NamedKey& k : kKeys) {
++    if (lower == k.name) {
++      const std::u16string text = k.code == ui::VKEY_RETURN ? u"\r" : k.code == ui::VKEY_SPACE ? u" " : u"";
++      SendKey(widget, k.code, text, modifiers);
++      return true;
++    }
++  }
++  if (key.size() == 1 && base::IsAsciiPrintable(key[0])) {
++    const char c = key[0];
++    ui::KeyboardCode code = ui::VKEY_UNKNOWN;
++    if (base::IsAsciiAlpha(c)) {
++      code = static_cast<ui::KeyboardCode>(ui::VKEY_A + (base::ToUpperASCII(c) - 'A'));
++    } else if (base::IsAsciiDigit(c)) {
++      code = static_cast<ui::KeyboardCode>(ui::VKEY_0 + (c - '0'));
++    }
++    SendKey(widget, code, base::ASCIIToUTF16(key), modifiers);
++    return true;
++  }
++  return false;
++}
++
++void AgentType(content::WebContents* contents, const std::u16string& text) {
++  content::RenderWidgetHost* widget = WidgetOf(contents);
++  if (!widget) {
++    return;
++  }
++  for (size_t i = 0; i < text.size();) {
++    // One code point at a time (a surrogate pair travels together).
++    size_t n = 1;
++    if (i + 1 < text.size() && (text[i] & 0xFC00) == 0xD800 && (text[i + 1] & 0xFC00) == 0xDC00) {
++      n = 2;
++    }
++    const std::u16string one = text.substr(i, n);
++    i += n;
++    const char16_t c = one[0];
++    if (c == '\n') {
++      SendKey(widget, ui::VKEY_RETURN, u"\r", 0);
++      continue;
++    }
++    if (n == 1 && c < 0x80 && c >= 0x20) {
++      ui::KeyboardCode code = ui::VKEY_UNKNOWN;
++      if (base::IsAsciiAlpha(c)) {
++        code = static_cast<ui::KeyboardCode>(ui::VKEY_A + (base::ToUpperASCII(c) - 'A'));
++      } else if (base::IsAsciiDigit(c)) {
++        code = static_cast<ui::KeyboardCode>(ui::VKEY_0 + (c - '0'));
++      } else if (c == ' ') {
++        code = ui::VKEY_SPACE;
++      }
++      SendKey(widget, code, one, base::IsAsciiUpper(c) ? blink::WebInputEvent::kShiftKey : 0);
++      continue;
++    }
++    // Anything else: just the character.
++    input::NativeWebKeyboardEvent event(blink::WebInputEvent::Type::kChar, 0, ui::EventTimeForNow());
++    for (size_t k = 0; k < one.size(); ++k) {
++      event.text[k] = one[k];
++      event.unmodified_text[k] = one[k];
++    }
++    widget->ForwardKeyboardEvent(event);
++  }
++}
++
++base::ScopedClosureRunner AgentKeepAwake(content::WebContents* contents) {
++  if (!contents) {
++    return base::ScopedClosureRunner();
++  }
++  return contents->IncrementCapturerCount(gfx::Size(), /*stay_hidden=*/true, /*stay_awake=*/true,
++                                          /*is_activity=*/false);
++}
++
++}  // namespace tsubasa
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -65,6 +65,7 @@
+ #include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/tsubasa/extension_popup.h"
+ #include "chrome/browser/tsubasa/permission_hook.h"
++#include "chrome/browser/tsubasa/agent_input.h"
+ #include "chrome/browser/tsubasa/importer.h"
+ #include "chrome/browser/ui/browser_tabrestore.h"
+ #include "components/sessions/core/serialized_navigation_entry.h"
+@@ -212,6 +213,8 @@ API_AVAILABLE(macos(14.0))
+ @property(copy) void (^developer)(TsubasaTab tab, uint32_t action);
+ @property(copy) void (^importSources)(void (^done)(NSArray<NSDictionary*>*));
+ @property(copy) void (^runScript)(NSString* script, TsubasaTab tab, void (^done)(id));
++@property(copy) BOOL (^agentInput)(NSDictionary* event, TsubasaTab tab);
++@property(copy) void (^agentWorking)(TsubasaTab tab, BOOL working);
+ @property(copy) void (^importFrom)(NSString* sourceId, BOOL bookmarks, BOOL history, void (^done)(NSDictionary*));
+ @end
+ 
+@@ -292,6 +295,12 @@ API_AVAILABLE(macos(14.0))
+ - (void)tsubasaClearPartition:(uint64_t)partition {
+   if (self.clearPartition) self.clearPartition(partition);
+ }
++- (BOOL)tsubasaAgentInput:(NSDictionary*)event tab:(TsubasaTab)tab {
++  return self.agentInput ? self.agentInput(event, tab) : NO;
++}
++- (void)tsubasaAgentTab:(TsubasaTab)tab working:(BOOL)working {
++  if (self.agentWorking) self.agentWorking(tab, working);
++}
+ - (void)tsubasaRunScript:(NSString*)script inTab:(TsubasaTab)tab done:(void (^)(id))done {
+   if (self.runScript) {
+     self.runScript(script, tab, done);
+@@ -2575,6 +2584,40 @@ void PageHost::StartBrowserStrip() {
+               reply),
+           ISOLATED_WORLD_ID_CHROME_INTERNAL);
+     };
++    // Agents (tsubasa_agent.mm in the UI): real input into a page, and keeping its page running
++    // while it's off screen.
++    delegate.agentInput = ^BOOL(NSDictionary* event, TsubasaTab tab) {
++      content::WebContents* contents = strip->ContentsFor(tab);
++      if (!contents) {
++        return NO;
++      }
++      NSString* kind = event[@"kind"];
++      const float x = [event[@"x"] floatValue], y = [event[@"y"] floatValue];
++      if ([kind isEqualToString:@"click"]) {
++        tsubasa::AgentClick(contents, x, y, [event[@"button"] intValue], std::max(1, [event[@"count"] intValue]));
++      } else if ([kind isEqualToString:@"move"]) {
++        tsubasa::AgentMove(contents, x, y);
++      } else if ([kind isEqualToString:@"wheel"]) {
++        tsubasa::AgentWheel(contents, x, y, [event[@"dx"] floatValue], [event[@"dy"] floatValue]);
++      } else if ([kind isEqualToString:@"key"]) {
++        return tsubasa::AgentKey(contents, base::SysNSStringToUTF8(event[@"key"] ?: @""));
++      } else if ([kind isEqualToString:@"text"]) {
++        tsubasa::AgentType(contents, base::SysNSStringToUTF16(event[@"text"] ?: @""));
++      } else {
++        return NO;
++      }
++      return YES;
++    };
++    static base::NoDestructor<std::map<TsubasaTab, base::ScopedClosureRunner>> agent_awake;
++    delegate.agentWorking = ^(TsubasaTab tab, BOOL working) {
++      if (!working) {
++        agent_awake->erase(tab);
++        return;
++      }
++      if (content::WebContents* contents = strip->ContentsFor(tab); contents && !agent_awake->count(tab)) {
++        agent_awake->emplace(tab, tsubasa::AgentKeepAwake(contents));
++      }
++    };
+     // Importing from other browsers (Settings › General): the sources found last, by id.
+     static base::NoDestructor<std::map<std::string, tsubasa::ImportSource>> import_sources;
+     delegate.importSources = ^(void (^done)(NSArray<NSDictionary*>*)) {
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -137,6 +137,13 @@ typedef uint64_t TsubasaTab;
+ // scripts can't see it, it sees the page's DOM); `done` gets what it returned (JSON values as
+ // Foundation objects; nil for undefined, or no page).
+ - (void)tsubasaRunScript:(NSString*)script inTab:(TsubasaTab)tab done:(void (^)(id _Nullable result))done;
++// An agent's input into a tab's page, as real input (agent_input.h): @"kind" @"click" (@"x", @"y",
++// @"button" 0–2, @"count"), @"move" (@"x", @"y"), @"wheel" (@"x", @"y", @"dx", @"dy"), @"key"
++// (@"key": "Enter", "Meta+a"…) or @"text" (@"text"). Points in the page's DIPs. NO: no page, or not
++// a key.
++- (BOOL)tsubasaAgentInput:(NSDictionary<NSString*, id>*)event tab:(TsubasaTab)tab;
++// An agent works in the tab: its page runs as if visible while off screen (or, NO, no longer).
++- (void)tsubasaAgentTab:(TsubasaTab)tab working:(BOOL)working;
+ // Imports a source's bookmarks and/or history; `done` gets @"bookmarks" and @"pages" (counts; -1:
+ // imported, not counted) and @"error" (NSString, when something couldn't be read).
+ - (void)tsubasaImportFrom:(NSString*)sourceId

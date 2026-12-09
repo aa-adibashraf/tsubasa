@@ -1,0 +1,607 @@
+Index: src/chrome/browser/tsubasa/BUILD.gn
+===================================================================
+--- src.orig/chrome/browser/tsubasa/BUILD.gn
++++ src/chrome/browser/tsubasa/BUILD.gn
+@@ -14,6 +14,8 @@ source_set("tsubasa") {
+     "builtin_extensions.mm",
+     "extension_popup.h",
+     "extension_popup.mm",
++    "importer.h",
++    "importer.mm",
+     "media_watcher.h",
+     "media_watcher.mm",
+     "page_host.h",
+Index: src/chrome/browser/tsubasa/importer.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/importer.h
+@@ -0,0 +1,61 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++//
++// Importing from other browsers on this Mac: bookmarks and history.
++//  - The Chrome family (Helium, Chrome, Brave, Edge, Arc, Dia, Vivaldi, Chromium): read here, from
++//    each profile's Bookmarks (JSON) and History (SQLite, read from a copy: the browser may be
++//    running).
++//  - Firefox and Zen (Zen is Firefox underneath): Chromium's own Firefox importer, given the
++//    profile folder.
++//  - Safari: Chromium's own Safari importer (Safari's files need Full Disk Access).
++// Arc's spaces and pinned tabs are Tsubasa's to make (its core reads StorableSidebar.json); this
++// only says where that file is.
++
++#ifndef CHROME_BROWSER_TSUBASA_IMPORTER_H_
++#define CHROME_BROWSER_TSUBASA_IMPORTER_H_
++
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++
++class Profile;
++
++namespace tsubasa {
++
++struct ImportSource {
++  enum class Kind { kChromium, kFirefox, kSafari };
++  Kind kind = Kind::kChromium;
++  std::string id;       // stable for this run: "<browser>|<profile folder>"
++  std::string browser;  // "Helium", "Zen", "Safari"
++  std::string profile;  // the profile's name in that browser ("Default", "Work"); empty for Safari
++  base::FilePath path;  // the profile's folder (Safari: ~/Library)
++  bool bookmarks = false;
++  bool history = false;
++  // Arc's sidebar (spaces, pinned tabs), when this is Arc.
++  base::FilePath arc_sidebar;
++};
++
++// The browsers and profiles on this Mac that have something to import. Reads files: call it
++// where blocking is allowed (FindImportSourcesAsync does).
++std::vector<ImportSource> FindImportSources();
++void FindImportSourcesAsync(base::OnceCallback<void(std::vector<ImportSource>)> done);
++
++struct ImportResult {
++  int bookmarks = 0;
++  int pages = 0;  // history entries
++  std::string error;
++};
++
++// Imports `source`'s bookmarks and/or history into `profile` (bookmarks into a folder "Imported
++// from <browser>"). `done` runs on the UI thread.
++void Import(Profile* profile,
++            const ImportSource& source,
++            bool bookmarks,
++            bool history,
++            base::OnceCallback<void(ImportResult)> done);
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_IMPORTER_H_
+Index: src/chrome/browser/tsubasa/importer.mm
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/importer.mm
+@@ -0,0 +1,374 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#include "chrome/browser/tsubasa/importer.h"
++
++#include <map>
++#include <memory>
++#include <utility>
++
++#include "base/apple/foundation_util.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/json/json_reader.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/thread_pool.h"
++#include "base/threading/scoped_blocking_call.h"
++#include "base/time/time.h"
++#include "base/values.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/importer/external_process_importer_host.h"
++#include "chrome/browser/importer/importer_progress_observer.h"
++#include "chrome/browser/importer/profile_writer.h"
++#include "chrome/common/importer/safari_importer_utils.h"
++#include "components/history/core/browser/history_types.h"
++#include "components/history/core/browser/url_row.h"
++#include "components/user_data_importer/common/imported_bookmark_entry.h"
++#include "components/user_data_importer/common/importer_data_types.h"
++#include "content/public/browser/browser_thread.h"
++#include "sql/database.h"
++#include "sql/statement.h"
++#include "url/gurl.h"
++
++namespace tsubasa {
++
++namespace {
++
++base::FilePath AppSupport() {
++  return base::apple::GetUserLibraryPath().Append("Application Support");
++}
++
++// Chrome-family browsers: their name and their user data folder under Application Support.
++struct ChromiumBrowser {
++  const char* name;
++  const char* folder;
++};
++constexpr ChromiumBrowser kChromium[] = {
++    {"Helium", "net.imput.helium"},
++    {"Google Chrome", "Google/Chrome"},
++    {"Arc", "Arc/User Data"},
++    {"Dia", "Dia/User Data"},
++    {"Brave", "BraveSoftware/Brave-Browser"},
++    {"Microsoft Edge", "Microsoft Edge"},
++    {"Vivaldi", "Vivaldi"},
++    {"Chromium", "Chromium"},
++};
++
++void AddChromium(const ChromiumBrowser& browser, std::vector<ImportSource>* out) {
++  const base::FilePath root = AppSupport().Append(browser.folder);
++  if (!base::DirectoryExists(root)) {
++    return;
++  }
++  // Profile folders and their names, from Local State; just Default without one.
++  std::vector<std::pair<std::string, std::string>> profiles;
++  std::string json;
++  if (base::ReadFileToString(root.Append("Local State"), &json)) {
++    if (std::optional<base::DictValue> state = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC)) {
++      if (const base::DictValue* cache = state->FindDictByDottedPath("profile.info_cache")) {
++        for (const auto [dir, info] : *cache) {
++          const std::string* name = info.is_dict() ? info.GetDict().FindString("name") : nullptr;
++          profiles.emplace_back(dir, name ? *name : dir);
++        }
++      }
++    }
++  }
++  if (profiles.empty()) {
++    profiles.emplace_back("Default", "Default");
++  }
++  const base::FilePath sidebar = AppSupport().Append("Arc/StorableSidebar.json");
++  for (const auto& [dir, name] : profiles) {
++    const base::FilePath path = root.Append(dir);
++    ImportSource s;
++    s.kind = ImportSource::Kind::kChromium;
++    s.browser = browser.name;
++    s.profile = name;
++    s.path = path;
++    s.id = s.browser + "|" + path.value();
++    s.bookmarks = base::PathExists(path.Append("Bookmarks"));
++    s.history = base::PathExists(path.Append("History"));
++    if (std::string(browser.name) == "Arc" && base::PathExists(sidebar)) {
++      s.arc_sidebar = sidebar;
++    }
++    if (s.bookmarks || s.history || !s.arc_sidebar.empty()) {
++      out->push_back(std::move(s));
++    }
++  }
++}
++
++// Firefox and Zen: profiles.ini names each profile and its folder.
++void AddFirefoxFamily(const char* browser, const char* folder, std::vector<ImportSource>* out) {
++  const base::FilePath root = AppSupport().Append(folder);
++  std::string ini;
++  if (!base::ReadFileToString(root.Append("profiles.ini"), &ini)) {
++    return;
++  }
++  std::map<std::string, std::string> section;
++  auto flush = [&] {
++    auto path = section.find("Path");
++    if (path != section.end()) {
++      const bool relative = section["IsRelative"] != "0";
++      const base::FilePath dir = relative ? root.Append(path->second) : base::FilePath(path->second);
++      if (base::PathExists(dir.Append("places.sqlite"))) {
++        ImportSource s;
++        s.kind = ImportSource::Kind::kFirefox;
++        s.browser = browser;
++        s.profile = section.count("Name") ? section["Name"] : dir.BaseName().value();
++        s.path = dir;
++        s.id = s.browser + "|" + dir.value();
++        s.bookmarks = s.history = true;
++        out->push_back(std::move(s));
++      }
++    }
++    section.clear();
++  };
++  for (const std::string& raw : base::SplitString(ini, "\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    if (raw.starts_with("[")) {
++      flush();
++      if (!raw.starts_with("[Profile")) {
++        section["skip"] = "1";
++      }
++      continue;
++    }
++    if (section.count("skip")) {
++      continue;
++    }
++    const size_t eq = raw.find('=');
++    if (eq != std::string::npos) {
++      section[raw.substr(0, eq)] = raw.substr(eq + 1);
++    }
++  }
++  flush();
++}
++
++void AddSafari(std::vector<ImportSource>* out) {
++  if (!base::PathExists(base::FilePath("/Applications/Safari.app")) &&
++      !base::PathExists(base::FilePath("/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"))) {
++    return;
++  }
++  ImportSource s;
++  s.kind = ImportSource::Kind::kSafari;
++  s.browser = "Safari";
++  s.path = base::apple::GetUserLibraryPath();
++  s.id = "Safari|";
++  uint16_t items = 0;
++  // Without Full Disk Access, Safari's folder can't be read: listed, with nothing to import (the
++  // UI says why).
++  if (SafariImporterCanImport(s.path, &items)) {
++    s.bookmarks = items & user_data_importer::FAVORITES;
++    s.history = items & user_data_importer::HISTORY;
++  }
++  out->push_back(std::move(s));
++}
++
++// Chrome's times: microseconds since 1601.
++base::Time FromWebKit(int64_t us) {
++  return us > 0 ? base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(us)) : base::Time();
++}
++
++void WalkBookmarks(const base::DictValue& node,
++                   std::vector<std::u16string>& path,
++                   bool toolbar,
++                   std::vector<user_data_importer::ImportedBookmarkEntry>* out) {
++  const base::ListValue* children = node.FindList("children");
++  if (!children) {
++    return;
++  }
++  for (const base::Value& child : *children) {
++    if (!child.is_dict()) {
++      continue;
++    }
++    const base::DictValue& c = child.GetDict();
++    const std::string* type = c.FindString("type");
++    const std::string* name = c.FindString("name");
++    const std::u16string title = name ? base::UTF8ToUTF16(*name) : std::u16string();
++    int64_t added = 0;
++    if (const std::string* when = c.FindString("date_added")) {
++      base::StringToInt64(*when, &added);
++    }
++    if (type && *type == "url") {
++      const std::string* url = c.FindString("url");
++      GURL gurl(url ? *url : "");
++      if (!gurl.is_valid()) {
++        continue;
++      }
++      user_data_importer::ImportedBookmarkEntry e;
++      e.in_toolbar = toolbar;
++      e.is_folder = false;
++      e.url = gurl;
++      e.path = path;
++      e.title = title;
++      e.creation_time = FromWebKit(added);
++      out->push_back(std::move(e));
++    } else if (type && *type == "folder") {
++      const base::ListValue* inner = c.FindList("children");
++      if (!inner || inner->empty()) {
++        user_data_importer::ImportedBookmarkEntry e;
++        e.in_toolbar = toolbar;
++        e.is_folder = true;
++        e.path = path;
++        e.title = title;
++        e.creation_time = FromWebKit(added);
++        out->push_back(std::move(e));
++        continue;
++      }
++      path.push_back(title);
++      WalkBookmarks(c, path, toolbar, out);
++      path.pop_back();
++    }
++  }
++}
++
++struct Loaded {
++  std::vector<user_data_importer::ImportedBookmarkEntry> bookmarks;
++  history::URLRows pages;
++  std::string error;
++};
++
++// The most recent pages from a Chrome-family history (enough for ⌘T and autocomplete; a full
++// history can be millions of visits).
++constexpr int kMaxPages = 50000;
++
++Loaded ReadChromium(base::FilePath dir, bool bookmarks, bool history) {
++  base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
++  Loaded out;
++  if (bookmarks) {
++    std::string json;
++    if (base::ReadFileToString(dir.Append("Bookmarks"), &json)) {
++      if (std::optional<base::DictValue> file = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC)) {
++        if (const base::DictValue* roots = file->FindDict("roots")) {
++          for (const char* root : {"bookmark_bar", "other", "synced"}) {
++            if (const base::DictValue* r = roots->FindDict(root)) {
++              std::vector<std::u16string> path;
++              WalkBookmarks(*r, path, std::string(root) == "bookmark_bar", &out.bookmarks);
++            }
++          }
++        }
++      } else {
++        out.error = "Its bookmarks file couldn't be read.";
++      }
++    }
++  }
++  if (history) {
++    // A copy: the browser may have its history open (and locked).
++    base::ScopedTempDir tmp;
++    if (tmp.CreateUniqueTempDir() && base::CopyFile(dir.Append("History"), tmp.GetPath().Append("History"))) {
++      base::CopyFile(dir.Append("History-journal"), tmp.GetPath().Append("History-journal"));
++      sql::Database db(sql::Database::Tag("FirefoxImporter"));  // the registered importer tag
++      if (db.Open(tmp.GetPath().Append("History"))) {
++        sql::Statement s(db.GetUniqueStatement(
++            "SELECT url, title, visit_count, typed_count, last_visit_time FROM urls "
++            "WHERE hidden = 0 AND (url LIKE 'http://%' OR url LIKE 'https://%') "
++            "ORDER BY last_visit_time DESC LIMIT ?"));
++        s.BindInt(0, kMaxPages);
++        while (s.Step()) {
++          history::URLRow row(GURL(s.ColumnStringView(0)));
++          if (!row.url().is_valid()) {
++            continue;
++          }
++          row.set_title(s.ColumnString16(1));
++          row.set_visit_count(std::max(1, s.ColumnInt(2)));
++          row.set_typed_count(s.ColumnInt(3));
++          row.set_last_visit(FromWebKit(s.ColumnInt64(4)));
++          row.set_hidden(false);
++          out.pages.push_back(std::move(row));
++        }
++      } else if (out.error.empty()) {
++        out.error = "Its history couldn't be opened.";
++      }
++    }
++  }
++  return out;
++}
++
++// Chromium's own importers (Firefox, Zen, Safari) run in a utility process and say when they're
++// done; this waits for that, then goes.
++class ImportWaiter : public importer::ImporterProgressObserver {
++ public:
++  explicit ImportWaiter(base::OnceCallback<void(ImportResult)> done) : done_(std::move(done)) {}
++  void ImportStarted() override {}
++  void ImportItemStarted(user_data_importer::ImportItem item) override {}
++  void ImportItemEnded(user_data_importer::ImportItem item) override {}
++  void ImportEnded() override {
++    ImportResult r;
++    r.bookmarks = r.pages = -1;  // done; Chromium's importers don't count
++    std::move(done_).Run(r);
++    delete this;
++  }
++
++ private:
++  base::OnceCallback<void(ImportResult)> done_;
++};
++
++}  // namespace
++
++std::vector<ImportSource> FindImportSources() {
++  base::ScopedBlockingCall blocking(FROM_HERE, base::BlockingType::MAY_BLOCK);
++  std::vector<ImportSource> out;
++  for (const ChromiumBrowser& b : kChromium) {
++    AddChromium(b, &out);
++  }
++  AddFirefoxFamily("Firefox", "Firefox", &out);
++  AddFirefoxFamily("Zen", "zen", &out);
++  AddSafari(&out);
++  return out;
++}
++
++void FindImportSourcesAsync(base::OnceCallback<void(std::vector<ImportSource>)> done) {
++  base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++                                               base::BindOnce(&FindImportSources), std::move(done));
++}
++
++void Import(Profile* profile,
++            const ImportSource& source,
++            bool bookmarks,
++            bool history,
++            base::OnceCallback<void(ImportResult)> done) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  bookmarks = bookmarks && source.bookmarks;
++  history = history && source.history;
++  if (!bookmarks && !history) {
++    std::move(done).Run(ImportResult());
++    return;
++  }
++  if (source.kind == ImportSource::Kind::kChromium) {
++    const std::u16string folder = u"Imported from " + base::UTF8ToUTF16(source.browser);
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++        base::BindOnce(&ReadChromium, source.path, bookmarks, history),
++        base::BindOnce(
++            [](Profile* profile, std::u16string folder, base::OnceCallback<void(ImportResult)> done, Loaded loaded) {
++              auto writer = base::MakeRefCounted<ProfileWriter>(profile);
++              ImportResult r;
++              r.error = loaded.error;
++              if (!loaded.bookmarks.empty()) {
++                writer->AddBookmarks(loaded.bookmarks, folder);
++                r.bookmarks = static_cast<int>(loaded.bookmarks.size());
++              }
++              if (!loaded.pages.empty()) {
++                writer->AddHistoryPage(loaded.pages, history::SOURCE_SAFARI_IMPORTED);
++                r.pages = static_cast<int>(loaded.pages.size());
++              }
++              std::move(done).Run(r);
++            },
++            profile, folder, std::move(done)));
++    return;
++  }
++  user_data_importer::SourceProfile sp;
++  sp.importer_name = base::UTF8ToUTF16(source.browser);
++  sp.importer_type =
++      source.kind == ImportSource::Kind::kSafari ? user_data_importer::TYPE_SAFARI : user_data_importer::TYPE_FIREFOX;
++  sp.source_path = source.kind == ImportSource::Kind::kSafari ? base::FilePath() : source.path;
++  sp.services_supported = user_data_importer::HISTORY | user_data_importer::FAVORITES;
++  sp.locale = g_browser_process->GetApplicationLocale();
++  sp.profile = base::UTF8ToUTF16(source.profile);
++  const uint16_t items = (bookmarks ? user_data_importer::FAVORITES : 0) | (history ? user_data_importer::HISTORY : 0);
++  auto* host = new ExternalProcessImporterHost();  // deletes itself when done
++  host->set_observer(new ImportWaiter(std::move(done)));
++  host->StartImportSettings(sp, profile, items, new ProfileWriter(profile));
++}
++
++}  // namespace tsubasa
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -65,6 +65,7 @@
+ #include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/tsubasa/extension_popup.h"
+ #include "chrome/browser/tsubasa/permission_hook.h"
++#include "chrome/browser/tsubasa/importer.h"
+ #include "chrome/browser/tsubasa/shield.h"
+ #include "components/permissions/permission_request.h"
+ #include "components/permissions/permission_uma_util.h"
+@@ -200,6 +201,8 @@ API_AVAILABLE(macos(14.0))
+ @property(copy) NSDictionary* (^searchEngines)(void);
+ @property(copy) void (^setSearchEngine)(NSUInteger index);
+ @property(copy) void (^developer)(TsubasaTab tab, uint32_t action);
++@property(copy) void (^importSources)(void (^done)(NSArray<NSDictionary*>*));
++@property(copy) void (^importFrom)(NSString* sourceId, BOOL bookmarks, BOOL history, void (^done)(NSDictionary*));
+ @end
+ 
+ @implementation TsubasaTabsDelegate
+@@ -272,6 +275,23 @@ API_AVAILABLE(macos(14.0))
+ - (void)tsubasaClearPartition:(uint64_t)partition {
+   if (self.clearPartition) self.clearPartition(partition);
+ }
++- (void)tsubasaImportSources:(void (^)(NSArray<NSDictionary*>*))done {
++  if (self.importSources) {
++    self.importSources(done);
++  } else {
++    done(@[]);
++  }
++}
++- (void)tsubasaImportFrom:(NSString*)sourceId
++                bookmarks:(BOOL)bookmarks
++                  history:(BOOL)history
++                     done:(void (^)(NSDictionary*))done {
++  if (self.importFrom) {
++    self.importFrom(sourceId, bookmarks, history, done);
++  } else {
++    done(@{@"error" : @"This browser can't import."});
++  }
++}
+ - (void)tsubasaStopFindingInTab:(TsubasaTab)tab {
+   if (self.stopFind) self.stopFind(tab);
+ }
+@@ -2408,6 +2428,81 @@ void PageHost::StartBrowserStrip() {
+       // Chrome closes the old page once nothing holds it.
+       base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, std::move(gone));
+     };
++    // Importing from other browsers (Settings › General): the sources found last, by id.
++    static base::NoDestructor<std::map<std::string, tsubasa::ImportSource>> import_sources;
++    delegate.importSources = ^(void (^done)(NSArray<NSDictionary*>*)) {
++      void (^reply)(NSArray<NSDictionary*>*) = [done copy];
++      tsubasa::FindImportSourcesAsync(base::BindOnce(
++          [](void (^reply)(NSArray<NSDictionary*>*), std::vector<tsubasa::ImportSource> found) {
++            NSMutableArray<NSDictionary*>* out = [NSMutableArray array];
++            import_sources->clear();
++            for (const tsubasa::ImportSource& s : found) {
++              (*import_sources)[s.id] = s;
++              NSMutableDictionary* d = [@{
++                @"id" : base::SysUTF8ToNSString(s.id),
++                @"browser" : base::SysUTF8ToNSString(s.browser),
++                @"profile" : base::SysUTF8ToNSString(s.profile),
++                @"kind" : @(static_cast<int>(s.kind)),
++                @"bookmarks" : @(s.bookmarks),
++                @"history" : @(s.history),
++              } mutableCopy];
++              if (!s.arc_sidebar.empty()) {
++                d[@"arcSidebar"] = base::SysUTF8ToNSString(s.arc_sidebar.value());
++              }
++              [out addObject:d];
++            }
++            reply(out);
++          },
++          reply));
++    };
++    delegate.importFrom = ^(NSString* sourceId, BOOL bookmarks, BOOL history, void (^done)(NSDictionary*)) {
++      void (^reply)(NSDictionary*) = [done copy];
++      auto it = import_sources->find(base::SysNSStringToUTF8(sourceId));
++      if (it == import_sources->end()) {
++        reply(@{@"error" : @"That browser isn't there any more."});
++        return;
++      }
++      tsubasa::Import(profile, it->second, bookmarks, history,
++                      base::BindOnce(
++                          [](void (^reply)(NSDictionary*), tsubasa::ImportResult r) {
++                            NSMutableDictionary* d =
++                                [@{@"bookmarks" : @(r.bookmarks), @"pages" : @(r.pages)} mutableCopy];
++                            if (!r.error.empty()) {
++                              d[@"error"] = base::SysUTF8ToNSString(r.error);
++                            }
++                            reply(d);
++                          },
++                          reply));
++    };
++    // Debugging: TSUBASA_TEST_IMPORT=<browser> lists the sources found and imports that browser's
++    // first profile at start (into this profile; use a throwaway one). Results go to the log.
++    if (const char* want = getenv("TSUBASA_TEST_IMPORT")) {
++      tsubasa::FindImportSourcesAsync(base::BindOnce(
++          [](Profile* profile, std::string want, std::vector<tsubasa::ImportSource> found) {
++            const tsubasa::ImportSource* pick = nullptr;
++            for (const tsubasa::ImportSource& s : found) {
++              LOG(WARNING) << "tsubasa: import source " << s.browser << " / " << s.profile << " bookmarks=" << s.bookmarks
++                           << " history=" << s.history << (s.arc_sidebar.empty() ? "" : " arc");
++              if (!pick && s.browser == want) {
++                pick = &s;
++              }
++            }
++            if (!pick) {
++              LOG(WARNING) << "tsubasa: import: no " << want;
++              return;
++            }
++            const base::TimeTicks start = base::TimeTicks::Now();
++            tsubasa::Import(profile, *pick, true, true,
++                            base::BindOnce(
++                                [](base::TimeTicks start, tsubasa::ImportResult r) {
++                                  LOG(WARNING) << "tsubasa: imported " << r.bookmarks << " bookmarks, " << r.pages
++                                               << " pages in " << (base::TimeTicks::Now() - start).InMilliseconds()
++                                               << " ms " << r.error;
++                                },
++                                start));
++          },
++          profile, std::string(want)));
++    }
+     delegate.clearPartition = ^(uint64_t partition) {
+       content::StoragePartition* storage = profile->GetStoragePartition(SpacePartition(profile, partition), /*can_create=*/false);
+       if (storage) {
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -124,6 +124,17 @@ typedef uint64_t TsubasaTab;
+ // setTab:developer:.
+ - (void)tsubasaDeveloper:(TsubasaTab)tab action:(uint32_t)action;
+ - (void)tsubasaSetSearchEngine:(NSUInteger)index;
++// Other browsers on this Mac to import from: each @"id", @"browser", @"profile", @"kind" (0 the
++// Chrome family, 1 Firefox/Zen, 2 Safari), @"bookmarks" and @"history" (BOOL: there's some to
++// import), @"arcSidebar" (Arc's StorableSidebar.json path, for its spaces; absent otherwise).
++// Safari without Full Disk Access is listed with neither.
++- (void)tsubasaImportSources:(void (^)(NSArray<NSDictionary<NSString*, id>*>* sources))done;
++// Imports a source's bookmarks and/or history; `done` gets @"bookmarks" and @"pages" (counts; -1:
++// imported, not counted) and @"error" (NSString, when something couldn't be read).
++- (void)tsubasaImportFrom:(NSString*)sourceId
++                bookmarks:(BOOL)bookmarks
++                  history:(BOOL)history
++                     done:(void (^)(NSDictionary<NSString*, id>* result))done;
+ @end
+ 
+ // NSView display links need macOS 14.

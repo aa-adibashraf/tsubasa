@@ -1,0 +1,80 @@
+Index: src/chrome/browser/tsubasa/navigate_hook.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/navigate_hook.h
++++ src/chrome/browser/tsubasa/navigate_hook.h
+@@ -46,6 +46,12 @@ inline NewTabSiteInstanceHook g_new_tab_
+ using ExternalUrlsHook = bool (*)(const std::vector<GURL>& urls);
+ inline ExternalUrlsHook g_external_urls_hook = nullptr;
+ 
++// A page's link under the pointer changed (empty: none): true when Tsubasa shows it itself (at
++// the bottom left of the page's frame) instead of Chrome's status bubble, which sits at the
++// corner of Chrome's window. Null when Tsubasa isn't running.
++using TargetURLHook = bool (*)(content::WebContents* contents, const GURL& url);
++inline TargetURLHook g_target_url_hook = nullptr;
++
+ }  // namespace tsubasa
+ 
+ #endif  // CHROME_BROWSER_TSUBASA_NAVIGATE_HOOK_H_
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -2306,6 +2306,20 @@ void PageHost::StartBrowserStrip() {
+             }
+           }));
+     }));
++    // Links under the pointer: Tsubasa previews them in the page's own frame (its own tabs only;
++    // Chrome's other windows keep their bubble).
++    tsubasa::g_target_url_hook = [](content::WebContents* contents, const GURL& url) -> bool {
++      const TsubasaTab tab = IdOf(contents);
++      if (!g_page_host || !tab || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->ContentsFor(tab)) {
++        return false;
++      }
++      TsubasaWindowController* controller = g_page_host->ui_->controller;
++      if (![controller respondsToSelector:@selector(setTab:hoverURL:)]) {
++        return false;
++      }
++      [controller setTab:tab hoverURL:url.is_valid() ? base::SysUTF8ToNSString(url.spec()) : @""];
++      return true;
++    };
+     tsubasa::g_shield_report_hook = [](content::WebContents* contents, int blocked, bool on) {
+       const TsubasaTab tab = IdOf(contents);
+       if (!g_page_host || !tab) {
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -277,6 +277,9 @@ API_AVAILABLE(macos(14.0))
+ // Memory, measured every few seconds: @"total" (MB: every process of the browser's, private
+ // footprint) and @"tabs" (tab id → MB: its renderer's, split among the pages sharing it).
+ - (void)setMemory:(NSDictionary<NSString*, id>*)memory;
++// The link under the pointer in a page (empty: none any more), for Tsubasa's preview of it at the
++// bottom left of the page's frame.
++- (void)setTab:(TsubasaTab)tab hoverURL:(NSString*)url;
+ // A web link from another app (Tsubasa as the default browser): opens in the mini window.
+ - (void)openExternalURL:(NSString*)url;
+ // The address Tsubasa has for a page (what it was restored from, or last showed); nil if none.
+Index: src/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+===================================================================
+--- src.orig/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
++++ src/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h"
+ 
++#include "chrome/browser/tsubasa/navigate_hook.h"  // nogncheck
+ #include "base/check_deref.h"
+ #include "base/feature_list.h"
+ #include "base/metrics/histogram_macros.h"
+@@ -843,6 +844,11 @@ void BrowserWebContentsDelegate::SetCont
+ 
+ void BrowserWebContentsDelegate::UpdateTargetURL(content::WebContents* source,
+                                                  const GURL& url) {
++#if BUILDFLAG(IS_MAC)
++  if (tsubasa::g_target_url_hook && tsubasa::g_target_url_hook(source, url)) {
++    return;
++  }
++#endif
+   std::vector<StatusBubble*> status_bubbles =
+       browser_ui_controller_->GetStatusBubbles();
+   for (StatusBubble* status_bubble : status_bubbles) {

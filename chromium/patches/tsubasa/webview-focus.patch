@@ -1,0 +1,20 @@
+Index: src/ui/views/controls/webview/webview.cc
+===================================================================
+--- src.orig/ui/views/controls/webview/webview.cc
++++ src/ui/views/controls/webview/webview.cc
+@@ -582,6 +582,15 @@ void WebView::DidToggleFullscreenModeFor
+ 
+ void WebView::OnWebContentsFocused(
+     content::RenderWidgetHost* render_widget_host) {
++#if BUILDFLAG(IS_MAC)
++  // Tsubasa: the page has been moved into another window (its mini window) and took the keyboard
++  // there. Focusing this view would make its own window (the browser's) key and take it back.
++  if (web_contents() && GetWidget() &&
++      Widget::GetWidgetForNativeView(web_contents()->GetNativeView()) != GetWidget()) {
++    web_contents_focused_callbacks_.Notify(this);
++    return;
++  }
++#endif
+   RequestFocusWithReason(FocusManager::FocusChangeReason::kFocusNativeView);
+   web_contents_focused_callbacks_.Notify(this);
+ }

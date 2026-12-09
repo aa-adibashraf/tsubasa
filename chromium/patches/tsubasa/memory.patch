@@ -1,0 +1,90 @@
+Index: src/chrome/browser/tsubasa/BUILD.gn
+===================================================================
+--- src.orig/chrome/browser/tsubasa/BUILD.gn
++++ src/chrome/browser/tsubasa/BUILD.gn
+@@ -46,6 +46,7 @@ source_set("tsubasa") {
+     "//services/media_session/public/cpp",
+     "//services/media_session/public/mojom",
+     "//services/network/public/cpp",
++    "//services/resource_coordinator/public/cpp/memory_instrumentation",
+     "//services/network/public/mojom",
+     "//net",
+     "//services/viz/privileged/mojom/compositing",
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -66,6 +66,9 @@
+ #include "chrome/browser/tsubasa/extension_popup.h"
+ #include "chrome/browser/tsubasa/permission_hook.h"
+ #include "chrome/browser/tsubasa/importer.h"
++#include "base/timer/timer.h"
++#include "content/public/browser/render_process_host.h"
++#include "services/resource_coordinator/public/cpp/memory_instrumentation/memory_instrumentation.h"
+ #include "chrome/browser/tsubasa/shield.h"
+ #include "components/permissions/permission_request.h"
+ #include "components/permissions/permission_uma_util.h"
+@@ -2260,6 +2263,49 @@ void PageHost::StartBrowserStrip() {
+         it->second->Answer(answer);  // may destroy it
+       }
+     };
++    // Memory: every process's private footprint, every 10 s; a renderer's split among its pages.
++    static base::NoDestructor<base::RepeatingTimer> memory_timer;
++    memory_timer->Start(FROM_HERE, base::Seconds(10), base::BindRepeating([] {
++      auto* instrumentation = memory_instrumentation::MemoryInstrumentation::GetInstance();
++      if (!instrumentation || !g_page_host || !g_page_host->browser_strip_) {
++        return;
++      }
++      instrumentation->RequestPrivateMemoryFootprint(
++          base::kNullProcessId,
++          base::BindOnce([](memory_instrumentation::mojom::RequestOutcome outcome,
++                            std::unique_ptr<memory_instrumentation::GlobalMemoryDump> dump) {
++            if (!dump || !g_page_host || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->model_) {
++              return;
++            }
++            std::map<base::ProcessId, uint64_t> kb;
++            uint64_t total = 0;
++            for (const auto& process : dump->process_dumps()) {
++              kb[process.pid()] = process.os_dump().private_footprint_kb;
++              total += process.os_dump().private_footprint_kb;
++            }
++            TabStripModel* model = g_page_host->browser_strip_->model_;
++            std::map<base::ProcessId, std::vector<TsubasaTab>> pages;
++            for (int i = 0; i < model->count(); ++i) {
++              content::WebContents* contents = model->GetWebContentsAt(i);
++              content::RenderProcessHost* process =
++                  contents && contents->GetPrimaryMainFrame() ? contents->GetPrimaryMainFrame()->GetProcess() : nullptr;
++              if (process && process->IsReady() && !contents->WasDiscarded()) {
++                pages[process->GetProcess().Pid()].push_back(IdOf(contents));
++              }
++            }
++            NSMutableDictionary* tabs = [NSMutableDictionary dictionary];
++            for (const auto& [pid, ids] : pages) {
++              const uint64_t mb = kb.count(pid) ? kb[pid] / 1024 / ids.size() : 0;
++              for (TsubasaTab id : ids) {
++                tabs[@(id)] = @(mb);
++              }
++            }
++            TsubasaWindowController* controller = g_page_host->ui_->controller;
++            if ([controller respondsToSelector:@selector(setMemory:)]) {
++              [controller setMemory:@{@"total" : @(total / 1024), @"tabs" : tabs}];
++            }
++          }));
++    }));
+     tsubasa::g_shield_report_hook = [](content::WebContents* contents, int blocked, bool on) {
+       const TsubasaTab tab = IdOf(contents);
+       if (!g_page_host || !tab) {
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -274,6 +274,9 @@ API_AVAILABLE(macos(14.0))
+ // A page's shield (ad and tracker blocking): @"blocked" (requests blocked on the page it shows),
+ // @"on" (BOOL: off when the person turned it off for the site, or everywhere).
+ - (void)setTab:(TsubasaTab)tab shield:(NSDictionary<NSString*, id>*)state;
++// Memory, measured every few seconds: @"total" (MB: every process of the browser's, private
++// footprint) and @"tabs" (tab id → MB: its renderer's, split among the pages sharing it).
++- (void)setMemory:(NSDictionary<NSString*, id>*)memory;
+ // A web link from another app (Tsubasa as the default browser): opens in the mini window.
+ - (void)openExternalURL:(NSString*)url;
+ // The address Tsubasa has for a page (what it was restored from, or last showed); nil if none.

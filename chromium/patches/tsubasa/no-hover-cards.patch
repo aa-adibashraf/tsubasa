@@ -1,0 +1,31 @@
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -2080,6 +2080,10 @@ PageHost::PageHost(Profile* profile) : p
+   g_page_host = this;
+   profile_observation_.Observe(profile);
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(kBrowserSwitch)) {
++    // Chrome's own tab strip is still under Tsubasa's view and sees the pointer: without this,
++    // hovering where its (hidden) tabs sit shows their hover cards, for tabs of every space.
++    // ungoogled's tab-hover-cards switch is read each time a card would show.
++    base::CommandLine::ForCurrentProcess()->AppendSwitchASCII("tab-hover-cards", "none");
+     StartBrowserStrip();
+     return;
+   }
+Index: src/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.cc
+===================================================================
+--- src.orig/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.cc
++++ src/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.cc
+@@ -300,6 +300,11 @@ bool TabHoverCardController::IsHoverCard
+ void TabHoverCardController::UpdateHoverCard(
+     HoverCardAnchorTarget* anchor_target,
+     TabSlotController::HoverCardUpdateType update_type) {
++  // Tsubasa (and ungoogled's tab-hover-cards=none): no hover cards, whichever tab view asks.
++  // Chrome's tab strip sits hidden under Tsubasa's view and would show them for every space.
++  if (base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("tab-hover-cards") == "none") {
++    anchor_target = nullptr;
++  }
+   if (hide_hover_card_lock_count_ > 0) {
+     anchor_target = nullptr;
+     update_type = TabSlotController::HoverCardUpdateType::kAnimating;

@@ -1,0 +1,23 @@
+// Copyright 2026 Adib Ashraf
+// You can use, redistribute, and/or modify this source code under
+// the terms of the GPL-3.0 license that can be found in the LICENSE file.
+
+CANVAS_DIMENSIONS, 256,
+NEW_PATH,
+PATH_COLOR_ARGB, 0xFF, 0x2B, 0x6B, 0xEE,
+ROUND_RECT, 0, 0, 256, 256, 67,
+NEW_PATH,
+PATH_COLOR_ARGB, 0xFF, 0xFF, 0xFF, 0xFF,
+FILL_RULE_NONZERO,
+MOVE_TO, 56.63f, 184.55f,
+CUBIC_TO, 77.69f, 132.29f, 124.49f, 81.59f, 195.47f, 57.41f,
+CUBIC_TO, 171.29f, 103.43f, 121.37f, 143.99f, 65.21f, 188.45f,
+CLOSE,
+MOVE_TO, 77.69f, 188.45f,
+CUBIC_TO, 108.89f, 150.23f, 147.89f, 123.71f, 199.37f, 113.57f,
+CUBIC_TO, 173.63f, 143.99f, 132.29f, 168.17f, 83.93f, 193.13f,
+CLOSE,
+MOVE_TO, 98.75f, 194.69f,
+CUBIC_TO, 129.95f, 175.19f, 163.49f, 165.05f, 197.03f, 164.27f,
+CUBIC_TO, 172.85f, 184.55f, 140.87f, 195.47f, 104.21f, 198.59f,
+CLOSE

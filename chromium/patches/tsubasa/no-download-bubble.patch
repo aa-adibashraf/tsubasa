@@ -1,0 +1,36 @@
+Index: src/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
+===================================================================
+--- src.orig/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
++++ src/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
+@@ -11,6 +11,7 @@ DEFINE_USER_DATA(DownloadToolbarUIContro
+ #include <optional>
+ #include <string>
+ 
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/location.h"
+ #include "base/memory/raw_ptr.h"
+@@ -285,6 +286,12 @@ void DownloadToolbarUIController::OpenSe
+ // we do not show the partial view. If the partial view is already showing,
+ // there is nothing to do here, the controller should update the partial view.
+ void DownloadToolbarUIController::ShowDetails() {
++  // Tsubasa: its own downloads (the tab bar's fly-in and list) show new downloads. Chrome's
++  // toolbar sits hidden under Tsubasa's view, but this partial view still opened as its own
++  // window over the page, anchored to that hidden button.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("tsubasa-browser")) {
++    return;
++  }
+   if (bubble_delegate_ || pending_bubble_) {
+     return;
+   }
+@@ -502,7 +509,9 @@ void DownloadToolbarUIController::ShowPe
+   }
+   CHECK(show_download_started_animation_);
+   has_pending_download_started_animation_ = false;
+-  if (!gfx::Animation::ShouldRenderRichAnimation()) {
++  // Tsubasa flies new downloads to its own tab bar; Chrome's would fly to its hidden button.
++  if (!gfx::Animation::ShouldRenderRichAnimation() ||
++      base::CommandLine::ForCurrentProcess()->HasSwitch("tsubasa-browser")) {
+     return;
+   }
+   tabs::TabInterface* const tab =

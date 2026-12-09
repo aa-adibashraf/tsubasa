@@ -1,0 +1,54 @@
+Index: src/chrome/browser/extensions/api/messaging/launch_context_posix.cc
+===================================================================
+--- src.orig/chrome/browser/extensions/api/messaging/launch_context_posix.cc
++++ src/chrome/browser/extensions/api/messaging/launch_context_posix.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <memory>
+ #include <utility>
++#include <vector>
+ 
+ #include "base/command_line.h"
+ #include "base/files/file_util.h"
+@@ -35,6 +36,29 @@ base::FilePath FindManifestInDir(int dir
+   return base::FilePath();
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++// Tsubasa: apps install their hosts' manifests for Chrome (Apple's iCloud Passwords helper only
++// puts com.apple.passwordmanager.json in /Library/Google/Chrome/NativeMessagingHosts), so after
++// Tsubasa's own folders, look in Chrome's. A manifest's allowed_origins still decides which
++// extensions may talk to its host.
++base::FilePath FindManifestInChromeDirs(const std::string& host_name,
++                                        bool allow_user_level_hosts) {
++  std::vector<base::FilePath> dirs;
++  if (allow_user_level_hosts) {
++    dirs.push_back(base::GetHomeDir().Append(
++        "Library/Application Support/Google/Chrome/NativeMessagingHosts"));
++  }
++  dirs.push_back(base::FilePath("/Library/Google/Chrome/NativeMessagingHosts"));
++  for (const base::FilePath& dir : dirs) {
++    base::FilePath path = dir.Append(host_name + ".json");
++    if (base::PathExists(path)) {
++      return path;
++    }
++  }
++  return base::FilePath();
++}
++#endif  // BUILDFLAG(IS_MAC)
++
+ }  // namespace
+ 
+ // static
+@@ -48,6 +72,11 @@ base::FilePath LaunchContext::FindManife
+   if (result.empty()) {
+     result = FindManifestInDir(chrome::DIR_NATIVE_MESSAGING, host_name);
+   }
++#if BUILDFLAG(IS_MAC)
++  if (result.empty()) {
++    result = FindManifestInChromeDirs(host_name, allow_user_level_hosts);
++  }
++#endif
+ 
+   if (result.empty()) {
+     error_message = "Can't find native messaging host " + host_name;

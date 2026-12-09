@@ -1,0 +1,189 @@
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -219,6 +219,7 @@ API_AVAILABLE(macos(14.0))
+ @property(copy) void (^frameScript)(NSString* script, TsubasaTab tab, NSInteger frame, void (^done)(id));
+ @property(copy) NSPoint (^framePoint)(NSPoint point, NSInteger frame, TsubasaTab tab);
+ @property(copy) void (^agentWorking)(TsubasaTab tab, BOOL working);
++@property(copy) void (^protocol)(NSString* method, NSDictionary* params, TsubasaTab tab, void (^done)(NSDictionary*, NSString*));
+ @property(copy) void (^importFrom)(NSString* sourceId, BOOL bookmarks, BOOL history, void (^done)(NSDictionary*));
+ @end
+ 
+@@ -315,6 +316,16 @@ API_AVAILABLE(macos(14.0))
+ - (BOOL)tsubasaAgentInput:(NSDictionary*)event tab:(TsubasaTab)tab {
+   return self.agentInput ? self.agentInput(event, tab) : NO;
+ }
++- (void)tsubasaProtocol:(NSString*)method
++                 params:(NSDictionary*)params
++                    tab:(TsubasaTab)tab
++                   done:(void (^)(NSDictionary*, NSString*))done {
++  if (self.protocol) {
++    self.protocol(method, params, tab, done);
++  } else {
++    done(nil, @"no protocol");
++  }
++}
+ - (void)tsubasaAgentTab:(TsubasaTab)tab working:(BOOL)working {
+   if (self.agentWorking) self.agentWorking(tab, working);
+ }
+@@ -923,6 +934,111 @@ static std::vector<GURL>& PeekPending()
+ // DevTools' frontend): the cache off, network throttling, colour scheme and reduced motion, and
+ // how many errors its console has had since it last loaded. Made on first use; gone with the tab.
+ API_AVAILABLE(macos(14.0))
++// An agent's DevTools protocol session on a tab (-tsubasaProtocol:params:tab:done:): commands with
++// their replies by id, events to the controller. Made for the tab's current page; a page swapped
++// (sleep, a discard) gets a fresh one.
++class TsubasaAgentProtocol : public content::DevToolsAgentHostClient {
++ public:
++  using Done = void (^)(NSDictionary*, NSString*);
++  TsubasaAgentProtocol(TsubasaTab tab, content::WebContents* contents, TsubasaWindowController* controller)
++      : tab_(tab), contents_(contents), controller_(controller) {}
++  ~TsubasaAgentProtocol() override {
++    for (auto& [id, done] : waiting_) {
++      done(nil, @"the page went away");
++    }
++    if (host_) {
++      host_->DetachClient(this);
++    }
++  }
++  static std::map<TsubasaTab, std::unique_ptr<TsubasaAgentProtocol>>& All() {
++    static base::NoDestructor<std::map<TsubasaTab, std::unique_ptr<TsubasaAgentProtocol>>> all;
++    return *all;
++  }
++  static TsubasaAgentProtocol* For(content::WebContents* contents, TsubasaTab tab, TsubasaWindowController* controller) {
++    auto it = All().find(tab);
++    if (it != All().end()) {
++      if (it->second->contents_ == contents && it->second->host_) {
++        return it->second.get();
++      }
++      All().erase(it);
++    }
++    if (!contents) {
++      return nullptr;
++    }
++    scoped_refptr<content::DevToolsAgentHost> host = content::DevToolsAgentHost::GetOrCreateFor(contents);
++    auto client = std::make_unique<TsubasaAgentProtocol>(tab, contents, controller);
++    if (!host || !host->AttachClient(client.get())) {
++      return nullptr;
++    }
++    client->host_ = host;
++    TsubasaAgentProtocol* raw = client.get();
++    All()[tab] = std::move(client);
++    return raw;
++  }
++  void Send(NSString* method, NSDictionary* params, Done done) {
++    const int id = ++next_id_;
++    NSDictionary* message = @{@"id" : @(id), @"method" : method ?: @"", @"params" : params ?: @{}};
++    NSData* data = [NSJSONSerialization dataWithJSONObject:message options:0 error:nil];
++    if (!data || !host_) {
++      done(nil, @"can't send that");
++      return;
++    }
++    waiting_[id] = [done copy];
++    host_->DispatchProtocolMessage(
++        this, base::span<const uint8_t>(static_cast<const uint8_t*>(data.bytes), static_cast<size_t>(data.length)));
++  }
++
++  // content::DevToolsAgentHostClient:
++  void DispatchProtocolMessage(content::DevToolsAgentHost* agent_host, base::span<const uint8_t> message) override {
++    NSData* data = [NSData dataWithBytes:message.data() length:message.size()];
++    NSDictionary* dict = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
++    if (![dict isKindOfClass:NSDictionary.class]) {
++      return;
++    }
++    if (NSNumber* id = dict[@"id"]) {
++      auto it = waiting_.find(id.intValue);
++      if (it == waiting_.end()) {
++        return;
++      }
++      Done done = it->second;
++      waiting_.erase(it);
++      NSDictionary* error = dict[@"error"];
++      if ([error isKindOfClass:NSDictionary.class]) {
++        done(nil, error[@"message"] ?: @"failed");
++      } else {
++        done([dict[@"result"] isKindOfClass:NSDictionary.class] ? dict[@"result"] : @{}, nil);
++      }
++      return;
++    }
++    NSString* method = dict[@"method"];
++    TsubasaWindowController* controller = controller_;
++    if (![method isKindOfClass:NSString.class] || !controller) {
++      return;
++    }
++    if ([controller respondsToSelector:@selector(tsubasaTab:protocolEvent:params:)]) {
++      [controller tsubasaTab:tab_
++               protocolEvent:method
++                      params:[dict[@"params"] isKindOfClass:NSDictionary.class] ? dict[@"params"] : @{}];
++    }
++  }
++  void AgentHostClosed(content::DevToolsAgentHost* agent_host) override {
++    host_ = nullptr;
++    const TsubasaTab tab = tab_;
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce([](TsubasaTab tab) {
++                                                               All().erase(tab);
++                                                             },
++                                                             tab));
++  }
++
++ private:
++  TsubasaTab tab_;
++  raw_ptr<content::WebContents> contents_;
++  __weak TsubasaWindowController* controller_;
++  scoped_refptr<content::DevToolsAgentHost> host_;
++  int next_id_ = 0;
++  std::map<int, Done> waiting_;
++};
++
+ class TsubasaDevClient : public content::DevToolsAgentHostClient {
+  public:
+   TsubasaDevClient(TsubasaTab tab, TsubasaWindowController* controller) : tab_(tab), controller_(controller) {}
+@@ -2718,6 +2834,19 @@ void PageHost::StartBrowserStrip() {
+       const gfx::PointF p = view->TransformPointToRootCoordSpaceF(gfx::PointF(point.x, point.y));
+       return NSMakePoint(p.x(), p.y());
+     };
++    delegate.protocol = ^(NSString* method, NSDictionary* params, TsubasaTab tab, void (^done)(NSDictionary*, NSString*)) {
++      if ([method isEqualToString:@"_detach"]) {
++        TsubasaAgentProtocol::All().erase(tab);
++        done(@{}, nil);
++        return;
++      }
++      TsubasaAgentProtocol* session = TsubasaAgentProtocol::For(strip->ContentsFor(tab), tab, ui_ ? ui_->controller : nil);
++      if (!session) {
++        done(nil, @"no page");
++        return;
++      }
++      session->Send(method, params, done);
++    };
+     static base::NoDestructor<std::map<TsubasaTab, base::ScopedClosureRunner>> agent_awake;
+     delegate.agentWorking = ^(TsubasaTab tab, BOOL working) {
+       if (!working) {
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -151,6 +151,14 @@ typedef uint64_t TsubasaTab;
+ - (void)tsubasaRunScript:(NSString*)script inTab:(TsubasaTab)tab frame:(NSInteger)frame done:(void (^)(id _Nullable result))done;
+ // A point in a frame (its DIPs) in the page's own DIPs, where input to the page reaches it.
+ - (NSPoint)tsubasaPoint:(NSPoint)point inFrame:(NSInteger)frame tab:(TsubasaTab)tab;
++// The DevTools protocol on a tab's page, for agents (file uploads, JavaScript dialogs, drags): one
++// session per tab, made on first use (no infobar; it's the browser's own). `done` gets the
++// command's result, or an error. Method @"_detach" ends the session. Its events go to the
++// controller's -tsubasaTab:protocolEvent:params: once a domain is enabled.
++- (void)tsubasaProtocol:(NSString*)method
++                 params:(nullable NSDictionary<NSString*, id>*)params
++                    tab:(TsubasaTab)tab
++                   done:(void (^)(NSDictionary<NSString*, id>* _Nullable result, NSString* _Nullable error))done;
+ // Imports a source's bookmarks and/or history; `done` gets @"bookmarks" and @"pages" (counts; -1:
+ // imported, not counted) and @"error" (NSString, when something couldn't be read).
+ - (void)tsubasaImportFrom:(NSString*)sourceId
+@@ -317,6 +325,8 @@ API_AVAILABLE(macos(14.0))
+ - (BOOL)snapshotTo:(NSString*)path;
+ // Where a tab's column is now, in window coordinates (for tests).
+ - (NSRect)windowFrameOfTab:(TsubasaTab)tab;
++// An event from a tab's protocol session (-tsubasaProtocol:params:tab:done:).
++- (void)tsubasaTab:(TsubasaTab)tab protocolEvent:(NSString*)method params:(NSDictionary<NSString*, id>*)params;
+ 
+ @end
+ 

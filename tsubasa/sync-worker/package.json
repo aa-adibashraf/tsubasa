@@ -1,0 +1,16 @@
+{
+  "name": "tsubasa-sync-worker",
+  "private": true,
+  "description": "Tsubasa's sync relay: one Durable Object per room, storing sealed blobs it can't read.",
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "dev": "wrangler dev --local --port 8787",
+    "deploy": "wrangler deploy",
+    "test": "node test/relay.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.170.0",
+    "@cloudflare/workers-types": "^5.20261129.1",
+    "typescript": "^5.9.3"
+  }
+}

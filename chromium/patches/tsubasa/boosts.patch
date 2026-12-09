@@ -1,0 +1,180 @@
+Index: src/chrome/browser/tsubasa/BUILD.gn
+===================================================================
+--- src.orig/chrome/browser/tsubasa/BUILD.gn
++++ src/chrome/browser/tsubasa/BUILD.gn
+@@ -26,6 +26,8 @@ source_set("tsubasa") {
+     "permission_hook.h",
+     "shield.h",
+     "shield.mm",
++    "boosts.h",
++    "boosts.mm",
+     "tsubasa_window.h",
+     "surface_exporter.cc",
+     "surface_exporter.h",
+Index: src/chrome/browser/tsubasa/boosts.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/boosts.h
+@@ -0,0 +1,23 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#ifndef CHROME_BROWSER_TSUBASA_BOOSTS_H_
++#define CHROME_BROWSER_TSUBASA_BOOSTS_H_
++
++namespace content {
++class WebContents;
++}  // namespace content
++
++namespace tsubasa {
++
++// Boosts: the person's own changes to sites (Tsubasa's UI keeps them: tsubasa_boosts.mm). As a
++// page commits, the browser asks the UI for its script and runs it in Tsubasa's isolated world.
++// From the loaded libtsubasa_mac; false when it has no boosts (an older one).
++bool InstallBoosts(void* dylib);
++
++// Watches a tab's pages for boosts (once per tab; more calls do nothing).
++void WatchForBoosts(content::WebContents* contents);
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_BOOSTS_H_
+Index: src/chrome/browser/tsubasa/boosts.mm
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/boosts.mm
+@@ -0,0 +1,79 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#include "chrome/browser/tsubasa/boosts.h"
++
++#include <dlfcn.h>
++
++#include <string>
++
++#include "base/functional/callback_helpers.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "url/gurl.h"
++
++namespace tsubasa {
++
++namespace {
++
++char* (*g_script)(const char* url) = nullptr;
++void (*g_free)(char* s) = nullptr;
++
++// A tab's boosts: each page's script, as it commits (before the page's own scripts have done
++// much: styles are in before it first paints, scripts wait for its document to be ready).
++class BoostTab : public content::WebContentsObserver, public content::WebContentsUserData<BoostTab> {
++ public:
++  ~BoostTab() override = default;
++
++  void DidFinishNavigation(content::NavigationHandle* handle) override {
++    if (!g_script || !handle->IsInPrimaryMainFrame() || !handle->HasCommitted() || handle->IsSameDocument() ||
++        handle->IsErrorPage()) {
++      return;
++    }
++    const GURL& url = handle->GetURL();
++    content::RenderFrameHost* frame = handle->GetRenderFrameHost();
++    if (!frame || !url.SchemeIsHTTPOrHTTPS()) {
++      return;
++    }
++    char* script = g_script(url.spec().c_str());
++    if (!script) {
++      return;
++    }
++    std::u16string js = base::UTF8ToUTF16(script);
++    g_free(script);
++    frame->ExecuteJavaScriptInIsolatedWorld(js, base::NullCallback(), ISOLATED_WORLD_ID_CHROME_INTERNAL);
++  }
++
++ private:
++  explicit BoostTab(content::WebContents* contents)
++      : content::WebContentsObserver(contents), content::WebContentsUserData<BoostTab>(*contents) {}
++  friend class content::WebContentsUserData<BoostTab>;
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(BoostTab);
++
++}  // namespace
++
++bool InstallBoosts(void* dylib) {
++  g_script = reinterpret_cast<decltype(g_script)>(dlsym(dylib, "tsubasa_boosts_script"));
++  g_free = reinterpret_cast<decltype(g_free)>(dlsym(dylib, "tsubasa_boosts_free"));
++  if (!g_script || !g_free) {
++    g_script = nullptr;
++    return false;
++  }
++  return true;
++}
++
++void WatchForBoosts(content::WebContents* contents) {
++  if (contents && g_script) {
++    BoostTab::CreateForWebContents(contents);
++  }
++}
++
++}  // namespace tsubasa
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -78,6 +78,7 @@
+ #include "base/timer/timer.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "services/resource_coordinator/public/cpp/memory_instrumentation/memory_instrumentation.h"
++#include "chrome/browser/tsubasa/boosts.h"
+ #include "chrome/browser/tsubasa/shield.h"
+ #include "components/permissions/permission_request.h"
+ #include "components/permissions/permission_uma_util.h"
+@@ -561,6 +562,10 @@ Class TsubasaControllerClass(NSString* d
+   if (!tsubasa::InstallShield(handle)) {
+     LOG(WARNING) << "tsubasa: this libtsubasa_mac has no shield; nothing is blocked";
+   }
++  // Boosts: each page's, from the UI, as it commits.
++  if (!tsubasa::InstallBoosts(handle)) {
++    LOG(WARNING) << "tsubasa: this libtsubasa_mac has no boosts";
++  }
+   Class cls = NSClassFromString(@"TsubasaWindowController");
+   if (!cls) {
+     *error = [NSString stringWithFormat:@"%@ has no TsubasaWindowController (is it libtsubasa_mac.dylib?)", dylib];
+Index: src/chrome/browser/tsubasa/shield.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/shield.mm
++++ src/chrome/browser/tsubasa/shield.mm
+@@ -3,6 +3,8 @@
+ 
+ #include "chrome/browser/tsubasa/shield.h"
+ 
++#include "chrome/browser/tsubasa/boosts.h"
++
+ #include <dlfcn.h>
+ 
+ #include <string>
+@@ -348,6 +350,7 @@ void MaybeProxyForShield(content::Browse
+   if (frame) {
+     if (content::WebContents* contents = content::WebContents::FromRenderFrameHost(frame)) {
+       ShieldTab::CreateForWebContents(contents);
++      WatchForBoosts(contents);
+     }
+   }
+   std::string top;
+@@ -385,6 +388,10 @@ void MaybeProxyForShield(content::Browse
+ }
+ 
+ void MaybeAddShieldThrottle(content::NavigationThrottleRegistry& registry) {
++  // Every page navigation passes here before it commits: its tab watches for boosts from now.
++  if (registry.GetNavigationHandle().IsInPrimaryMainFrame()) {
++    WatchForBoosts(registry.GetNavigationHandle().GetWebContents());
++  }
+   if (g_shield && registry.GetNavigationHandle().IsInPrimaryMainFrame()) {
+     registry.AddThrottle(std::make_unique<ShieldThrottle>(registry));
+   }

@@ -1,0 +1,33 @@
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -136,6 +136,7 @@
+ #include "components/omnibox/browser/autocomplete_provider.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/common/webui_url_constants.h"
++#include "extensions/common/constants.h"
+ #include "url/url_constants.h"
+ #include "components/omnibox/browser/autocomplete_classifier.h"
+ #include "components/omnibox/browser/autocomplete_match.h"
+@@ -1234,12 +1235,19 @@ class PageHost::BrowserStrip : public Ta
+           const bool active = selection.active_tab_changed() && selection.new_contents == added.contents;
+           [controller addTab:id view:ViewOf(added.contents) append:NO active:active];
+           PushTab(controller, added.contents, id);
+-          // A ⇧-clicked link: Peek. Otherwise a link from another page may be.
++          // A ⇧-clicked link: Peek. So are the browser's own pages it opens itself (Manage
++          // extensions, an extension's options, a settings page a menu or a page opens): they're
++          // a look at something, not a page for the strip. Typed into ⌘T they stay pages.
+           auto& pending = PeekPending();
+           const GURL url = added.contents->GetVisibleURL();
++          const bool browser_page = !g_opening_typed && !g_restoring_asleep &&
++                                    ((url.SchemeIs(content::kChromeUIScheme) && url.host() != chrome::kChromeUINewTabHost) ||
++                                     url.SchemeIs(extensions::kExtensionScheme));
+           if (auto it = std::find(pending.begin(), pending.end(), url); it != pending.end()) {
+             pending.erase(it);
+             [controller peekTab:id];
++          } else if (browser_page && active) {
++            [controller peekTab:id];
+           } else if (tabs::TabInterface* opener = g_opening_typed ? nullptr : model->GetOpenerOfTabAt(added.index)) {
+             [controller tabOpened:id fromTab:IdOf(opener->GetContents())];
+           }

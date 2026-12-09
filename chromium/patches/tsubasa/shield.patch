@@ -1,0 +1,598 @@
+Index: src/chrome/browser/chrome_content_browser_client.cc
+===================================================================
+--- src.orig/chrome/browser/chrome_content_browser_client.cc
++++ src/chrome/browser/chrome_content_browser_client.cc
+@@ -204,6 +204,9 @@
+ #include "chrome/browser/task_manager/task_manager_interface.h"
+ #include "chrome/browser/tracing/chrome_tracing_delegate.h"
+ #include "chrome/browser/translate/translate_service.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/tsubasa/shield.h"  // nogncheck
++#endif
+ #include "chrome/browser/ui/blocked_content/blocked_window_params.h"
+ #include "chrome/browser/ui/blocked_content/chrome_popup_navigation_delegate.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+@@ -5787,6 +5790,9 @@ void ChromeContentBrowserClient::RemoveP
+ 
+ void ChromeContentBrowserClient::CreateThrottlesForNavigation(
+     content::NavigationThrottleRegistry& registry) {
++#if BUILDFLAG(IS_MAC)
++  tsubasa::MaybeAddShieldThrottle(registry);
++#endif
+   CreateAndAddChromeThrottlesForNavigation(registry);
+ }
+ 
+@@ -6933,6 +6939,12 @@ void ChromeContentBrowserClient::WillCre
+     network::mojom::URLLoaderFactoryOverridePtr* factory_override,
+     scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
+     bool is_for_network_service) {
++#if BUILDFLAG(IS_MAC)
++  // Tsubasa's shield first: what it blocks never reaches extensions or the network.
++  tsubasa::MaybeProxyForShield(browser_context, frame, type, request_initiator,
++                               isolation_info, factory_builder);
++#endif
++
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+   auto* web_request_api =
+       extensions::BrowserContextKeyedAPIFactory<extensions::WebRequestAPI>::Get(
+Index: src/chrome/browser/tsubasa/BUILD.gn
+===================================================================
+--- src.orig/chrome/browser/tsubasa/BUILD.gn
++++ src/chrome/browser/tsubasa/BUILD.gn
+@@ -20,6 +20,8 @@ source_set("tsubasa") {
+     "page_host.mm",
+     "devtools_hook.h",
+     "permission_hook.h",
++    "shield.h",
++    "shield.mm",
+     "tsubasa_window.h",
+     "surface_exporter.cc",
+     "surface_exporter.h",
+@@ -41,6 +43,9 @@ source_set("tsubasa") {
+     "//mojo/public/cpp/bindings",
+     "//services/media_session/public/cpp",
+     "//services/media_session/public/mojom",
++    "//services/network/public/cpp",
++    "//services/network/public/mojom",
++    "//net",
+     "//services/viz/privileged/mojom/compositing",
+     "//third_party/blink/public/common:headers",
+     "//ui/base",
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -65,6 +65,7 @@
+ #include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/tsubasa/extension_popup.h"
+ #include "chrome/browser/tsubasa/permission_hook.h"
++#include "chrome/browser/tsubasa/shield.h"
+ #include "components/permissions/permission_request.h"
+ #include "components/permissions/permission_uma_util.h"
+ #include "components/permissions/permission_util.h"
+@@ -444,10 +445,15 @@ NSMutableArray<NSWindow*>* PageWindows()
+ // UI changes never need a Chromium rebuild. Its controller class is reached by
+ // name: nothing here links against it.
+ Class TsubasaControllerClass(NSString* dylib, NSString** error) {
+-  if (!dlopen(dylib.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL)) {
++  void* handle = dlopen(dylib.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
++  if (!handle) {
+     *error = [NSString stringWithFormat:@"dlopen: %s", dlerror()];
+     return nil;
+   }
++  // The shield's engine is in the dylib's core: the browser asks it for each request.
++  if (!tsubasa::InstallShield(handle)) {
++    LOG(WARNING) << "tsubasa: this libtsubasa_mac has no shield; nothing is blocked";
++  }
+   Class cls = NSClassFromString(@"TsubasaWindowController");
+   if (!cls) {
+     *error = [NSString stringWithFormat:@"%@ has no TsubasaWindowController (is it libtsubasa_mac.dylib?)", dylib];
+@@ -2225,6 +2231,16 @@ void PageHost::StartBrowserStrip() {
+         it->second->Answer(answer);  // may destroy it
+       }
+     };
++    tsubasa::g_shield_report_hook = [](content::WebContents* contents, int blocked, bool on) {
++      const TsubasaTab tab = IdOf(contents);
++      if (!g_page_host || !tab) {
++        return;
++      }
++      TsubasaWindowController* controller = g_page_host->ui_->controller;
++      if ([controller respondsToSelector:@selector(setTab:shield:)]) {
++        [controller setTab:tab shield:@{@"blocked" : @(blocked), @"on" : @(on)}];
++      }
++    };
+     tsubasa::g_permission_prompt_hook =
+         [](content::WebContents* contents,
+            permissions::PermissionPrompt::Delegate* delegate) -> std::unique_ptr<permissions::PermissionPrompt> {
+Index: src/chrome/browser/tsubasa/shield.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/shield.h
+@@ -0,0 +1,70 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++//
++// The shield: Tsubasa's ad and tracker blocker and its dangerous-site warnings. The engine is in
++// Tsubasa's core (adblock-rust, in libtsubasa_mac.dylib); this is the browser's side of it:
++// every page's network requests go past it (blocked ones fail as ERR_BLOCKED_BY_CLIENT), each
++// frame gets CSS hiding its ads once its document has loaded, and a page on a malware or
++// phishing list shows a warning instead.
++
++#ifndef CHROME_BROWSER_TSUBASA_SHIELD_H_
++#define CHROME_BROWSER_TSUBASA_SHIELD_H_
++
++#include <stdint.h>
++
++#include "content/public/browser/content_browser_client.h"
++
++namespace content {
++class NavigationThrottleRegistry;
++class RenderFrameHost;
++class WebContents;
++}  // namespace content
++
++namespace net {
++class IsolationInfo;
++}
++
++namespace network {
++class URLLoaderFactoryBuilder;
++}
++
++namespace tsubasa {
++
++// The core's shield functions (tsubasa_core.h), found in the loaded dylib.
++struct ShieldFunctions {
++  uint32_t (*check)(const char* url, const char* source, const char* top, const char* kind);
++  char* (*cosmetic)(const char* url, const char* classes, const char* ids);
++  void (*free_string)(char* s);
++  uint32_t (*danger)(const char* url);
++  void (*pass)(const char* url);
++  uint32_t (*on_for)(const char* url);
++};
++
++// Finds the shield's functions in Tsubasa's dylib (its dlopen handle); false when it's an older
++// dylib without them (then nothing is blocked).
++bool InstallShield(void* dylib);
++
++// A page's shield changed: `blocked` requests so far on its current document, whether the shield
++// is on for its site. Set by Tsubasa's page host (to tell the UI); null without Tsubasa.
++using ShieldReportHook = void (*)(content::WebContents* contents, int blocked, bool on);
++inline ShieldReportHook g_shield_report_hook = nullptr;
++
++// From ChromeContentBrowserClient::WillCreateURLLoaderFactory: puts the shield in front of the
++// factory's requests (a page's subresources, its frames, its workers'). Nothing without Tsubasa.
++void MaybeProxyForShield(content::BrowserContext* context,
++                         content::RenderFrameHost* frame,
++                         content::ContentBrowserClient::URLLoaderFactoryType type,
++                         const url::Origin& request_initiator,
++                         const net::IsolationInfo& isolation_info,
++                         network::URLLoaderFactoryBuilder& factory_builder);
++
++// From ChromeContentBrowserClient::CreateThrottlesForNavigation: the dangerous-site warning for
++// pages (not frames inside them).
++void MaybeAddShieldThrottle(content::NavigationThrottleRegistry& registry);
++
++// The page's shield again (after the person turned it off or on for the site): reports it.
++void RefreshShield(content::WebContents* contents);
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_SHIELD_H_
+Index: src/chrome/browser/tsubasa/shield.mm
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/shield.mm
+@@ -0,0 +1,398 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#include "chrome/browser/tsubasa/shield.h"
++
++#include <dlfcn.h>
++
++#include <string>
++#include <utility>
++
++#include "base/json/string_escape.h"
++#include "base/logging.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/escape.h"
++#include "base/strings/strcat.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/unguessable_token.h"
++#include "base/values.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "content/public/browser/global_routing_id.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/navigation_throttle.h"
++#include "content/public/browser/navigation_throttle_registry.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "net/base/isolation_info.h"
++#include "net/base/net_errors.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/self_deleting_url_loader_factory.h"
++#include "services/network/public/cpp/url_loader_completion_status.h"
++#include "services/network/public/cpp/url_loader_factory_builder.h"
++#include "services/network/public/mojom/fetch_api.mojom-shared.h"
++#include "services/network/public/mojom/url_loader.mojom.h"
++#include "services/network/public/mojom/url_loader_factory.mojom.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace tsubasa {
++
++namespace {
++
++ShieldFunctions g_functions;
++const ShieldFunctions* g_shield = nullptr;
++
++// Chrome's internal isolated world (Tsubasa's other page scripts run there too), apart from the
++// page's own scripts.
++constexpr int32_t kShieldWorld = ISOLATED_WORLD_ID_CHROME_INTERNAL;
++
++bool IsWeb(const GURL& url) {
++  return url.SchemeIsHTTPOrHTTPS();
++}
++
++// A request's type, as adblock lists name them.
++const char* KindOf(const network::ResourceRequest& request) {
++  using D = network::mojom::RequestDestination;
++  if (request.keepalive && request.destination == D::kEmpty) {
++    return "ping";
++  }
++  switch (request.destination) {
++    case D::kScript:
++    case D::kWorker:
++    case D::kSharedWorker:
++    case D::kServiceWorker:
++    case D::kAudioWorklet:
++    case D::kPaintWorklet:
++    case D::kSpeculationRules:
++      return "script";
++    case D::kStyle:
++    case D::kXslt:
++      return "stylesheet";
++    case D::kImage:
++      return "image";
++    case D::kFont:
++      return "font";
++    case D::kAudio:
++    case D::kVideo:
++    case D::kTrack:
++      return "media";
++    case D::kIframe:
++    case D::kFrame:
++    case D::kFencedframe:
++      return "sub_frame";
++    case D::kObject:
++    case D::kEmbed:
++      return "object";
++    case D::kEmpty:
++    case D::kJson:
++      return "xmlhttprequest";
++    case D::kReport:
++      return "ping";
++    default:
++      return "other";
++  }
++}
++
++// A tab's shield: how many requests it blocked on the page it shows, and the CSS that hides the
++// page's ads (each frame, once its document has loaded).
++class ShieldTab : public content::WebContentsObserver, public content::WebContentsUserData<ShieldTab> {
++ public:
++  ~ShieldTab() override = default;
++
++  void Blocked() {
++    ++blocked_;
++    Report();
++  }
++
++  void Report() {
++    if (!g_shield_report_hook || !g_shield) {
++      return;
++    }
++    const GURL& url = web_contents()->GetLastCommittedURL();
++    g_shield_report_hook(web_contents(), blocked_, !IsWeb(url) || g_shield->on_for(url.spec().c_str()));
++  }
++
++  // content::WebContentsObserver:
++  void DidFinishNavigation(content::NavigationHandle* handle) override {
++    if (handle->IsInPrimaryMainFrame() && handle->HasCommitted() && !handle->IsSameDocument()) {
++      blocked_ = 0;
++      Report();
++    }
++  }
++
++  void DOMContentLoaded(content::RenderFrameHost* frame) override {
++    const GURL& url = frame->GetLastCommittedURL();
++    if (!g_shield || !IsWeb(url) || !g_shield->on_for(frame->GetOutermostMainFrame()->GetLastCommittedURL().spec().c_str())) {
++      return;
++    }
++    // The page's classes and ids: the lists' general hiding rules match on them.
++    static const char16_t kScan[] =
++        u"(() => { const c = new Set(), i = new Set();"
++        u" for (const e of document.querySelectorAll('[class],[id]')) {"
++        u"  if (e.id) i.add(e.id); for (const k of e.classList) c.add(k);"
++        u"  if (c.size + i.size > 6000) break; }"
++        u" return [Array.from(c).join(' '), Array.from(i).join(' ')]; })()";
++    frame->ExecuteJavaScriptInIsolatedWorld(
++        kScan,
++        base::BindOnce(&ShieldTab::Hide, weak_factory_.GetWeakPtr(), frame->GetGlobalId(), url),
++        kShieldWorld);
++  }
++
++ private:
++  explicit ShieldTab(content::WebContents* contents)
++      : content::WebContentsObserver(contents), content::WebContentsUserData<ShieldTab>(*contents) {}
++  friend class content::WebContentsUserData<ShieldTab>;
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++
++  void Hide(content::GlobalRenderFrameHostId id, GURL url, base::Value found) {
++    content::RenderFrameHost* frame = content::RenderFrameHost::FromID(id);
++    if (!frame || !g_shield || frame->GetLastCommittedURL() != url) {
++      return;
++    }
++    std::string classes, ids;
++    if (found.is_list() && found.GetList().size() == 2 && found.GetList()[0].is_string() &&
++        found.GetList()[1].is_string()) {
++      classes = found.GetList()[0].GetString();
++      ids = found.GetList()[1].GetString();
++    }
++    char* css = g_shield->cosmetic(url.spec().c_str(), classes.c_str(), ids.c_str());
++    if (!css) {
++      return;
++    }
++    std::string quoted;
++    base::EscapeJSONString(css, /*put_in_quotes=*/true, &quoted);
++    g_shield->free_string(css);
++    // A constructed style sheet: the page's CSP (style-src) doesn't apply to it.
++    const std::string script = base::StrCat(
++        {"(() => { try { const s = new CSSStyleSheet(); s.replaceSync(", quoted,
++         "); document.adoptedStyleSheets = [...document.adoptedStyleSheets, s]; } catch (e) {} })()"});
++    frame->ExecuteJavaScriptInIsolatedWorld(base::UTF8ToUTF16(script), base::NullCallback(), kShieldWorld);
++  }
++
++  int blocked_ = 0;
++  base::WeakPtrFactory<ShieldTab> weak_factory_{this};
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(ShieldTab);
++
++// Sits in front of a page's (or a worker's) URLLoaderFactory: a request the shield blocks fails at
++// once as ERR_BLOCKED_BY_CLIENT; the rest go on untouched.
++class ShieldURLLoaderFactory : public network::SelfDeletingURLLoaderFactory {
++ public:
++  ShieldURLLoaderFactory(mojo::PendingReceiver<network::mojom::URLLoaderFactory> receiver,
++                         mojo::PendingRemote<network::mojom::URLLoaderFactory> target,
++                         std::string top,
++                         content::GlobalRenderFrameHostId frame,
++                         base::SelfDeletingPassKey key)
++      : network::SelfDeletingURLLoaderFactory(std::move(receiver), key), top_(std::move(top)), frame_(frame) {
++    target_.Bind(std::move(target));
++    target_.set_disconnect_handler(
++        base::BindOnce(&ShieldURLLoaderFactory::DisconnectReceiversAndDestroy, base::Unretained(this)));
++  }
++
++  ShieldURLLoaderFactory(const ShieldURLLoaderFactory&) = delete;
++  ShieldURLLoaderFactory& operator=(const ShieldURLLoaderFactory&) = delete;
++
++  void CreateLoaderAndStart(mojo::PendingReceiver<network::mojom::URLLoader> loader,
++                            int32_t request_id,
++                            uint32_t options,
++                            const network::ResourceRequest& request,
++                            mojo::PendingRemote<network::mojom::URLLoaderClient> client,
++                            const net::MutableNetworkTrafficAnnotationTag& annotation) override {
++    if (Blocks(request)) {
++      mojo::Remote<network::mojom::URLLoaderClient>(std::move(client))
++          ->OnComplete(network::URLLoaderCompletionStatus(net::ERR_BLOCKED_BY_CLIENT));
++      if (content::RenderFrameHost* frame = content::RenderFrameHost::FromID(frame_)) {
++        if (content::WebContents* contents = content::WebContents::FromRenderFrameHost(frame)) {
++          ShieldTab::CreateForWebContents(contents);
++          ShieldTab::FromWebContents(contents)->Blocked();
++        }
++      }
++      return;
++    }
++    target_->CreateLoaderAndStart(std::move(loader), request_id, options, request, std::move(client), annotation);
++  }
++
++ private:
++  ~ShieldURLLoaderFactory() override = default;
++
++  bool Blocks(const network::ResourceRequest& request) const {
++    // Pages themselves aren't blocked (the warning is the throttle's), only what they load.
++    if (!g_shield || !IsWeb(request.url) || request.destination == network::mojom::RequestDestination::kDocument) {
++      return false;
++    }
++    const std::string source =
++        request.request_initiator && !request.request_initiator->opaque() ? request.request_initiator->GetURL().spec() : top_;
++    return g_shield->check(request.url.spec().c_str(), source.c_str(), top_.c_str(), KindOf(request)) != 0;
++  }
++
++  mojo::Remote<network::mojom::URLLoaderFactory> target_;
++  const std::string top_;
++  const content::GlobalRenderFrameHostId frame_;
++};
++
++// The warning instead of a dangerous page. "Open anyway" comes back with a fragment only this run
++// of the browser knows (so a link can't carry it), and the throttle lets it through.
++const std::string& PassToken() {
++  static const base::NoDestructor<std::string> token(
++      base::StrCat({"tsubasa-open-anyway-", base::UnguessableToken::Create().ToString()}));
++  return *token;
++}
++
++std::string WarningPage(const GURL& url, uint32_t danger) {
++  const bool malware = danger == 1;
++  GURL::Replacements clear_ref;
++  clear_ref.ClearRef();
++  std::string next;
++  base::EscapeJSONString(url.ReplaceComponents(clear_ref).spec() + "#" + PassToken(), true, &next);
++  const std::string host = base::EscapeForHTML(url.host());
++  const std::string title = malware ? "This site may harm your Mac" : "This site may steal your passwords";
++  const std::string body =
++      malware ? "It’s on a public list of sites that spread malware: software that can damage your Mac, spy on "
++                "you or hold your files for ransom."
++              : "It’s on a public list of phishing sites: pages that pretend to be a site you trust to get your "
++                "passwords, card numbers or codes.";
++  return base::StrCat({R"(<!doctype html><html><head><meta charset="utf-8">
++<meta name="viewport" content="width=device-width"><title>Tsubasa warned you</title><style>
++:root { color-scheme: light dark; --bg: #fbf4f2; --fg: #2a1715; --mute: #7a5c57; --accent: #c4372c; --btn: #fff; }
++@media (prefers-color-scheme: dark) { :root { --bg: #1d1211; --fg: #f6e6e3; --mute: #b99a95; --accent: #ff6b5e; --btn: #2c1c1a; } }
++html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
++  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
++main { max-width: 520px; margin: 0 auto; padding: 18vh 24px 48px; }
++.mark { width: 44px; height: 44px; border-radius: 12px; background: var(--accent); display: grid; place-items: center; }
++.mark svg { width: 24px; height: 24px; }
++h1 { font-size: 26px; line-height: 1.2; margin: 22px 0 10px; letter-spacing: -0.01em; }
++.host { font: 600 14px ui-monospace, "SF Mono", monospace; color: var(--accent); word-break: break-all; }
++p { color: var(--mute); margin: 10px 0; }
++.row { display: flex; gap: 10px; margin-top: 28px; flex-wrap: wrap; }
++button { font: inherit; font-weight: 600; border-radius: 10px; padding: 9px 16px; cursor: pointer; border: 0; }
++.back { background: var(--accent); color: #fff; }
++.anyway { background: transparent; color: var(--mute); text-decoration: underline; padding-left: 4px; }
++</style></head><body><main>
++<div class="mark"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z"/><path d="M12 8v5M12 16.5v.01"/></svg></div>
++<h1>)",
++                       title, R"(</h1><div class="host">)", host, R"(</div><p>)", body,
++                       R"(</p><p>Tsubasa stopped it before anything loaded. The lists are public (URLhaus, Phishing Army) and nothing about this visit was sent anywhere.</p>
++<div class="row"><button class="back" id="back">Go back</button><button class="anyway" id="anyway">Open anyway</button></div>
++</main><script>
++document.getElementById('back').onclick = () => { if (history.length > 1) history.back(); else location.replace('about:blank'); };
++document.getElementById('anyway').onclick = () => { location.replace()",
++                       next, R"(); };
++</script></body></html>)"});
++}
++
++class ShieldThrottle : public content::NavigationThrottle {
++ public:
++  explicit ShieldThrottle(content::NavigationThrottleRegistry& registry) : content::NavigationThrottle(registry) {}
++
++  ThrottleCheckResult WillStartRequest() override { return Check(); }
++  ThrottleCheckResult WillRedirectRequest() override { return Check(); }
++  const char* GetNameForLogging() override { return "TsubasaShieldThrottle"; }
++
++ private:
++  ThrottleCheckResult Check() {
++    const GURL& url = navigation_handle()->GetURL();
++    if (!g_shield || !IsWeb(url)) {
++      return PROCEED;
++    }
++    if (url.has_ref() && url.ref() == PassToken()) {
++      g_shield->pass(url.spec().c_str());
++      return PROCEED;
++    }
++    const uint32_t danger = g_shield->danger(url.spec().c_str());
++    if (danger == 0) {
++      return PROCEED;
++    }
++    VLOG(1) << "tsubasa: shield warned about " << url.host() << (danger == 1 ? " (malware)" : " (phishing)");
++    return ThrottleCheckResult(BLOCK_REQUEST, net::ERR_BLOCKED_BY_CLIENT, WarningPage(url, danger));
++  }
++};
++
++}  // namespace
++
++bool InstallShield(void* dylib) {
++  if (!dylib) {
++    return false;
++  }
++  ShieldFunctions f;
++  f.check = reinterpret_cast<decltype(f.check)>(dlsym(dylib, "tsubasa_shield_check"));
++  f.cosmetic = reinterpret_cast<decltype(f.cosmetic)>(dlsym(dylib, "tsubasa_shield_cosmetic"));
++  f.free_string = reinterpret_cast<decltype(f.free_string)>(dlsym(dylib, "tsubasa_shield_free"));
++  f.danger = reinterpret_cast<decltype(f.danger)>(dlsym(dylib, "tsubasa_shield_danger"));
++  f.pass = reinterpret_cast<decltype(f.pass)>(dlsym(dylib, "tsubasa_shield_pass"));
++  f.on_for = reinterpret_cast<decltype(f.on_for)>(dlsym(dylib, "tsubasa_shield_on_for"));
++  if (!f.check || !f.cosmetic || !f.free_string || !f.danger || !f.pass || !f.on_for) {
++    return false;
++  }
++  g_functions = f;
++  g_shield = &g_functions;
++  return true;
++}
++
++void MaybeProxyForShield(content::BrowserContext* context,
++                         content::RenderFrameHost* frame,
++                         content::ContentBrowserClient::URLLoaderFactoryType type,
++                         const url::Origin& request_initiator,
++                         const net::IsolationInfo& isolation_info,
++                         network::URLLoaderFactoryBuilder& factory_builder) {
++  using Type = content::ContentBrowserClient::URLLoaderFactoryType;
++  if (!g_shield) {
++    return;
++  }
++  if (frame) {
++    if (content::WebContents* contents = content::WebContents::FromRenderFrameHost(frame)) {
++      ShieldTab::CreateForWebContents(contents);
++    }
++  }
++  std::string top;
++  if (isolation_info.top_frame_origin() && !isolation_info.top_frame_origin()->opaque()) {
++    top = isolation_info.top_frame_origin()->GetURL().spec();
++  }
++  switch (type) {
++    case Type::kNavigation:
++      // A frame inside a page: its document is a request the page made. The page's own
++      // navigation isn't blocked here.
++      if (!frame || !frame->GetParentOrOuterDocument()) {
++        return;
++      }
++      top = frame->GetOutermostMainFrame()->GetLastCommittedURL().spec();
++      break;
++    case Type::kDocumentSubResource:
++      if (top.empty() && frame) {
++        top = frame->GetOutermostMainFrame()->GetLastCommittedURL().spec();
++      }
++      break;
++    case Type::kWorkerSubResource:
++    case Type::kServiceWorkerSubResource:
++    case Type::kWorkerMainResource:
++    case Type::kServiceWorkerScript:
++      if (top.empty() && !request_initiator.opaque()) {
++        top = request_initiator.GetURL().spec();
++      }
++      break;
++    default:
++      return;
++  }
++  auto [receiver, remote] = factory_builder.Append();
++  base::MakeSelfDeleting<ShieldURLLoaderFactory>(std::move(receiver), std::move(remote), std::move(top),
++                                                 frame ? frame->GetGlobalId() : content::GlobalRenderFrameHostId());
++}
++
++void MaybeAddShieldThrottle(content::NavigationThrottleRegistry& registry) {
++  if (g_shield && registry.GetNavigationHandle().IsInPrimaryMainFrame()) {
++    registry.AddThrottle(std::make_unique<ShieldThrottle>(registry));
++  }
++}
++
++void RefreshShield(content::WebContents* contents) {
++  ShieldTab::CreateForWebContents(contents);
++  ShieldTab::FromWebContents(contents)->Report();
++}
++
++}  // namespace tsubasa
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -256,6 +256,9 @@ API_AVAILABLE(macos(14.0))
+ // @"cacheOff", @"reduceMotion" (BOOL), @"network" (0–4), @"scheme" (0–2), as in
+ // tsubasaDeveloper:action:.
+ - (void)setTab:(TsubasaTab)tab developer:(NSDictionary<NSString*, id>*)state;
++// A page's shield (ad and tracker blocking): @"blocked" (requests blocked on the page it shows),
++// @"on" (BOOL: off when the person turned it off for the site, or everywhere).
++- (void)setTab:(TsubasaTab)tab shield:(NSDictionary<NSString*, id>*)state;
+ // A web link from another app (Tsubasa as the default browser): opens in the mini window.
+ - (void)openExternalURL:(NSString*)url;
+ // The address Tsubasa has for a page (what it was restored from, or last showed); nil if none.

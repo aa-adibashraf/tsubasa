@@ -1,0 +1,604 @@
+Index: src/chrome/browser/tsubasa/media_watcher.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/media_watcher.h
++++ src/chrome/browser/tsubasa/media_watcher.h
+@@ -33,6 +33,9 @@ class MediaWatcher : public content::Web
+     kToggleMute = 5,
+     kSkipBack = 6,     // 10 s
+     kSkipForward = 7,  // 10 s
++    // Picture in picture: the page's video floats (its page left the screen), and back.
++    kEnterPictureInPicture = 8,
++    kExitPictureInPicture = 9,
+   };
+ 
+   // Starts watching `contents` for Tsubasa's tab `tab` (again: a new id or controller).
+Index: src/chrome/browser/tsubasa/media_watcher.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/media_watcher.mm
++++ src/chrome/browser/tsubasa/media_watcher.mm
+@@ -119,6 +119,13 @@ void MediaWatcher::Act(uint32_t action)
+     case kSkipForward:
+       session->Seek(base::Seconds(10));
+       break;
++    case kEnterPictureInPicture:
++      // The page's own handler if it has one (YouTube), else its one video element.
++      session->EnterPictureInPicture();
++      break;
++    case kExitPictureInPicture:
++      session->ExitPictureInPicture();
++      break;
+     case kToggleMute:
+       contents->SetAudioMuted(!contents->IsAudioMuted());
+       MutedChanged();  // Chrome tells the tab too, but Tsubasa's player shouldn't wait for it
+@@ -275,6 +282,17 @@ void MediaWatcher::Send() {
+     media[@"muted"] = @(muted_);
+     media[@"actions"] = @(actions_);
+     media[@"volume"] = @(volume_);
++    // Video (Tsubasa floats it when its page leaves the screen), and whether it floats now.
++    bool video = false;
++    if (info_->audio_video_states) {
++      for (auto state : *info_->audio_video_states) {
++        video |= state == media_session::mojom::MediaAudioVideoState::kAudioVideo ||
++                 state == media_session::mojom::MediaAudioVideoState::kVideoOnly;
++      }
++    }
++    media[@"video"] = @(video);
++    media[@"pip"] = @(info_->picture_in_picture_state ==
++                      media_session::mojom::MediaPictureInPictureState::kInPictureInPicture);
+     if (artwork_) {
+       media[@"artwork"] = artwork_;
+     }
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -902,7 +902,9 @@ void PushTab(TsubasaWindowController* co
+   tsubasa::MediaWatcher::FromWebContents(contents)->MutedChanged();
+   if (auto* driver = favicon::ContentFaviconDriver::FromWebContents(contents)) {
+     const gfx::Image icon = driver->GetFavicon();
+-    if (!icon.IsEmpty()) {
++    // Only the site's own: a page that hasn't loaded (asleep since launch) reports Chrome's generic
++    // icon, which would cover (and be kept over) the one Tsubasa kept for the site.
++    if (!icon.IsEmpty() && driver->FaviconIsValid()) {
+       [controller setFavicon:icon.ToNSImage() forTab:id];
+     }
+   }
+@@ -2192,6 +2194,15 @@ void PageHost::StartBrowserStrip() {
+       return g_restoring_asleep || (g_page_host && g_page_host->browser_strip_ &&
+                                     g_page_host->browser_strip_->Owns(contents));
+     });
++    // Picture in picture's "back to tab": to the page in whichever space it is.
++    content::SetTsubasaPipFocus([](content::WebContents* contents) {
++      if (@available(macOS 14, *)) {
++        if (!g_page_host || !g_page_host->ui_) return;
++        TsubasaWindowController* controller = g_page_host->ui_->controller;
++        const TsubasaTab tab = IdOf(contents);
++        if (tab && [controller respondsToSelector:@selector(goToTab:)]) [controller goToTab:tab];
++      }
++    });
+     BrowserWindowInterface* browser = CreateBrowserWindow(
+         BrowserWindowCreateParams(profile_.get(), /*from_user_gesture=*/true));
+     browser_strip_->browser_ = browser;
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -243,6 +243,9 @@ API_AVAILABLE(macos(14.0))
+ // 4 next, 8 previous, 16 seek back, 32 seek forward), "volume" (NSNumber, 0–1), "artwork" (NSImage,
+ // when the page has one). nil: nothing to play any more.
+ - (void)setTab:(TsubasaTab)tab media:(nullable NSDictionary<NSString*, id>*)media;
++// Goes to a page in whichever space it is, and brings Tsubasa's window forward (picture in
++// picture's "back to tab").
++- (void)goToTab:(TsubasaTab)tab;
+ // Apple Passwords' state: "installed", "enabled" (BOOL), "host" ("apple": the Passwords app's
+ // helper is there; "missing"; "other": another app's helper is found first and hides Apple's),
+ // "manifest" and "program" (paths, when found).
+Index: src/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
+===================================================================
+--- src.orig/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
++++ src/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
+@@ -21,11 +21,17 @@ class VideoOverlayWindowNativeWidgetMac
+ 
+   ~VideoOverlayWindowNativeWidgetMac() override;
+ 
++  // Tsubasa: the window is rounded and see-through at its corners; its shadow is worked out from
++  // what it shows, so it's worked out again once that has drawn (and after a resize).
++  void RefreshShadowSoon();
++
+  protected:
+   // NativeWidgetMac:
+   void PopulateCreateWindowParams(
+       const views::Widget::InitParams& widget_params,
+       remote_cocoa::mojom::CreateWindowParams* params) override;
++  void OnWindowInitialized() override;
++  void OnWindowDidEndLiveResize() override;
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_OVERLAY_VIDEO_OVERLAY_WINDOW_NATIVE_WIDGET_MAC_H_
+Index: src/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
+===================================================================
+--- src.orig/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
++++ src/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
+@@ -22,3 +22,30 @@ void VideoOverlayWindowNativeWidgetMac::
+   params->window_class = remote_cocoa::mojom::WindowClass::kFrameless;
+   params->style_mask = NSWindowStyleMaskFullSizeContentView;
+ }
++
++void VideoOverlayWindowNativeWidgetMac::OnWindowInitialized() {
++  NativeWidgetMac::OnWindowInitialized();
++  NSWindow* window = GetNativeWindow().GetNativeNSWindow();
++  window.opaque = NO;
++  window.backgroundColor = NSColor.clearColor;
++  window.hasShadow = YES;
++}
++
++void VideoOverlayWindowNativeWidgetMac::OnWindowDidEndLiveResize() {
++  NativeWidgetMac::OnWindowDidEndLiveResize();
++  RefreshShadowSoon();
++}
++
++void VideoOverlayWindowNativeWidgetMac::RefreshShadowSoon() {
++  NSWindow* window = GetNativeWindow().GetNativeNSWindow();
++  if (!window) {
++    return;
++  }
++  __weak NSWindow* weak = window;
++  for (double delay : {0.15, 0.5}) {
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delay * NSEC_PER_SEC)),
++                   dispatch_get_main_queue(), ^{
++                     [weak invalidateShadow];
++                   });
++  }
++}
+Index: src/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
+===================================================================
+--- src.orig/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
++++ src/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "chrome/browser/ui/views/overlay/video_overlay_window_views.h"
+ 
++#include "ui/views/background.h"
++#include "ui/views/border.h"
++
+ #include <memory>
+ #include <string>
+ 
+@@ -102,6 +105,11 @@
+ #include "chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h"
+ #endif  // BUILDFLAG(IS_MAC)
+ 
++#if BUILDFLAG(IS_MAC)
++// Tsubasa's picture in picture window: its corner radius (points).
++constexpr int kTsubasaPipCornerRadius = 14;
++#endif
++
+ namespace {
+ 
+ // Lower bound size of the window is a fixed value to allow for minimal sizes
+@@ -114,7 +122,11 @@ constexpr int kOverlayBorderThickness =
+ constexpr gfx::Size kOverlayViewPadding(64, 46);
+ 
+ // Size for action buttons.
++#if BUILDFLAG(IS_MAC)
++constexpr gfx::Size kActionButtonSize(36, 36);  // Tsubasa: bigger, on pills
++#else
+ constexpr gfx::Size kActionButtonSize(28, 28);
++#endif
+ 
+ // The amount of time the seek buttons next to the play button seek.
+ constexpr base::TimeDelta kSeekTime = base::Seconds(10);
+@@ -1143,6 +1155,9 @@ void VideoOverlayWindowViews::SetUpViews
+                                             : vector_icons::kReplay10OldIcon,
+           l10n_util::GetStringUTF16(IDS_PICTURE_IN_PICTURE_REPLAY_10_TEXT));
+   replay_10_seconds_button->SetSize(kActionButtonSize);
++#if BUILDFLAG(IS_MAC)
++  replay_10_seconds_button->SetBackground(views::CreatePillBackground(kTsubasaPipPillColor));
++#endif
+ 
+   auto forward_10_seconds_button =
+       std::make_unique<SimpleOverlayWindowImageButton>(
+@@ -1155,6 +1170,9 @@ void VideoOverlayWindowViews::SetUpViews
+                                             : vector_icons::kForward10OldIcon,
+           l10n_util::GetStringUTF16(IDS_PICTURE_IN_PICTURE_FORWARD_10_TEXT));
+   forward_10_seconds_button->SetSize(kActionButtonSize);
++#if BUILDFLAG(IS_MAC)
++  forward_10_seconds_button->SetBackground(views::CreatePillBackground(kTsubasaPipPillColor));
++#endif
+ 
+   auto previous_track_controls_view =
+       std::make_unique<SimpleOverlayWindowImageButton>(
+@@ -1173,6 +1191,9 @@ void VideoOverlayWindowViews::SetUpViews
+           l10n_util::GetStringUTF16(
+               IDS_PICTURE_IN_PICTURE_PREVIOUS_TRACK_CONTROL_ACCESSIBLE_TEXT));
+   previous_track_controls_view->SetSize(kActionButtonSize);
++#if BUILDFLAG(IS_MAC)
++  previous_track_controls_view->SetBackground(views::CreatePillBackground(kTsubasaPipPillColor));
++#endif
+ 
+   auto next_track_controls_view =
+       std::make_unique<SimpleOverlayWindowImageButton>(
+@@ -1190,6 +1211,9 @@ void VideoOverlayWindowViews::SetUpViews
+           l10n_util::GetStringUTF16(
+               IDS_PICTURE_IN_PICTURE_NEXT_TRACK_CONTROL_ACCESSIBLE_TEXT));
+   next_track_controls_view->SetSize(kActionButtonSize);
++#if BUILDFLAG(IS_MAC)
++  next_track_controls_view->SetBackground(views::CreatePillBackground(kTsubasaPipPillColor));
++#endif
+ 
+   // `base::Unretained()` is okay here since we own the progress view.
+   auto progress_view =
+@@ -1278,6 +1302,9 @@ void VideoOverlayWindowViews::SetUpViews
+         },
+         base::Unretained(this)));
+     toggle_mute_button->SetSize(kActionButtonSize);
++#if BUILDFLAG(IS_MAC)
++    toggle_mute_button->SetBackground(views::CreatePillBackground(kTsubasaPipPillColor));
++#endif
+   }
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+@@ -1342,6 +1369,18 @@ void VideoOverlayWindowViews::SetUpViews
+   title_view_ = AddChildView(&view_holder_, std::move(title_view));
+   controls_container_view_ =
+       AddChildView(&view_holder_, std::move(controls_container_view));
++#if BUILDFLAG(IS_MAC)
++  // Tsubasa: the rounded window's rim, like Tsubasa's panels: a hairline of light on the edge.
++  {
++    auto rim = std::make_unique<views::View>();
++    rim->SetPaintToLayer();
++    rim->layer()->SetFillsBoundsOpaquely(false);
++    rim->SetCanProcessEventsWithinSubtree(false);
++    rim->SetBorder(views::CreateRoundedRectBorder(1, kTsubasaPipCornerRadius,
++                                                  SkColorSetA(SK_ColorWHITE, 0x30)));
++    tsubasa_rim_view_ = AddChildView(&view_holder_, std::move(rim));
++  }
++#endif
+ 
+   playback_controls_container_view_ = controls_container_view_->AddChildView(
+       std::move(playback_controls_container_view));
+@@ -1470,6 +1509,9 @@ void VideoOverlayWindowViews::UpdateLaye
+   // Update the surface layer bounds to scale with window size changes.
+   window_background_view_->SetBoundsRect(
+       gfx::Rect(gfx::Point(0, 0), GetBounds().size()));
++  if (tsubasa_rim_view_) {
++    tsubasa_rim_view_->SetBoundsRect(gfx::Rect(gfx::Point(0, 0), GetBounds().size()));
++  }
+   video_view_->SetBoundsRect(video_bounds);
+   video_view_->layer()->AsSurface()->SetSurfaceSize(video_bounds.size());
+ 
+@@ -1747,6 +1789,18 @@ void VideoOverlayWindowViews::ShowInacti
+ #if BUILDFLAG(IS_CHROMEOS)
+   non_client_view()->frame_view()->UpdateWindowRoundedCorners();
+ #endif
++#if BUILDFLAG(IS_MAC)
++  // Tsubasa: rounded like its own windows (the window is translucent, so the corners are clear;
++  // the clip takes the video and the controls with it), and a shadow that follows the shape.
++  {
++    ui::Layer* layer = GetRootView()->layer() ? GetRootView()->layer() : GetLayer();
++    if (layer) {
++      layer->SetRoundedCornerRadius(gfx::RoundedCornersF(kTsubasaPipCornerRadius));
++      layer->SetIsFastRoundedCorner(true);
++    }
++    static_cast<VideoOverlayWindowNativeWidgetMac*>(native_widget())->RefreshShadowSoon();
++  }
++#endif
+ 
+   // If there is an existing overlay view, remove it now.
+   RemoveOverlayViewIfExists();
+Index: src/chrome/browser/ui/views/overlay/video_overlay_window_views.h
+===================================================================
+--- src.orig/chrome/browser/ui/views/overlay/video_overlay_window_views.h
++++ src/chrome/browser/ui/views/overlay/video_overlay_window_views.h
+@@ -470,6 +470,8 @@ class VideoOverlayWindowViews : public c
+   // Views to be shown. The views are first temporarily owned by view_holder_,
+   // then passed to this widget's ContentsView which takes ownership.
+   raw_ptr<views::View> window_background_view_ = nullptr;
++  // Tsubasa: a faint rim around the rounded window, above everything (no events).
++  raw_ptr<views::View> tsubasa_rim_view_ = nullptr;
+   raw_ptr<views::View> video_view_ = nullptr;
+   raw_ptr<views::View> controls_scrim_view_ = nullptr;
+   raw_ptr<views::View> controls_top_scrim_view_ = nullptr;
+Index: src/content/browser/picture_in_picture/document_picture_in_picture_window_controller_impl.cc
+===================================================================
+--- src.orig/content/browser/picture_in_picture/document_picture_in_picture_window_controller_impl.cc
++++ src/content/browser/picture_in_picture/document_picture_in_picture_window_controller_impl.cc
+@@ -4,6 +4,10 @@
+ 
+ #include "content/browser/picture_in_picture/document_picture_in_picture_window_controller_impl.h"
+ 
++#include "build/build_config.h"
++#if BUILDFLAG(IS_MAC)
++#include "content/public/browser/tsubasa_ca_context_mac.h"
++#endif
+ #include <optional>
+ #include <set>
+ #include <utility>
+@@ -93,6 +97,9 @@ void DocumentPictureInPictureWindowContr
+ }
+ 
+ void DocumentPictureInPictureWindowControllerImpl::FocusInitiator() {
++#if BUILDFLAG(IS_MAC)
++  TsubasaPipFocus(GetWebContentsImpl());
++#endif
+   GetWebContentsImpl()->Activate();
+ }
+ 
+Index: src/content/browser/picture_in_picture/video_picture_in_picture_window_controller_impl.cc
+===================================================================
+--- src.orig/content/browser/picture_in_picture/video_picture_in_picture_window_controller_impl.cc
++++ src/content/browser/picture_in_picture/video_picture_in_picture_window_controller_impl.cc
+@@ -8,6 +8,7 @@
+ #include <utility>
+ 
+ #include "base/memory/weak_ptr.h"
++#include "build/build_config.h"
+ #include "components/viz/common/surfaces/surface_id.h"
+ #include "content/browser/media/media_web_contents_observer.h"
+ #include "content/browser/media/session/media_session_impl.h"
+@@ -17,6 +18,9 @@
+ #include "content/public/browser/content_browser_client.h"
+ #include "content/public/browser/immersive_playback_options.h"
+ #include "content/public/browser/overlay_window.h"
++#if BUILDFLAG(IS_MAC)
++#include "content/public/browser/tsubasa_ca_context_mac.h"
++#endif
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_delegate.h"  // for PictureInPictureResult
+@@ -102,7 +106,26 @@ void VideoPictureInPictureWindowControll
+   GetWebContentsImpl()->SetHasPictureInPictureVideo(true);
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++namespace {
++TsubasaPipFocusFn g_tsubasa_pip_focus = nullptr;
++}  // namespace
++
++void SetTsubasaPipFocus(TsubasaPipFocusFn fn) {
++  g_tsubasa_pip_focus = fn;
++}
++
++void TsubasaPipFocus(WebContents* contents) {
++  if (g_tsubasa_pip_focus && contents) {
++    g_tsubasa_pip_focus(contents);
++  }
++}
++#endif
++
+ void VideoPictureInPictureWindowControllerImpl::FocusInitiator() {
++#if BUILDFLAG(IS_MAC)
++  TsubasaPipFocus(GetWebContentsImpl());
++#endif
+   GetWebContentsImpl()->Activate();
+ }
+ 
+Index: src/content/public/browser/tsubasa_ca_context_mac.h
+===================================================================
+--- src.orig/content/public/browser/tsubasa_ca_context_mac.h
++++ src/content/public/browser/tsubasa_ca_context_mac.h
+@@ -53,6 +53,12 @@ CONTENT_EXPORT void SetTsubasaOwnsWebCon
+ using TsubasaHoldReloadFn = bool (*)(WebContents* contents);
+ CONTENT_EXPORT void SetTsubasaHoldReload(TsubasaHoldReloadFn fn);
+ 
++// Tsubasa: a picture in picture window's "back to tab" goes to the page in Tsubasa (its space,
++// its column) before Chrome activates the tab, which Tsubasa only follows within a space.
++using TsubasaPipFocusFn = void (*)(WebContents* contents);
++CONTENT_EXPORT void SetTsubasaPipFocus(TsubasaPipFocusFn fn);
++void TsubasaPipFocus(WebContents* contents);
++
+ }  // namespace content
+ 
+ #endif  // CONTENT_PUBLIC_BROWSER_TSUBASA_CA_CONTEXT_MAC_H_
+Index: src/chrome/browser/ui/views/overlay/back_to_tab_button.cc
+===================================================================
+--- src.orig/chrome/browser/ui/views/overlay/back_to_tab_button.cc
++++ src/chrome/browser/ui/views/overlay/back_to_tab_button.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "chrome/browser/ui/views/overlay/back_to_tab_button.h"
+ 
++#include "build/build_config.h"
++#include "chrome/browser/ui/views/overlay/constants.h"
++#include "ui/views/background.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/vector_icons/vector_icons.h"
+@@ -15,10 +18,17 @@
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_MAC)
++constexpr int kBackToTabButtonVerticalMargin = 8;
++constexpr int kBackToTabButtonHorizontalMargin = 44;
++constexpr int kBackToTabButtonSize = 30;
++constexpr int kBackToTabButtonIconSize = 18;
++#else
+ constexpr int kBackToTabButtonVerticalMargin = 5;
+ constexpr int kBackToTabButtonHorizontalMargin = 28;
+ constexpr int kBackToTabButtonSize = 24;
+ constexpr int kBackToTabButtonIconSize = 16;
++#endif
+ 
+ }  // namespace
+ 
+@@ -26,6 +36,9 @@ OverlayWindowBackToTabButton::OverlayWin
+     PressedCallback callback)
+     : OverlayWindowImageButton(std::move(callback)) {
+   SetSize(gfx::Size(kBackToTabButtonSize, kBackToTabButtonSize));
++#if BUILDFLAG(IS_MAC)
++  SetBackground(views::CreatePillBackground(kTsubasaPipPillColor));
++#endif
+ 
+   SetImageModel(views::Button::STATE_NORMAL,
+                 ui::ImageModel::FromVectorIcon(
+Index: src/chrome/browser/ui/views/overlay/close_image_button.cc
+===================================================================
+--- src.orig/chrome/browser/ui/views/overlay/close_image_button.cc
++++ src/chrome/browser/ui/views/overlay/close_image_button.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "chrome/browser/ui/views/overlay/close_image_button.h"
+ 
++#include "build/build_config.h"
++#include "chrome/browser/ui/views/overlay/constants.h"
++#include "ui/views/background.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/vector_icons/vector_icons.h"
+@@ -15,16 +18,26 @@
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_MAC)
++constexpr int kCloseButtonTopMargin = 8;
++constexpr int kCloseButtonMargin = 8;
++constexpr int kCloseButtonSize = 30;
++constexpr int kCloseButtonIconSize = 18;
++#else
+ constexpr int kCloseButtonTopMargin = 5;
+ constexpr int kCloseButtonMargin = 4;
+ constexpr int kCloseButtonSize = 24;
+ constexpr int kCloseButtonIconSize = 16;
++#endif
+ 
+ }  // namespace
+ 
+ CloseImageButton::CloseImageButton(PressedCallback callback)
+     : OverlayWindowImageButton(std::move(callback)) {
+   SetSize(gfx::Size(kCloseButtonSize, kCloseButtonSize));
++#if BUILDFLAG(IS_MAC)
++  SetBackground(views::CreatePillBackground(kTsubasaPipPillColor));
++#endif
+ 
+   auto* icon = &(features::IsRoundedIconsEnabled()
+                      ? vector_icons::kCloseIcon
+Index: src/chrome/browser/ui/views/overlay/constants.h
+===================================================================
+--- src.orig/chrome/browser/ui/views/overlay/constants.h
++++ src/chrome/browser/ui/views/overlay/constants.h
+@@ -5,8 +5,17 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_OVERLAY_CONSTANTS_H_
+ #define CHROME_BROWSER_UI_VIEWS_OVERLAY_CONSTANTS_H_
+ 
++#include "build/build_config.h"
++#include "third_party/skia/include/core/SkColor.h"
++
+ inline constexpr int kPipWindowIconPadding = 4;
+ 
++#if BUILDFLAG(IS_MAC)
++// Tsubasa: bigger controls, each on a soft dark pill that reads over any video.
++inline constexpr int kCenterButtonSize = 60;
++inline constexpr SkColor kTsubasaPipPillColor = SkColorSetARGB(0x70, 0x16, 0x16, 0x18);
++#else
+ inline constexpr int kCenterButtonSize = 48;
++#endif
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_OVERLAY_CONSTANTS_H_
+Index: src/chrome/browser/ui/views/overlay/minimize_button.cc
+===================================================================
+--- src.orig/chrome/browser/ui/views/overlay/minimize_button.cc
++++ src/chrome/browser/ui/views/overlay/minimize_button.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "chrome/browser/ui/views/overlay/minimize_button.h"
+ 
++#include "build/build_config.h"
++#include "chrome/browser/ui/views/overlay/constants.h"
++#include "ui/views/background.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -15,10 +18,17 @@
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_MAC)
++constexpr int kMinimizeButtonVerticalMargin = 8;
++constexpr int kMinimizeButtonHorizontalMargin = 80;
++constexpr int kMinimizeButtonSize = 30;
++constexpr int kMinimizeButtonIconSize = 18;
++#else
+ constexpr int kMinimizeButtonVerticalMargin = 5;
+ constexpr int kMinimizeButtonHorizontalMargin = 52;
+ constexpr int kMinimizeButtonSize = 24;
+ constexpr int kMinimizeButtonIconSize = 16;
++#endif
+ 
+ }  // namespace
+ 
+@@ -26,6 +36,9 @@ OverlayWindowMinimizeButton::OverlayWind
+     PressedCallback callback)
+     : OverlayWindowImageButton(std::move(callback)) {
+   SetSize(gfx::Size(kMinimizeButtonSize, kMinimizeButtonSize));
++#if BUILDFLAG(IS_MAC)
++  SetBackground(views::CreatePillBackground(kTsubasaPipPillColor));
++#endif
+ 
+   SetImageModel(views::Button::STATE_NORMAL,
+                 ui::ImageModel::FromVectorIcon(features::IsRoundedIconsEnabled()
+Index: src/chrome/browser/ui/views/overlay/playback_image_button.cc
+===================================================================
+--- src.orig/chrome/browser/ui/views/overlay/playback_image_button.cc
++++ src/chrome/browser/ui/views/overlay/playback_image_button.cc
+@@ -16,10 +16,15 @@
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/animation/ink_drop.h"
+ #include "ui/views/background.h"
++#include "build/build_config.h"
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_MAC)
++constexpr int kPlaybackButtonIconSize = 30;
++#else
+ constexpr int kPlaybackButtonIconSize = 24;
++#endif
+ 
+ }  // namespace
+ 
+@@ -99,10 +104,18 @@ void PlaybackImageButton::UpdateImageAnd
+ }
+ 
+ void PlaybackImageButton::SetPlayButtonBackground() {
++#if BUILDFLAG(IS_MAC)
++  SetBackground(views::CreatePillBackground(kTsubasaPipPillColor));
++  return;
++#endif
+   SetBackground(views::CreatePillBackground(ui::kColorSysSecondaryContainer));
+ }
+ 
+ void PlaybackImageButton::SetPauseButtonBackground() {
++#if BUILDFLAG(IS_MAC)
++  SetBackground(views::CreatePillBackground(kTsubasaPipPillColor));
++  return;
++#endif
+   SetBackground(
+       views::CreatePillBackground(SkColorSetARGB(0x33, 0xFF, 0xFF, 0xFF)));
+ }
+Index: src/chrome/browser/extensions/component_extensions_allowlist/allowlist.cc
+===================================================================
+--- src.orig/chrome/browser/extensions/component_extensions_allowlist/allowlist.cc
++++ src/chrome/browser/extensions/component_extensions_allowlist/allowlist.cc
+@@ -51,6 +51,8 @@ bool IsComponentExtensionAllowlisted(con
+       // Origin and the Chrome Web Store's fixups.
+       "blockjmkbacgjkknlgpkjjiijinjdanf",
+       "lobboobffhfppmpkidjijgibgljapale",
++      // Tsubasa's picture in picture button (chromium/extensions/pip).
++      "ifooaionbnikpdlandhidjnaldbhonmp",
+ #if BUILDFLAG(IS_CHROMEOS)
+       extension_misc::kAssessmentAssistantExtensionId,
+       extension_misc::kAccessibilityCommonExtensionId,
+Index: src/chrome/browser/tsubasa/builtin_extensions.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/builtin_extensions.mm
++++ src/chrome/browser/tsubasa/builtin_extensions.mm
+@@ -45,7 +45,7 @@ struct Manifest {
+ 
+ std::vector<Manifest> ReadManifests(base::FilePath folder) {
+   std::vector<Manifest> out;
+-  for (const char* name : {"ublock", "webstore"}) {
++  for (const char* name : {"ublock", "webstore", "pip"}) {
+     const base::FilePath root = base::MakeAbsoluteFilePath(folder.Append(name));
+     std::string json;
+     if (root.empty() || !base::ReadFileToString(root.Append("manifest.json"), &json)) {

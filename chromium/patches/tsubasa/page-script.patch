@@ -1,0 +1,79 @@
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -80,6 +80,7 @@
+ #include "components/download/public/common/download_item.h"
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
+ #include "chrome/browser/devtools/devtools_toggle_action.h"
+ #include "chrome/browser/devtools/devtools_window.h"
+ #include "chrome/browser/tsubasa/devtools_hook.h"
+@@ -202,6 +203,7 @@ API_AVAILABLE(macos(14.0))
+ @property(copy) void (^setSearchEngine)(NSUInteger index);
+ @property(copy) void (^developer)(TsubasaTab tab, uint32_t action);
+ @property(copy) void (^importSources)(void (^done)(NSArray<NSDictionary*>*));
++@property(copy) void (^runScript)(NSString* script, TsubasaTab tab, void (^done)(id));
+ @property(copy) void (^importFrom)(NSString* sourceId, BOOL bookmarks, BOOL history, void (^done)(NSDictionary*));
+ @end
+ 
+@@ -275,6 +277,13 @@ API_AVAILABLE(macos(14.0))
+ - (void)tsubasaClearPartition:(uint64_t)partition {
+   if (self.clearPartition) self.clearPartition(partition);
+ }
++- (void)tsubasaRunScript:(NSString*)script inTab:(TsubasaTab)tab done:(void (^)(id))done {
++  if (self.runScript) {
++    self.runScript(script, tab, done);
++  } else {
++    done(nil);
++  }
++}
+ - (void)tsubasaImportSources:(void (^)(NSArray<NSDictionary*>*))done {
+   if (self.importSources) {
+     self.importSources(done);
+@@ -2428,6 +2437,29 @@ void PageHost::StartBrowserStrip() {
+       // Chrome closes the old page once nothing holds it.
+       base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, std::move(gone));
+     };
++    // Tsubasa's page scripts (translation): in Chrome's internal isolated world, main frame only.
++    delegate.runScript = ^(NSString* script, TsubasaTab tab, void (^done)(id)) {
++      void (^reply)(id) = [done copy];
++      content::WebContents* contents = strip->ContentsFor(tab);
++      if (!contents || !contents->GetPrimaryMainFrame()) {
++        reply(nil);
++        return;
++      }
++      contents->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
++          base::SysNSStringToUTF16(script),
++          base::BindOnce(
++              [](void (^reply)(id), base::Value result) {
++                std::optional<std::string> json = base::WriteJson(result);
++                NSData* data = json ? [NSData dataWithBytes:json->data() length:json->size()] : nil;
++                id value = data ? [NSJSONSerialization JSONObjectWithData:data
++                                                                  options:NSJSONReadingFragmentsAllowed
++                                                                    error:nil]
++                                : nil;
++                reply(value == NSNull.null ? nil : value);
++              },
++              reply),
++          ISOLATED_WORLD_ID_CHROME_INTERNAL);
++    };
+     // Importing from other browsers (Settings › General): the sources found last, by id.
+     static base::NoDestructor<std::map<std::string, tsubasa::ImportSource>> import_sources;
+     delegate.importSources = ^(void (^done)(NSArray<NSDictionary*>*)) {
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -129,6 +129,10 @@ typedef uint64_t TsubasaTab;
+ // import), @"arcSidebar" (Arc's StorableSidebar.json path, for its spaces; absent otherwise).
+ // Safari without Full Disk Access is listed with neither.
+ - (void)tsubasaImportSources:(void (^)(NSArray<NSDictionary<NSString*, id>*>* sources))done;
++// Runs `script` in a tab's page (its main frame), in Tsubasa's isolated world (the page's own
++// scripts can't see it, it sees the page's DOM); `done` gets what it returned (JSON values as
++// Foundation objects; nil for undefined, or no page).
++- (void)tsubasaRunScript:(NSString*)script inTab:(TsubasaTab)tab done:(void (^)(id _Nullable result))done;
+ // Imports a source's bookmarks and/or history; `done` gets @"bookmarks" and @"pages" (counts; -1:
+ // imported, not counted) and @"error" (NSString, when something couldn't be read).
+ - (void)tsubasaImportFrom:(NSString*)sourceId

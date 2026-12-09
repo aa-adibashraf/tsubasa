@@ -1,0 +1,47 @@
+Tsubasa
+Copyright (C) 2026 Adib Ashraf
+
+Tsubasa is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, version 3 (see LICENSE), with the additional permission in
+APP-STORE-EXCEPTION.md. It comes with ABSOLUTELY NO WARRANTY.
+
+Tsubasa is built on the following projects. Their code keeps its own license.
+
+ungoogled-chromium
+  https://github.com/ungoogled-software/ungoogled-chromium
+  https://github.com/ungoogled-software/ungoogled-chromium-macos
+  Copyright (c) 2015-2026, The ungoogled-chromium Authors.
+  BSD 3-Clause License. Tsubasa builds on ungoogled-chromium 158 (macOS) and adds
+  its own patches after ungoogled's (chromium/patches/, listed in its series
+  file). webstore.patch reverses parts of
+  ungoogled's own patches (disable-webstore-urls, inox 0005), whose lines keep
+  their license. The files Tsubasa's patches change are listed in their diff
+  headers.
+
+Helium (until 2026-11-25)
+  https://github.com/imputnet/helium-macos
+  Copyright (c) the Helium authors (imput). GPL-3.0.
+  Tsubasa was built on Helium before. The Web Store fixups extension
+  (chromium/extensions/webstore) is adapted from Helium's extstore_fixups, and
+  the Liquid Glass app icon's layout (tsubasa/branding/icon.json) is based on
+  Helium's. Neither is covered by APP-STORE-EXCEPTION.md. "Helium" and its logo are
+  Helium's names and marks. Tsubasa is not affiliated with or endorsed by the
+  Helium project.
+
+Chromium
+  https://www.chromium.org
+  Copyright 2015 The Chromium Authors.
+  BSD 3-Clause License, with third-party components under their own licenses.
+  The full list is generated at build time and shown in the browser at
+  chrome://credits. "Chrome" and "Google Chrome" are trademarks of Google LLC;
+  Tsubasa is not affiliated with or endorsed by Google.
+
+uBlock Origin (bundled in the app when present; not in this repository)
+  https://github.com/gorhill/uBlock (imputnet's fork, as Helium ships it)
+  Copyright (C) Raymond Hill and contributors. GPL-3.0. Not covered by
+  APP-STORE-EXCEPTION.md.
+
+Sparkle (bundled in the app when present; not in this repository)
+  https://sparkle-project.org
+  Copyright (c) Andy Matuschak and the Sparkle Project contributors. MIT License.

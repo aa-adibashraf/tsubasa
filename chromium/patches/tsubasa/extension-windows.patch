@@ -1,0 +1,227 @@
+Index: src/chrome/browser/extensions/api/tabs/windows_api.cc
+===================================================================
+--- src.orig/chrome/browser/extensions/api/tabs/windows_api.cc
++++ src/chrome/browser/extensions/api/tabs/windows_api.cc
+@@ -7,6 +7,7 @@
+ #include <stdint.h>
+ 
+ #include <algorithm>
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -15,8 +16,10 @@
+ 
+ #include "base/memory/raw_ref.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
+ #include "base/types/expected.h"
+ #include "base/types/optional_util.h"
++#include "base/values.h"
+ #include "chrome/browser/devtools/devtools_window.h"
+ #include "chrome/browser/extensions/api/tabs/tabs_constants.h"
+ #include "chrome/browser/extensions/api/tabs/tabs_util.h"
+@@ -34,6 +37,8 @@
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/tsubasa/extension_window_hook.h"
+ #include "chrome/browser/web_applications/web_app_helpers.h"
+ #include "components/sessions/core/session_id.h"
+ #include "content/public/browser/navigation_handle.h"
+@@ -75,6 +80,14 @@ namespace windows = api::windows;
+ 
+ namespace {
+ 
++// Tsubasa: the pages it opened in Peek for an extension's popup windows (windows.create, type
++// popup), by extension id. windows.remove from that extension's background on Tsubasa's window
++// closes these (Bitwarden closes its passkey pop-out that way once it's done).
++std::map<std::string, std::vector<base::WeakPtr<content::WebContents>>>& TsubasaPopupPages() {
++  static base::NoDestructor<std::map<std::string, std::vector<base::WeakPtr<content::WebContents>>>> pages;
++  return *pages;
++}
++
+ constexpr char kMissingLockWindowFullscreenPrivatePermission[] =
+     "Cannot lock window to fullscreen or close a locked fullscreen window "
+     "without lockWindowFullscreenPrivate manifest permission";
+@@ -645,6 +658,59 @@ ExtensionFunction::ResponseAction Window
+     }
+   }
+ 
++  // Tsubasa: an extension's popup window is a page in Tsubasa's Peek, not a window of its own
++  // (tsubasa/extension_window_hook.h). The extension gets Tsubasa's window back, with only the
++  // pages it opened as its tabs.
++  if (window_type == BrowserWindowInterface::TYPE_POPUP && !urls_.empty() &&
++      !isolated_web_app_url_info_.has_value() && !(create_data_ && create_data_->tab_id) &&
++      !is_locked_fullscreen && tsubasa::g_extension_window_hook) {
++    if (BrowserWindowInterface* tsubasa_window =
++            tsubasa::g_extension_window_hook(window_profile)) {
++      base::ListValue opened_tabs;
++      for (const GURL& url : urls_) {
++        NavigateParams navigate_params(tsubasa_window, url,
++                                       ui::PAGE_TRANSITION_LINK);
++        navigate_params.disposition = WindowOpenDisposition::kNewForegroundTab;
++        navigate_params.web_app_navigation_data.emplace();
++        navigate_params.web_app_navigation_data
++            ->SetNavigationCapturingForceOff(true);
++        if (set_self_as_opener_ && render_frame_host()) {
++          navigate_params.initiator_origin =
++              extension() ? extension()->origin()
++                          : render_frame_host()->GetLastCommittedOrigin();
++          navigate_params.opener = render_frame_host();
++          navigate_params.source_site_instance =
++              render_frame_host()->GetSiteInstance();
++        }
++        if (tsubasa::g_peek_next_hook) {
++          tsubasa::g_peek_next_hook(url);
++        }
++        Navigate(&navigate_params);
++        if (content::WebContents* opened =
++                navigate_params.navigated_or_inserted_contents) {
++          if (extension()) {
++            auto& mine = TsubasaPopupPages()[extension()->id()];
++            std::erase_if(mine, [](const base::WeakPtr<content::WebContents>& w) { return !w; });
++            mine.push_back(opened->GetWeakPtr());
++          }
++          opened_tabs.Append(ExtensionTabUtil::CreateTabObject(
++                          opened, ExtensionTabUtil::GetScrubTabBehavior(
++                                      extension(), source_context_type(),
++                                      opened),
++                          extension(), TabListInterface::From(tsubasa_window),
++                          tsubasa_window->GetTabStripModel()
++                              ->GetIndexOfWebContents(opened))
++                          .ToValue());
++        }
++      }
++      base::DictValue window_value = ExtensionTabUtil::CreateWindowValueForExtension(
++          *tsubasa_window, extension(), WindowController::kDontPopulateTabs,
++          source_context_type());
++      window_value.Set("tabs", std::move(opened_tabs));
++      return RespondNow(WithArguments(std::move(window_value)));
++    }
++  }
++
+   // Create a new BrowserWindow if possible.
+   if (GetBrowserWindowCreationStatusForProfile(*window_profile) !=
+       BrowserWindowInterface::CreationStatus::kOk) {
+@@ -1059,6 +1125,18 @@ ExtensionFunction::ResponseAction Window
+   }
+   ui::BaseWindow* browser_window = browser->GetWindow();
+ 
++  // Tsubasa: an extension's popup window is a page in Tsubasa's Peek, and the window windows.create
++  // gave it is Tsubasa's own. Its size, place, state and focus stay the person's: Bitwarden's
++  // pop-out sets "its" window's width as it opens, which resized Tsubasa's window for a moment
++  // (and the window manager snapped it back). Answered as if done.
++  if (tsubasa::g_extension_window_hook &&
++      tsubasa::g_extension_window_hook(browser->GetProfile()) == browser) {
++    return RespondNow(
++        WithArguments(window_controller->CreateWindowValueForExtension(
++            extension(), WindowController::kDontPopulateTabs,
++            source_context_type())));
++  }
++
+   // Before changing any of a window's state, validate the update parameters.
+   // This prevents Chrome from performing "half" an update.
+ 
+@@ -1255,6 +1333,38 @@ ExtensionFunction::ResponseAction Window
+   if (tab_list && !tab_list->IsThisTabListEditable()) {
+     return RespondNow(Error(ExtensionTabUtil::kTabStripNotEditableError));
+   }
++  // Tsubasa: its window holds every page; an extension closing "its" window (the one
++  // windows.create gave it, or the one its page is in) closes only its own page in it.
++  if (BrowserWindowInterface* bwi = window_controller->GetBrowserWindowInterface();
++      bwi && tsubasa::g_extension_window_hook &&
++      tsubasa::g_extension_window_hook(bwi->GetProfile()) == bwi) {
++    TabStripModel* model = bwi->GetTabStripModel();
++    content::WebContents* sender = GetSenderWebContents();
++    const int index = sender && model ? model->GetIndexOfWebContents(sender)
++                                      : TabStripModel::kNoTab;
++    if (index == TabStripModel::kNoTab) {
++      // From its background (not a page in the window): the pop-ups it opened close, and nothing
++      // else of Tsubasa's.
++      int closed = 0;
++      if (extension() && model) {
++        auto& mine = TsubasaPopupPages()[extension()->id()];
++        for (const base::WeakPtr<content::WebContents>& w : mine) {
++          const int at = w ? model->GetIndexOfWebContents(w.get()) : TabStripModel::kNoTab;
++          if (at != TabStripModel::kNoTab) {
++            model->CloseWebContentsAt(at, TabCloseTypes::CLOSE_NONE);
++            ++closed;
++          }
++        }
++        mine.clear();
++      }
++      if (!closed) {
++        return RespondNow(Error("Tsubasa's window can't be closed by an extension."));
++      }
++      return RespondNow(NoArguments());
++    }
++    model->CloseWebContentsAt(index, TabCloseTypes::CLOSE_NONE);
++    return RespondNow(NoArguments());
++  }
+   window_controller->window()->Close();  // nocheck
+   return RespondNow(NoArguments());
+ }
+Index: src/chrome/browser/tsubasa/extension_window_hook.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/extension_window_hook.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++//
++// Windows extensions open (chrome.windows.create with type "popup": Bitwarden's unlock, a password
++// manager's pop-out, a sign-in helper): a page in Tsubasa's Peek instead of a plain Chromium window
++// beside Tsubasa's. windows_api.cc opens the addresses in Tsubasa's window and answers with it;
++// chrome.windows.remove on Tsubasa's window closes only the extension's own page.
++
++#ifndef CHROME_BROWSER_TSUBASA_EXTENSION_WINDOW_HOOK_H_
++#define CHROME_BROWSER_TSUBASA_EXTENSION_WINDOW_HOOK_H_
++
++class BrowserWindowInterface;
++class GURL;
++class Profile;
++
++namespace tsubasa {
++
++// Tsubasa's window for `profile` (the browser whose tabs are its pages), or null: Chrome opens a
++// window as usual. Null when Tsubasa isn't running.
++using ExtensionWindowHook = BrowserWindowInterface* (*)(Profile* profile);
++inline ExtensionWindowHook g_extension_window_hook = nullptr;
++
++// The next tab that comes in at `url` opens in Peek.
++using PeekNextHook = void (*)(const GURL& url);
++inline PeekNextHook g_peek_next_hook = nullptr;
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_EXTENSION_WINDOW_HOOK_H_
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -64,6 +64,7 @@
+ #include "components/favicon/core/favicon_service.h"
+ #include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/tsubasa/extension_popup.h"
++#include "chrome/browser/tsubasa/extension_window_hook.h"
+ #include "chrome/browser/tsubasa/permission_hook.h"
+ #include "chrome/browser/tsubasa/agent_input.h"
+ #include "chrome/browser/tsubasa/real_opener.h"
+@@ -3008,6 +3009,15 @@ void PageHost::StartBrowserStrip() {
+       }
+     };
+     // Developer tools: beside their page in the strip (tsubasa/devtools_hook.h).
++    // Extensions' popup windows: pages in Peek (tsubasa/extension_window_hook.h).
++    tsubasa::g_extension_window_hook = [](Profile* profile) -> BrowserWindowInterface* {
++      if (!g_page_host || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->browser_) {
++        return nullptr;
++      }
++      BrowserWindowInterface* tsubasa_window = g_page_host->browser_strip_->browser_.get();
++      return tsubasa_window->GetProfile() == profile ? tsubasa_window : nullptr;
++    };
++    tsubasa::g_peek_next_hook = [](const GURL& url) { PeekPending().push_back(url); };
+     tsubasa::g_devtools_owns_hook = [](content::WebContents* inspected) -> bool {
+       return g_page_host && g_page_host->browser_strip_ && g_page_host->browser_strip_->Owns(inspected);
+     };

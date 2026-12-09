@@ -1,0 +1,101 @@
+# Tsubasa's Chromium layer
+
+Tsubasa is built on **ungoogled-chromium**, through its macOS layer (ungoogled-chromium-macos).
+Tsubasa's own changes to Chromium are quilt patches, applied after ungoogled's patches and domain
+substitution. They live in this repo: quilt in the build tree reads them from `chromium/patches/`
+(the `series` file), so `quilt refresh` writes straight back into the repo.
+
+The scripts here keep their work in `$TSUBASA_WORK` (see `env.sh`): the tree is
+`$TSUBASA_WORK/chromium/ungoogled-macos`, with Chromium's source in `build/src`. `UG_ROOT` points
+any script at another tree, such as a new Chromium version prepared beside the current one.
+
+## The patches
+
+| Patch | What |
+|---|---|
+| `surface-export` | Tsubasa in the browser: its own folder `chrome/browser/tsubasa/` (`page_host`: Tsubasa's window over the browser window and its pages; `media_watcher`, `apple_passwords`, `extension_popup`, `builtin_extensions`) and small hooks in Chromium's own files. |
+| `branding` | The app's identity: `BRANDING` (Tsubasa, bundle ID `com.adibashraf.tsubasa`), the profile folder, the keychain item, the crash product name. |
+| `webstore` | The Chrome Web Store back: reverses ungoogled's `disable-webstore-urls.patch` and the installer part of its inox `0005`. Extensions update from Google directly, as in Chrome. |
+| `native-hosts` | Native messaging hosts also from Chrome's folders, where apps put theirs (Apple's iCloud Passwords helper is only installed for Chrome). |
+| `widevine`, `shield`, `importer`, `memory`, `lazy-restore` | Widevine for protected video; malware and phishing warnings; importing from other browsers; real per-page memory numbers; restoring pages only when they're opened. |
+| `agent`, `agent-frames`, `agent-cdp`, `page-script`, `real-opener` | What the `tsubasa` command needs to drive pages: frames, the DevTools protocol per page, scripts, a page's real opener. |
+| `peek-pages`, `link-preview`, `extension-windows`, `protocol-prompt`, `popup-keys`, `webview-focus` | Peek, the mini window and pop-ups: extension pop-up windows and "open this app?" prompts shown in Tsubasa's own window, and keyboard focus kept where it belongs. |
+| `pip`, `asleep-hold`, `no-hover-cards`, `no-download-bubble` | Picture in picture, asleep pages, and Chrome UI that Tsubasa replaces kept hidden. |
+| `boosts`, `panel-history` | Boosts (your own changes to sites) and history for the ⌘T panel. |
+
+## Outside the patches
+
+After all the patches are applied (none of them touches a string file, so they pop and push with
+these in place):
+
+1. **UI text.** `tsubasa/branding/name_substitution.py sub build/src --backup build/namesubs.tar.gz`
+   changes Chromium/Chrome to Tsubasa in the `.grd`/`.grdp`/`.xtb` strings (`chrome://` stays),
+   with the translations' ids remapped. `restore` puts the originals back.
+2. **Icons.** `tsubasa/branding/apply.sh build/src` (per `tsubasa/branding/resources.txt`).
+
+`ug brand` does both, and `ug unbrand` undoes the first (`tsubasa/scripts/dev.sh`).
+
+3. **Built-in extensions.** These aren't compiled in. `chrome/browser/tsubasa/builtin_extensions.mm`
+   loads them as component extensions from the app's `Contents/Resources/tsubasa-extensions/`, or,
+   for a dev build, from `$TSUBASA_EXTENSIONS_DIR` (`ug run` sets it to
+   `$TSUBASA_WORK/chromium/tsubasa-extensions`):
+   - `webstore/` and `pip/`: this repo's `chromium/extensions/`. Link them into the folder.
+   - `ublock/`: uBlock Origin (GPL-3.0), a release of imputnet's fork, with the filter lists'
+     update addresses pointing at uBlock's own sources. Keep the manifest's `key` when updating it,
+     so the id stays the same. It's optional: without it, the app ships without an ad blocker.
+
+   `package.sh` copies them into the app.
+
+## Edit, build, run
+
+```sh
+source tsubasa/scripts/dev.sh
+ug quilt top                                 # the last patch: all are applied
+ug quilt pop tsubasa/surface-export.patch    # to change Tsubasa's browser code
+ug quilt add chrome/browser/tsubasa/NEW.mm   # before creating a file the patch doesn't have yet
+# edit, then:
+ug quilt refresh
+ug quilt push -a
+ug build                                     # dev build (out/Default: component build, sccache)
+ug run                                       # tsubasa/scripts/look.sh: the dev build with the UI
+```
+
+Add a new file to the patch *before* it exists (quilt keeps an empty backup for it). Added after
+it exists, the patch records it as an edit and won't apply to a fresh tree.
+
+`chromium/ungoogled-build.sh` builds `out/Default`, or with `--release` `out/Release`
+(ungoogled's official args: ThinLTO, PGO; ~3 h the first time, minutes after that). Use
+`--skip-tools` after the first build. `--gen-only` only checks the args and the tree. Long builds
+are best run in a terminal window of their own.
+
+## Package and install
+
+`chromium/package.sh` makes `Tsubasa.app` from the release build:
+
+1. It builds the UI for release and puts `libtsubasa_mac.dylib` and the `tsubasa` command in the
+   app.
+2. It adds the built-in extensions and Sparkle (from `$TSUBASA_WORK/chromium/vendor/Sparkle-2.10.1`,
+   if it's there).
+3. It signs inside out the way ungoogled-chromium-macos does (hardened runtime, Chromium's helper
+   entitlements), using your Apple Development identity. Pass `--identity "Developer ID
+   Application: …"` for a build to hand out, or `--identity -` for ad hoc.
+4. It verifies the app, then installs it in `/Applications`. The previous copy goes to the Trash,
+   and it won't replace a running Tsubasa. `--no-install` stops at
+   `$TSUBASA_WORK/chromium/dist/<time>/`.
+
+## Releases and updates
+
+- **A release.** `release.sh prepare` packages the release build with your Developer ID, has
+  Apple notarize it, and makes `$TSUBASA_WORK/chromium/releases/<tag>/`: `Tsubasa.dmg` for
+  downloads, plus Sparkle's zip and `appcast.xml`, signed with the EdDSA key "tsubasa" in the
+  login keychain. `release.sh publish <tag>` uploads them as a GitHub release, marked latest.
+- **Updates.** Installed copies read
+  `https://github.com/aa-adibashraf/tsubasa/releases/latest/download/appcast.xml` (package.sh puts
+  the address in the app; `TSUBASA_FEED` changes it), so the newest release is always the update.
+  The website's Download button follows the same release. Anything else released in this repo must
+  not be marked latest.
+- **Chromium point releases.** `point-release.sh` prepares a new ungoogled-chromium tag, builds and
+  packages it, and never installs or publishes it. `launchd/` holds a template for running it
+  daily. The procedure is in `tsubasa/docs/chromium-updates.md`.
+- **The old local feed.** `publish-update.sh` and `updates-server.sh` (127.0.0.1:8790) served
+  copies made before releases moved to GitHub.

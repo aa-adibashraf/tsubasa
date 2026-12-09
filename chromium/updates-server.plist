@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Tsubasa's local update feed: serves ~/Library/Application Support/Tsubasa Updates (chromium/publish-update.sh
+  writes it; on the internal disk: launchd's python3 may not read an external volume) at http://127.0.0.1:8790/, only to this Mac, for installed copies' Sparkle (which
+  won't read a file:// feed). Installed by chromium/updates-server.sh install (which fills in __HOME__); removed with
+  chromium/updates-server.sh remove.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.adibashraf.tsubasa.updates</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>-m</string>
+    <string>http.server</string>
+    <string>8790</string>
+    <string>--bind</string>
+    <string>127.0.0.1</string>
+    <string>--directory</string>
+    <string>__HOME__/Library/Application Support/Tsubasa Updates</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/dev/null</string>
+  <key>StandardErrorPath</key>
+  <string>/dev/null</string>
+</dict>
+</plist>

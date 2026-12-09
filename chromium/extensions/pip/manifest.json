@@ -1,0 +1,16 @@
+{
+  "name": "Tsubasa Picture in Picture",
+  "description": "A picture in picture button on the video under the pointer.",
+  "version": "1.0",
+  "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsOuWf4AYg/yrCO7xiDWUwVVPwFxoBEtbObY95rbn0FhFN1fwMW2ZLnK7e0NNusPOTAyngTNn/V23+abXi0Chlh5m6Wq9vC5JMMf34ymlRVYQ5l1aNbLI4eoQ68G6ILl626Nw57TrfvwJABa5j+I/0OpSJi6zHlrmfdZzxNhP35dUsR20AY8gU+z27mqnjQZJHcdY+V4aclenwj5YO/sDQcsogTalMjB7UHSUDonfhkMvTz/QV0gYvdVkhowDL/kL2cMRPAeyCiS+RSM0QdB9HWmq9bULq/fgh1U4QevL3Ypf+b3F68BA3RVQSXnun2OpctPr0m7iD2qB2gVCjUA/KwIDAQAB",
+  "content_scripts": [
+    {
+      "matches": [ "<all_urls>" ],
+      "all_frames": true,
+      "run_at": "document_idle",
+      "world": "ISOLATED",
+      "js": [ "pip-button.js" ]
+    }
+  ]
+}

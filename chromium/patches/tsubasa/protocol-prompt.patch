@@ -1,0 +1,209 @@
+Index: src/chrome/browser/tsubasa/permission_hook.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/permission_hook.h
++++ src/chrome/browser/tsubasa/permission_hook.h
+@@ -9,8 +9,13 @@
+ #define CHROME_BROWSER_TSUBASA_PERMISSION_HOOK_H_
+ 
+ #include <memory>
++#include <optional>
++#include <string>
+ 
+ #include "components/permissions/permission_prompt.h"
++#include "content/public/browser/weak_document_ptr.h"
++#include "url/gurl.h"
++#include "url/origin.h"
+ 
+ namespace content {
+ class WebContents;
+@@ -25,6 +30,16 @@ using PermissionPromptHook =
+                                                        permissions::PermissionPrompt::Delegate* delegate);
+ inline PermissionPromptHook g_permission_prompt_hook = nullptr;
+ 
++// A page asks to open an app (a link to an app's own scheme: zoommtg:, claude:, …): Tsubasa shows
++// its own card on the page, as for permissions. Chrome's dialog would show over the browser window,
++// behind a page in Peek or the mini window. True when Tsubasa shows it (Chrome's then doesn't).
++using ExternalProtocolHook = bool (*)(content::WebContents* contents,
++                                      const GURL& url,
++                                      const std::u16string& program_name,
++                                      const std::optional<url::Origin>& initiating_origin,
++                                      const content::WeakDocumentPtr& initiator_document);
++inline ExternalProtocolHook g_external_protocol_hook = nullptr;
++
+ }  // namespace tsubasa
+ 
+ #endif  // CHROME_BROWSER_TSUBASA_PERMISSION_HOOK_H_
+Index: src/chrome/browser/ui/views/external_protocol_dialog.cc
+===================================================================
+--- src.orig/chrome/browser/ui/views/external_protocol_dialog.cc
++++ src/chrome/browser/ui/views/external_protocol_dialog.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/external_protocol_dialog.h"
+ 
++#include "chrome/browser/tsubasa/permission_hook.h"
++
+ #include <utility>
+ 
+ #include "base/strings/string_util.h"
+@@ -108,6 +110,14 @@ void ExternalProtocolHandler::RunExterna
+     return;
+   }
+ 
++  // Tsubasa's pages: its card on the page, wherever the page shows (the strip, Peek, the mini
++  // window). This dialog would open over the browser window behind them.
++  if (tsubasa::g_external_protocol_hook &&
++      tsubasa::g_external_protocol_hook(web_contents, url, program_name,
++                                        initiating_origin, initiator_document)) {
++    return;
++  }
++
+   // Windowing system takes ownership.
+   new ExternalProtocolDialog(web_contents, url, program_name, initiating_origin,
+                              std::move(initiator_document));
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -66,6 +66,8 @@
+ #include "chrome/browser/tsubasa/extension_popup.h"
+ #include "chrome/browser/tsubasa/extension_window_hook.h"
+ #include "chrome/browser/tsubasa/permission_hook.h"
++#include "base/types/optional_util.h"
++#include "chrome/browser/external_protocol/external_protocol_handler.h"
+ #include "chrome/browser/tsubasa/agent_input.h"
+ #include "chrome/browser/tsubasa/real_opener.h"
+ #include "chrome/browser/tsubasa/importer.h"
+@@ -724,6 +726,24 @@ NSString* PermissionSymbol(permissions::
+   }
+ }
+ 
++// A page asking to open an app (a link to an app's own scheme): Tsubasa's card on the page, with
++// the same card as permissions (one card a page: the newest shows). Chrome's dialog would open over
++// the browser window, behind a page in Peek or the mini window (a sign-in link from Mail, opened in
++// the mini window, that hands over to the app).
++struct TsubasaProtocolPrompt {
++  base::WeakPtr<content::WebContents> contents;
++  GURL url;
++  std::optional<url::Origin> origin;
++  content::WeakDocumentPtr initiator;
++};
++std::map<TsubasaTab, TsubasaProtocolPrompt>& ProtocolPrompts() {
++  static base::NoDestructor<std::map<TsubasaTab, TsubasaProtocolPrompt>> prompts;
++  return *prompts;
++}
++void ForgetProtocolPrompt(TsubasaTab tab) {
++  ProtocolPrompts().erase(tab);
++}
++
+ class TsubasaPermissionPrompt : public permissions::PermissionPrompt {
+  public:
+   TsubasaPermissionPrompt(id controller, TsubasaTab tab, permissions::PermissionPrompt::Delegate* delegate)
+@@ -749,9 +769,16 @@ class TsubasaPermissionPrompt : public p
+       @"quiet" : @(delegate->ShouldCurrentRequestUseQuietUI()),
+     };
+     PermissionPrompts()[tab_] = this;
++    prompt_ = prompt;
++    Show();
++  }
++
++  // Shows its card (again, after a card that asked to open an app took its place).
++  void Show() {
++    ForgetProtocolPrompt(tab_);  // this card takes the place of one asking to open an app
+     if (@available(macOS 14, *)) {
+       if ([controller_ respondsToSelector:@selector(showPermissionPrompt:forTab:)]) {
+-        [controller_ showPermissionPrompt:prompt forTab:tab_];
++        [controller_ showPermissionPrompt:prompt_ forTab:tab_];
+       }
+     }
+   }
+@@ -797,6 +824,7 @@ class TsubasaPermissionPrompt : public p
+   __weak id controller_;
+   TsubasaTab tab_;
+   base::WeakPtr<permissions::PermissionPrompt::Delegate> delegate_;
++  NSDictionary* prompt_;
+ };
+ 
+ // Separate logins: a space's own storage is the partition "tsubasa/space-<id>",
+@@ -2462,6 +2490,34 @@ void PageHost::StartBrowserStrip() {
+     };
+     // Permission prompts: Tsubasa's card under the page's grip.
+     delegate.permissionAnswer = ^(TsubasaTab tab, uint32_t answer) {
++      // A card asking to open an app: 0 or 3 no, 1 open, 2 always open from this site.
++      if (auto pit = ProtocolPrompts().find(tab); pit != ProtocolPrompts().end()) {
++        TsubasaProtocolPrompt p = std::move(pit->second);
++        ProtocolPrompts().erase(pit);
++        if (@available(macOS 14, *)) {
++          id ui = g_page_host && g_page_host->ui_ ? g_page_host->ui_->controller : nil;
++          if ([ui respondsToSelector:@selector(closePermissionPromptForTab:)]) {
++            [ui closePermissionPromptForTab:tab];
++          }
++        }
++        const bool open = answer == 1 || answer == 2;
++        const bool remember = answer == 2 && p.origin.has_value();
++        ExternalProtocolHandler::RecordHandleStateMetrics(
++            remember, open ? ExternalProtocolHandler::DONT_BLOCK : ExternalProtocolHandler::BLOCK);
++        if (open && p.contents) {
++          if (remember) {
++            ExternalProtocolHandler::SetBlockState(
++                p.url.GetScheme(), *p.origin, ExternalProtocolHandler::DONT_BLOCK,
++                Profile::FromBrowserContext(p.contents->GetBrowserContext()));
++          }
++          ExternalProtocolHandler::LaunchUrlWithoutSecurityCheck(p.url, p.contents.get(), p.initiator);
++        }
++        // A permission request it covered shows again.
++        if (auto it = PermissionPrompts().find(tab); it != PermissionPrompts().end()) {
++          it->second->Show();
++        }
++        return;
++      }
+       auto it = PermissionPrompts().find(tab);
+       if (it != PermissionPrompts().end()) {
+         it->second->Answer(answer);  // may destroy it
+@@ -2547,6 +2603,46 @@ void PageHost::StartBrowserStrip() {
+       }
+       return std::make_unique<TsubasaPermissionPrompt>(g_page_host->ui_->controller, tab, delegate);
+     };
++    tsubasa::g_external_protocol_hook = [](content::WebContents* contents, const GURL& url,
++                                           const std::u16string& program_name,
++                                           const std::optional<url::Origin>& origin,
++                                           const content::WeakDocumentPtr& initiator) -> bool {
++      if (!g_page_host || !g_page_host->ui_ || !g_page_host->browser_strip_ ||
++          !g_page_host->browser_strip_->Owns(contents)) {
++        return false;
++      }
++      const TsubasaTab tab = IdOf(contents);
++      id controller = g_page_host->ui_->controller;
++      if (!tab || ![controller respondsToSelector:@selector(showPermissionPrompt:forTab:)]) {
++        return false;
++      }
++      if (@available(macOS 14, *)) {
++        Profile* profile = Profile::FromBrowserContext(contents->GetBrowserContext());
++        // "Always" as Chrome's checkbox: only for a trustworthy site, and unless policy hides it.
++        const bool always =
++            profile->GetPrefs()->GetBoolean(prefs::kExternalProtocolDialogShowAlwaysOpenCheckbox) &&
++            ExternalProtocolHandler::MayRememberAllowDecisionsForThisOrigin(base::OptionalToPtr(origin));
++        NSString* app = base::SysUTF16ToNSString(program_name);
++        NSString* site = origin && !origin->opaque() && !origin->host().empty()
++                             ? base::SysUTF8ToNSString(origin->host())
++                             : @"This page";
++        NSMutableArray* answers = [NSMutableArray arrayWithObject:@[ @"Cancel", @0, @NO ]];
++        if (always) {
++          [answers addObject:@[ @"Always", @2, @NO ]];
++        }
++        [answers addObject:@[ @"Open", @1, @YES ]];
++        NSDictionary* prompt = @{
++          @"site" : site,
++          @"after" : [NSString stringWithFormat:@" wants to open %@", app],
++          @"items" : @[ @{@"symbol" : @"arrow.up.forward.app.fill", @"text" : base::SysUTF8ToNSString(url.spec())} ],
++          @"answers" : answers,
++        };
++        ProtocolPrompts()[tab] = TsubasaProtocolPrompt{contents->GetWeakPtr(), url, origin, initiator};
++        [controller showPermissionPrompt:prompt forTab:tab];
++        return true;
++      }
++      return false;
++    };
+     tsubasa::g_find_hook = [](content::WebContents* contents, bool find_next, bool forward) -> bool {
+       if (!g_page_host || !g_page_host->ui_ || !g_page_host->browser_strip_ ||
+           !g_page_host->browser_strip_->Owns(contents)) {

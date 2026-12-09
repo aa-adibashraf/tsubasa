@@ -1,0 +1,66 @@
+Index: src/chrome/app/theme/chromium/BRANDING
+===================================================================
+--- src.orig/chrome/app/theme/chromium/BRANDING
++++ src/chrome/app/theme/chromium/BRANDING
+@@ -1,10 +1,10 @@
+-COMPANY_FULLNAME=The Chromium Authors
+-COMPANY_SHORTNAME=The Chromium Authors
+-PRODUCT_FULLNAME=Chromium
+-PRODUCT_SHORTNAME=Chromium
+-PRODUCT_INSTALLER_FULLNAME=Chromium Installer
+-PRODUCT_INSTALLER_SHORTNAME=Chromium Installer
+-COPYRIGHT=Copyright @LASTCHANGE_YEAR@ The Chromium Authors. All rights reserved.
+-MAC_BUNDLE_ID=io.ungoogled-software.ungoogled-chromium
++COMPANY_FULLNAME=Adib Ashraf
++COMPANY_SHORTNAME=Adib Ashraf
++PRODUCT_FULLNAME=Tsubasa
++PRODUCT_SHORTNAME=Tsubasa
++PRODUCT_INSTALLER_FULLNAME=Tsubasa Installer
++PRODUCT_INSTALLER_SHORTNAME=Tsubasa Installer
++COPYRIGHT=Copyright @LASTCHANGE_YEAR@ Adib Ashraf, the ungoogled-chromium Authors and the Chromium Authors.
++MAC_BUNDLE_ID=com.adibashraf.tsubasa
+ MAC_CREATOR_CODE=Cr24
+ MAC_TEAM_ID=
+Index: src/chrome/common/chrome_paths_mac.mm
+===================================================================
+--- src.orig/chrome/common/chrome_paths_mac.mm
++++ src/chrome/common/chrome_paths_mac.mm
+@@ -37,7 +37,8 @@ char* ProductDirNameForBundle(NSBundle*
+ #elif BUILDFLAG(GOOGLE_CHROME_BRANDING)
+       product_dir_name = "Google/Chrome";
+ #else
+-      product_dir_name = "Chromium";
++      // Tsubasa: its own profile folder, the same as the Helium-based builds.
++      product_dir_name = "com.adibashraf.tsubasa";
+ #endif
+     }
+ 
+Index: src/components/os_crypt/common/keychain_password_mac.mm
+===================================================================
+--- src.orig/components/os_crypt/common/keychain_password_mac.mm
++++ src/components/os_crypt/common/keychain_password_mac.mm
+@@ -35,8 +35,9 @@ namespace {
+ const char kDefaultServiceName[] = "Chrome Safe Storage";
+ const char kDefaultAccountName[] = "Chrome";
+ #else
+-const char kDefaultServiceName[] = "Chromium Safe Storage";
+-const char kDefaultAccountName[] = "Chromium";
++// Tsubasa: its own keychain item, the same as the Helium-based builds.
++const char kDefaultServiceName[] = "Tsubasa Storage Key";
++const char kDefaultAccountName[] = "Tsubasa";
+ #endif
+ 
+ // These values are persisted to logs. Entries should not be renumbered and
+Index: src/chrome/app/chrome_crash_reporter_client.cc
+===================================================================
+--- src.orig/chrome/app/chrome_crash_reporter_client.cc
++++ src/chrome/app/chrome_crash_reporter_client.cc
+@@ -154,7 +154,7 @@ void ChromeCrashReporterClient::GetProdu
+   product_name = "Chrome_Linux";
+ #endif  // defined(ADDRESS_SANITIZER)
+ #elif BUILDFLAG(IS_MAC)
+-  product_name = "Chrome_Mac";
++  product_name = "Tsubasa";
+ #elif BUILDFLAG(IS_WIN)
+   product_name = "Chrome";
+ #else

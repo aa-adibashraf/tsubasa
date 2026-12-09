@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Daily at 03:30 (or at the next wake): chromium/point-release.sh --auto, in a Rex session of its own: launchd's
+     own processes may not touch the external SSD (macOS privacy), Rex may. Each run first removes the previous run's
+     (empty) session. Builds a new Chromium
+     point release and packages it; never installs. A template: install it with the placeholders filled in,
+       sed -e "s#__HOME__#$HOME#g" -e "s#__REPO__#$PWD#g" -e "s#__WORK__#$TSUBASA_WORK#g" -e "s#__REX__#$(command -v rex)#g" \
+         chromium/launchd/com.adibashraf.tsubasa.point-release.plist > ~/Library/LaunchAgents/com.adibashraf.tsubasa.point-release.plist
+     (from the repo, after `source chromium/env.sh`), then
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.adibashraf.tsubasa.point-release.plist
+     Off: launchctl bootout gui/$(id -u)/com.adibashraf.tsubasa.point-release
+     Standard, not Background: Background puts the build on the efficiency cores (hours longer); the
+     build script already runs ninja at nice 10. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.adibashraf.tsubasa.point-release</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-f</string>
+    <string>-c</string>
+    <string>rex="__REX__"; "$rex" kill chromium-update 2&gt;/dev/null; "$rex" new chromium-update -- /bin/zsh -c '/bin/zsh __REPO__/chromium/point-release.sh --auto &gt;&gt; __WORK__/chromium/logs/point-release.log 2&gt;&amp;1'</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>30</integer></dict>
+  <key>StandardOutPath</key><string>__HOME__/Library/Logs/tsubasa-point-release.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/tsubasa-point-release.log</string>
+  <key>ProcessType</key><string>Standard</string>
+</dict>
+</plist>
