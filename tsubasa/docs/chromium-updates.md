@@ -53,11 +53,21 @@ surface-export.patch and extension-windows.patch add. gn gen can't catch these: 
 applying as they were. Two build changes: gn's `gen.py` now fetches a pinned clang with `cipd`
 unless `CXX` is set (ungoogled-build.sh sets `CXX=clang++` for the bootstrap), and the prebuilt
 LLVM 23.1.0 doesn't know `-falloc-token-mode=typefunchashpointersplit`, so `flags.macos.gn` gets
-`use_alloc_token=false` until a newer LLVM is out. Tsubasa's patches needed three hand fixes:
+`use_alloc_token=false` until a newer LLVM is out. It also turns `enterprise_cdp_attribution` on for macOS,
+whose sources build only with content analysis or safe browsing (both off in ungoogled), so the link
+missed `CdpActorSessionTracker`: `enterprise_cdp_attribution=false` in `flags.macos.gn`. Two API changes
+in Tsubasa's own code (surface-export): history's `QueryResults::reached_beginning()` became
+`has_more_results()`, and `RequestType::kTopLevelStorageAccess` is gone. Tsubasa's patches needed three hand fixes:
 `HoverCardUpdateType` moved out of `TabSlotController` (no-hover-cards), the navigator's tab
 insertion is a level deeper (real-opener), and `windows_api.cc`'s includes changed
 (extension-windows). On a slow or flaky connection, GitHub clones of big repos can break
 mid-way: the submodule and bindgen were cloned from the 158 tree instead (same bindgen revision).
+
+Checking an unsigned build on a locked screen: every network load hangs (the request never
+reaches the network service), because macOS asks whether the new binary may read "Tsubasa Safe
+Storage" from the keychain and nobody can answer. Use `--use-mock-keychain` for such checks; a
+build signed with the Developer ID reads it without asking. Notarizing (`notarytool`) needs the
+screen unlocked too: its credentials are in the data-protection keychain.
 
 Run long builds in a terminal window of their own (`rex run --focus=false -- ...`), not as an agent's
 background job, which can be stopped when memory runs short. ungoogled-build.sh caps Blink's binding
