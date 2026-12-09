@@ -32,7 +32,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  - (void)tsubasaImportSources:(void (^)(NSArray<NSDictionary*>*))done {
    if (self.importSources) {
      self.importSources(done);
-@@ -2428,6 +2437,29 @@ void PageHost::StartBrowserStrip() {
+@@ -2427,6 +2436,29 @@ void PageHost::StartBrowserStrip() {
        // Chrome closes the old page once nothing holds it.
        base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, std::move(gone));
      };

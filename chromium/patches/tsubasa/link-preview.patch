@@ -19,7 +19,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
 ===================================================================
 --- src.orig/chrome/browser/tsubasa/page_host.mm
 +++ src/chrome/browser/tsubasa/page_host.mm
-@@ -2306,6 +2306,20 @@ void PageHost::StartBrowserStrip() {
+@@ -2305,6 +2305,20 @@ void PageHost::StartBrowserStrip() {
              }
            }));
      }));

@@ -801,7 +801,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/page_host.mm
-@@ -0,0 +1,3242 @@
+@@ -0,0 +1,3241 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +
@@ -1403,8 +1403,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
 +    case RequestType::kClipboard: return @"doc.on.clipboard.fill";
 +    case RequestType::kMidiSysex: return @"pianokeys";
 +    case RequestType::kMultipleDownloads: return @"arrow.down.circle.fill";
-+    case RequestType::kStorageAccess:
-+    case RequestType::kTopLevelStorageAccess: return @"externaldrive.fill";
++    case RequestType::kStorageAccess: return @"externaldrive.fill";
 +    case RequestType::kWindowManagement: return @"macwindow.on.rectangle";
 +    case RequestType::kLocalFonts: return @"textformat";
 +    case RequestType::kIdleDetection: return @"moon.zzz.fill";
@@ -2233,10 +2232,10 @@ Index: src/chrome/browser/tsubasa/page_host.mm
 +    }
 +    if (getenv("TSUBASA_TEST_QUERY")) {
 +      LOG(WARNING) << "tsubasa: history \"" << base::SysNSStringToUTF8(text) << "\" (" << (append ? "older" : "first")
-+                   << "): " << items.count << " pages, more " << !results.reached_beginning();
++                   << "): " << items.count << " pages, more " << results.has_more_results();
 +    }
 +    if (@available(macOS 14, *)) {
-+      [controller_ setPanelHistory:items forQuery:text append:append more:!results.reached_beginning()];
++      [controller_ setPanelHistory:items forQuery:text append:append more:results.has_more_results()];
 +    }
 +  }
 +

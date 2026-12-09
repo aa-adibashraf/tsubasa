@@ -210,7 +210,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  #include "chrome/browser/tsubasa/permission_hook.h"
  #include "chrome/browser/tsubasa/agent_input.h"
  #include "chrome/browser/tsubasa/real_opener.h"
-@@ -3008,6 +3009,15 @@ void PageHost::StartBrowserStrip() {
+@@ -3007,6 +3008,15 @@ void PageHost::StartBrowserStrip() {
        }
      };
      // Developer tools: beside their page in the strip (tsubasa/devtools_hook.h).

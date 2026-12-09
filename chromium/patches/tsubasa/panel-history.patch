@@ -10,7 +10,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  #include "base/strings/utf_string_conversions.h"
  #include "base/files/file_path.h"
  #include "base/files/file_util.h"
-@@ -1587,6 +1588,7 @@ class TsubasaSuggester : public Autocomp
+@@ -1586,6 +1587,7 @@ class TsubasaSuggester : public Autocomp
      AutocompleteInput input(base::SysNSStringToUTF16(text), metrics::OmniboxEventProto::OTHER,
                              ChromeAutocompleteSchemeClassifier(profile_));
      autocomplete_->Start(input);
@@ -18,7 +18,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
    }
  
    // The History scope: pages matching `text` (empty: all) visited before
-@@ -1638,6 +1640,7 @@ class TsubasaSuggester : public Autocomp
+@@ -1637,6 +1639,7 @@ class TsubasaSuggester : public Autocomp
        };
        [search ? searches : pages addObject:item];
      }
@@ -26,7 +26,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
      if (getenv("TSUBASA_TEST_QUERY")) {
        LOG(WARNING) << "tsubasa: suggestions for \"" << base::SysNSStringToUTF8(query_) << "\": " << pages.count
                     << " pages, " << searches.count << " searches"
-@@ -1698,6 +1701,106 @@ class TsubasaSuggester : public Autocomp
+@@ -1697,6 +1700,106 @@ class TsubasaSuggester : public Autocomp
      }
    }
  

@@ -87,7 +87,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
    Class cls = NSClassFromString(@"TsubasaWindowController");
    if (!cls) {
      *error = [NSString stringWithFormat:@"%@ has no TsubasaWindowController (is it libtsubasa_mac.dylib?)", dylib];
-@@ -2225,6 +2231,16 @@ void PageHost::StartBrowserStrip() {
+@@ -2224,6 +2230,16 @@ void PageHost::StartBrowserStrip() {
          it->second->Answer(answer);  // may destroy it
        }
      };

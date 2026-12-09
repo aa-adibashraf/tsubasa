@@ -2,7 +2,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
 ===================================================================
 --- src.orig/chrome/browser/tsubasa/page_host.mm
 +++ src/chrome/browser/tsubasa/page_host.mm
-@@ -2080,6 +2080,10 @@ PageHost::PageHost(Profile* profile) : p
+@@ -2079,6 +2079,10 @@ PageHost::PageHost(Profile* profile) : p
    g_page_host = this;
    profile_observation_.Observe(profile);
    if (base::CommandLine::ForCurrentProcess()->HasSwitch(kBrowserSwitch)) {

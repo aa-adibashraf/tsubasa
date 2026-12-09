@@ -10,7 +10,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  #include "chrome/browser/tsubasa/importer.h"
  #include "chrome/browser/ui/browser_tabrestore.h"
  #include "components/sessions/core/serialized_navigation_entry.h"
-@@ -1366,6 +1367,10 @@ class PageHost::BrowserStrip : public Ta
+@@ -1365,6 +1366,10 @@ class PageHost::BrowserStrip : public Ta
              [controller peekTab:id];
            } else if (browser_page && active) {
              [controller peekTab:id];
