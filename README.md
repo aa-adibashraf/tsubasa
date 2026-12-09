@@ -5,9 +5,9 @@ and everything is reachable from the keyboard through a ⌘T command panel. Peek
 the page you're on, a mini window keeps a page floating, and agents (Claude Code, Codex and others)
 can use the browser through the `tsubasa` command.
 
-[![A 70-second tour of Tsubasa: the strip, spaces, the ⌘T panel, Peek and the mini window, agents, Boosts](tsubasa/docs/media/tour.jpg)](tsubasa/docs/media/tour.mp4)
+[![Tsubasa: start anywhere, every page in every space, a space for each part of the day, Peek, agents](tsubasa/docs/media/preview.webp)](https://tsubasa.download)
 
-<sub>▶ The tour (72 s): click the picture.</sub>
+More of it, and the download, on **[tsubasa.download](https://tsubasa.download)**.
 
 Tsubasa is built on [ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)
 and [Chromium](https://www.chromium.org). It keeps Chromium's own page views and the Chrome Web

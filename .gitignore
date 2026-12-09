@@ -25,5 +25,3 @@ __pycache__/
 # Local Cargo settings (e.g. a target-dir on another disk; chromium/env.sh sets CARGO_TARGET_DIR for the scripts)
 /tsubasa/.cargo/config.toml
 
-# The README tour (made by recording/reel.py in the tsubasa-site repo)
-!/tsubasa/docs/media/*.mp4
