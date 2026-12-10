@@ -103,7 +103,10 @@ are best run in a terminal window of their own.
   a feed for a newer zip with `generate_appcast --account tsubasa --download-url-prefix
   http://127.0.0.1:<port>/`, serve it, and run the copy (from a folder of its own, off-screen:
   `TSUBASA_BACKGROUND=1`, its own `--user-data-dir`) with `TSUBASA_DEBUG_UPDATES=1
-  TSUBASA_CHECK_UPDATES_NOW=1`, plus `TSUBASA_RESTART_WHEN_READY=1` to try the restart.
+  TSUBASA_CHECK_UPDATES_NOW=1`, plus `TSUBASA_RESTART_WHEN_READY=1` to try the restart. Only try
+  the restart while no other Tsubasa runs: Sparkle relaunches the copy without its arguments, so it
+  opens with the usual profile and hands off to a running Tsubasa (a stray window there). Afterwards,
+  `chromium/lsclean.sh`.
 - **Chromium point releases.** `point-release.sh` prepares a new ungoogled-chromium tag, builds and
   packages it, and never installs or publishes it. `launchd/` holds a template for running it
   daily. The procedure is in `tsubasa/docs/chromium-updates.md`.
