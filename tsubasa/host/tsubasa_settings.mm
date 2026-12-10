@@ -994,7 +994,31 @@ static NSString* HostOrURL(NSString* url) {
                                         : [me button:@"Check Now" press:^(NSButton*) { TsubasaCheckForUpdates(); }];
                          }]];
     }
-    NSArray* groups = @[ [me group:nil
+    // The project: a star helps others find it; problems go to its issues. Each opens as a page beside
+    // the one in front, and Settings steps aside.
+    void (^open)(NSString*) = ^(NSString* url) {
+      TsubasaSettingsWindow* m = weak;
+      if (!m) return;
+      tsubasa_core_open(m->_host.core, url.UTF8String);
+      [m->_host wake];
+      [m->_window orderOut:nil];
+    };
+    TsubasaSettingGroup* project = [me group:@"Open source"
+                                        rows:@[
+                                          [me row:@"Tsubasa is free and open source"
+                                               detail:@"GPL-3.0. If you like it, a star on GitHub helps others find it."
+                                                words:@"github star open source license gpl code repository support"
+                                              control:^NSView* {
+                                                return [me button:@"Star on GitHub" press:^(NSButton*) { open(@"https://github.com/aa-adibashraf/tsubasa"); }];
+                                              }],
+                                          [me row:@"Something not right?"
+                                               detail:@"Tell us on GitHub: what you did, and what happened."
+                                                words:@"bug report problem issue feedback github help"
+                                              control:^NSView* {
+                                                return [me button:@"Report a Problem" press:^(NSButton*) { open(@"https://github.com/aa-adibashraf/tsubasa/issues"); }];
+                                              }],
+                                        ]];
+    NSArray* groups = @[ project, [me group:nil
                    rows:@[
                      [me row:@"Tsubasa" detail:@"Pages side by side on a strip. Built on ungoogled-chromium." words:@"about version tsubasa helium" control:nil],
                      [me row:@"Keyboard"
@@ -1820,10 +1844,10 @@ static NSString* HostOrURL(NSString* url) {
 
 - (void)show:(int)tab {
   if (!_window) [self build];
-  // 0 this space, 1 layout, 2 behaviour (the old tabs' numbers), 3 passwords, 4 boosts.
-  const NSInteger sections[] = {1, 2, 0, 4, 5};
+  // 0 this space, 1 layout, 2 behaviour (the old tabs' numbers), 3 passwords, 4 boosts, 5 about.
+  const NSInteger sections[] = {1, 2, 0, 4, 5, 7};
   _search.stringValue = @"";
-  [self select:sections[std::clamp(tab, 0, 4)]];
+  [self select:sections[std::clamp(tab, 0, 5)]];
   NSWindow* host = _host.window;
   const NSRect hf = host.frame;
   if (!_window.visible) {
