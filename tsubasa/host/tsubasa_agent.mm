@@ -276,9 +276,15 @@ NSString* JSONString(NSString* s) {
   return st.agent_pages;
 }
 
+// An agent's page: one opened (or adopted) since Tsubasa started, or any page in the Agents space
+// (agents' pages from before a restart are still theirs, and the space shows in `tabs`).
+- (BOOL)isOwn:(TsubasaTab)tab {
+  return [_own containsObject:@(tab)] || tsubasa_core_page_in_agent_space(self.host.core, tab);
+}
+
 // Whether agents may use a page: theirs, one the person shared or allowed, or any (their setting).
 - (BOOL)mayUse:(TsubasaTab)tab {
-  return [_own containsObject:@(tab)] || [_granted containsObject:@(tab)] ||
+  return [self isOwn:tab] || [_granted containsObject:@(tab)] ||
          [self.host.agentSharedTabs containsObject:@(tab)] || [self pagesMode] == 2;
 }
 
@@ -1310,7 +1316,7 @@ static NSInteger FrameOf(NSString* ref, NSString** inner) {
                               }];
   }
   if ([cmd isEqualToString:@"close"]) {
-    if (![_own containsObject:@(tab)]) return fail(@"that's the person's page: it stays open");
+    if (![self isOwn:tab]) return fail(@"that's the person's page: it stays open");
     id<TsubasaWindowDelegate> d = self.delegate();
     if ([d respondsToSelector:@selector(tsubasaAgentTab:working:)]) [d tsubasaAgentTab:tab working:NO];
     [d tsubasaCloseTab:tab];
@@ -1369,7 +1375,7 @@ static NSInteger FrameOf(NSString* ref, NSString** inner) {
     for (const TsubasaPageInfo& p : pages) {
       if (p.space != i || ![self mayUse:p.id] || (p.flags & kTsubasaPageClosing)) continue;
       NSString* n = [self name:p.id];
-      const BOOL theirs = ![_own containsObject:@(p.id)];
+      const BOOL theirs = ![self isOwn:p.id];
       NSMutableString* line = [NSMutableString stringWithFormat:@"%@ %@ · %@", n, p.title ? @(p.title) : @"", p.url ? @(p.url) : @""];
       if (theirs) [line appendString:@" (the person's)"];
       if (p.flags & kTsubasaPageFocused) [line appendString:@" (in front)"];
@@ -1412,10 +1418,23 @@ static NSInteger FrameOf(NSString* ref, NSString** inner) {
                         }];
 }
 
+// An address as typed, made whole: https://, but http:// for this Mac's own servers (localhost,
+// 127.0.0.1, [::1], *.localhost), which rarely speak https.
+static NSString* WithScheme(NSString* url) {
+  if ([url containsString:@"://"] || [url hasPrefix:@"about:"]) return url;
+  NSString* host = [url componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#"]].firstObject;
+  if ([host hasPrefix:@"["]) host = [host componentsSeparatedByString:@"]"].firstObject;
+  else host = [host componentsSeparatedByString:@":"].firstObject;
+  host = host.lowercaseString;
+  const BOOL local = [host isEqualToString:@"localhost"] || [host hasSuffix:@".localhost"] || [host hasPrefix:@"127."] ||
+                     [host isEqualToString:@"[::1"] || [host isEqualToString:@"0.0.0.0"];
+  return [(local ? @"http://" : @"https://") stringByAppendingString:url];
+}
+
 // A new page in the Agents space, in the background: nothing in front of the person changes.
 - (void)open:(NSString*)url reply:(void (^)(NSString*))ok fail:(void (^)(NSString*))fail {
   if (!url.length) return fail(@"open <url>");
-  if (![url containsString:@"://"] && ![url hasPrefix:@"about:"]) url = [@"https://" stringByAppendingString:url];
+  url = WithScheme(url);
   const TsubasaTab tab = [self newPage:url];
   if (!tab) return fail(@"the browser didn't open it");
   NSString* name = [self name:tab];
@@ -1427,7 +1446,7 @@ static NSInteger FrameOf(NSString* ref, NSString** inner) {
 // to see it). The agent can read and use it like its own; it's gone when they close Peek.
 - (void)peek:(NSString*)url reply:(void (^)(NSString*))ok fail:(void (^)(NSString*))fail {
   if (!url.length) return fail(@"open --peek <url>");
-  if (![url containsString:@"://"] && ![url hasPrefix:@"about:"]) url = [@"https://" stringByAppendingString:url];
+  url = WithScheme(url);
   TsubasaCore* core = self.host.core;
   std::vector<TsubasaPageInfo> before = [self pages];
   id<TsubasaWindowDelegate> d = self.delegate();
@@ -1469,7 +1488,12 @@ static NSInteger FrameOf(NSString* ref, NSString** inner) {
     for (const TsubasaPageInfo& q : before) known |= q.id == p.id;
     if (!known && p.space == space) tab = p.id;
   }
-  if (!tab) return 0;
+  // No tab yet: the next one the browser adds mustn't go to the Agents space in its place (an
+  // index past the last space is dropped).
+  if (!tab) {
+    tsubasa_core_next_tab_in(core, UINT32_MAX);
+    return 0;
+  }
   [_own addObject:@(tab)];
   if ([d respondsToSelector:@selector(tsubasaAgentTab:working:)]) [d tsubasaAgentTab:tab working:YES];
   [self.host wake];

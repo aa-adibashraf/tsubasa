@@ -568,7 +568,11 @@ impl Tsubasa {
     }
 
     /// A tab reported its first address: if it's a saved page coming back, put it where it was.
+    /// An agent's page never is, even at the same address: it stays in the agent's space.
     pub fn adopt_restored(&mut self, id: PageId, url: &str) {
+        if self.agent_pages.contains(&id) {
+            return;
+        }
         let norm = |u: &str| u.trim_end_matches('/').to_string();
         let Some(i) = self.restoring.iter().position(|s| norm(&s.url) == norm(url)) else { return };
         let sp = self.restoring.remove(i);

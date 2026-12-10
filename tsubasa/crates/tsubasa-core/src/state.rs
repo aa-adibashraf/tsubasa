@@ -163,6 +163,9 @@ pub struct Tsubasa {
     added_scroll: f32,
     /// The next tab the browser adds goes to this space, in the background (an agent opened it).
     pub pending_space: Option<usize>,
+    /// Agents' pages (opened into their space, or following an agent's page there): never taken
+    /// for a saved page coming back, which would carry them off to that page's space.
+    pub agent_pages: std::collections::HashSet<PageId>,
     /// Saved pages waiting for the browser to bring them back (launch).
     pub restoring: Vec<crate::store::SavedPage>,
     /// Pages opened while browsing that haven't had a web address yet: their first one decides
@@ -240,6 +243,7 @@ impl Tsubasa {
             last_added: None,
             added_scroll: 0.0,
             pending_space: None,
+            agent_pages: std::collections::HashSet::new(),
             restoring: Vec::new(),
             fresh: std::collections::HashSet::new(),
             reopening: std::collections::HashSet::new(),
@@ -627,6 +631,7 @@ impl Tsubasa {
         // An agent's page: into its space at the end, without touching the space in front.
         if let Some(si) = self.pending_space.take().filter(|si| *si < self.m.spaces.len()) {
             let id = p.id;
+            self.agent_pages.insert(id);
             let s = &mut self.m.spaces[si];
             s.pages.push(p);
             if s.focus.is_none() {
@@ -684,6 +689,7 @@ impl Tsubasa {
         page.folder = None;
         page.pinned = false;
         self.fresh.remove(&id);
+        self.agent_pages.insert(id);
         if let Some((added, si, prev)) = self.last_added.take() {
             if added == id && si == from {
                 self.m.spaces[from].focus = prev;
@@ -1096,6 +1102,7 @@ impl Tsubasa {
         self.dirty = true;
         self.fresh.remove(&id);
         self.reopening.remove(&id);
+        self.agent_pages.remove(&id);
         if self.pending_move.is_some_and(|m| m.id == id) {
             self.pending_move = None;
         }
@@ -2098,6 +2105,40 @@ mod tests {
         // Only the next one.
         r.add_tab(blank_page(78), false, false);
         assert_eq!(r.m.space_of(78), Some(before));
+    }
+
+    #[test]
+    fn an_agents_page_at_a_saved_pages_address_stays_in_its_space() {
+        let mut r = tsubasa_with_tabs(2);
+        let before = r.m.current;
+        // A saved page still waiting to come back, in the person's space…
+        r.restoring.push(crate::store::SavedPage {
+            space: before,
+            ord: 0,
+            url: "http://127.0.0.1:3011/#/".into(),
+            title: String::new(),
+            width: crate::model::Width::Half,
+            pinned: false,
+            folder: None,
+            last_used: 0.0,
+            focused: false,
+            asleep: false,
+            pin_url: String::new(),
+            name: String::new(),
+            uid: crate::sync::uid(),
+            okey: None,
+        });
+        let si = r.agent_space();
+        r.pending_space = Some(si);
+        r.add_tab(blank_page(79), false, false);
+        // …isn't the agent's page, even at the same address.
+        r.adopt_restored(79, "http://127.0.0.1:3011/#/");
+        assert_eq!(r.m.space_of(79), Some(si));
+        assert_eq!(r.restoring.len(), 1);
+        // The person's own tab at that address is still the saved page coming back.
+        r.add_tab(blank_page(80), true, false);
+        r.adopt_restored(80, "http://127.0.0.1:3011/#/");
+        assert!(r.restoring.is_empty());
     }
 
     #[test]

@@ -703,6 +703,13 @@ pub extern "C" fn tsubasa_core_tab_follow_opener(p: *mut TsubasaCore, id: Id, op
     core(p).map_or(0, |c| c.r.follow_opener(id, opener) as u32)
 }
 
+/// 1 if page `id` is in the agents' space (reads no lists: safe while the caller holds
+/// tsubasa_core_pages' or tsubasa_core_spaces' strings).
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_page_in_agent_space(p: *mut TsubasaCore, id: Id) -> u32 {
+    core(p).map_or(0, |c| c.r.m.space_of(id).is_some_and(|si| c.r.m.spaces[si].name == crate::state::AGENT_SPACE) as u32)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_core_next_tab_in(p: *mut TsubasaCore, space: u32) {
     if let Some(c) = core(p) {
