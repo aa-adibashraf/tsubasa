@@ -278,7 +278,7 @@ Index: src/extensions/common/api/_api_features.json
 ===================================================================
 --- src.orig/extensions/common/api/_api_features.json
 +++ src/extensions/common/api/_api_features.json
-@@ -355,7 +355,7 @@
+@@ -354,7 +354,7 @@
    }, {
      "channel": "stable",
      "contexts": ["web_page"],
@@ -287,7 +287,7 @@ Index: src/extensions/common/api/_api_features.json
    }, {
      // Used for webstore testing. See comment in
      // chrome/common/extensions/webstore_override.cc
-@@ -1009,7 +1009,7 @@
+@@ -1018,7 +1018,7 @@
    "webstorePrivate": [{
      "channel": "stable",
      "contexts": ["web_page"],

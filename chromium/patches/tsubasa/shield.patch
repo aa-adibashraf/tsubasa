@@ -2,7 +2,7 @@ Index: src/chrome/browser/chrome_content_browser_client.cc
 ===================================================================
 --- src.orig/chrome/browser/chrome_content_browser_client.cc
 +++ src/chrome/browser/chrome_content_browser_client.cc
-@@ -204,6 +204,9 @@
+@@ -208,6 +208,9 @@
  #include "chrome/browser/task_manager/task_manager_interface.h"
  #include "chrome/browser/tracing/chrome_tracing_delegate.h"
  #include "chrome/browser/translate/translate_service.h"
@@ -12,7 +12,7 @@ Index: src/chrome/browser/chrome_content_browser_client.cc
  #include "chrome/browser/ui/blocked_content/blocked_window_params.h"
  #include "chrome/browser/ui/blocked_content/chrome_popup_navigation_delegate.h"
  #include "chrome/browser/ui/color/chrome_color_id.h"
-@@ -5787,6 +5790,9 @@ void ChromeContentBrowserClient::RemoveP
+@@ -5813,6 +5816,9 @@ void ChromeContentBrowserClient::RemoveP
  
  void ChromeContentBrowserClient::CreateThrottlesForNavigation(
      content::NavigationThrottleRegistry& registry) {
@@ -22,7 +22,7 @@ Index: src/chrome/browser/chrome_content_browser_client.cc
    CreateAndAddChromeThrottlesForNavigation(registry);
  }
  
-@@ -6933,6 +6939,12 @@ void ChromeContentBrowserClient::WillCre
+@@ -6987,6 +6993,12 @@ void ChromeContentBrowserClient::WillCre
      network::mojom::URLLoaderFactoryOverridePtr* factory_override,
      scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
      bool is_for_network_service) {
@@ -87,7 +87,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
    Class cls = NSClassFromString(@"TsubasaWindowController");
    if (!cls) {
      *error = [NSString stringWithFormat:@"%@ has no TsubasaWindowController (is it libtsubasa_mac.dylib?)", dylib];
-@@ -2225,6 +2231,16 @@ void PageHost::StartBrowserStrip() {
+@@ -2224,6 +2230,16 @@ void PageHost::StartBrowserStrip() {
          it->second->Answer(answer);  // may destroy it
        }
      };

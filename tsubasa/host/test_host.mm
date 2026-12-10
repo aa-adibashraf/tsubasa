@@ -500,7 +500,8 @@ int main(int argc, const char** argv) {
         at(1.0, ^{ [tsubasa showSettings:2]; });
         at(2.0, ^{ snapSettings(@"general"); [tsubasa showSettings:0]; });
         at(3.0, ^{ snapSettings(@"space"); [tsubasa showSettings:4]; });
-        at(4.0, ^{ snapSettings(@"boosts"); [NSApp terminate:nil]; });
+        at(4.0, ^{ snapSettings(@"boosts"); [tsubasa showSettings:5]; });
+        at(5.0, ^{ snapSettings(@"about"); [NSApp terminate:nil]; });
       }
       if (appIcons && snap) {
         // Settings › General › Look › App icon: snap the row, click Jade (by its button), check the
@@ -2147,7 +2148,7 @@ int main(int argc, const char** argv) {
           mouse(NSEventTypeLeftMouseUp, pin);
         });
         at(4.0, ^{ shot(3); [NSApp terminate:nil]; });
-      } else if (snap) {
+      } else if (snap && !settingsTest) {  // the settings test ends itself, later than 3 s
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
           fprintf(stderr, "test_host: snap %d\n", [tsubasa snapshotTo:snap]);
           [NSApp terminate:nil];

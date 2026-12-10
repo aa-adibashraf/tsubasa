@@ -501,7 +501,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  - (void)tsubasaStopFindingInTab:(TsubasaTab)tab {
    if (self.stopFind) self.stopFind(tab);
  }
-@@ -2408,6 +2428,81 @@ void PageHost::StartBrowserStrip() {
+@@ -2407,6 +2427,81 @@ void PageHost::StartBrowserStrip() {
        // Chrome closes the old page once nothing holds it.
        base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, std::move(gone));
      };

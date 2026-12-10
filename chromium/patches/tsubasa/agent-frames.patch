@@ -32,7 +32,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  - (BOOL)tsubasaAgentInput:(NSDictionary*)event tab:(TsubasaTab)tab {
    return self.agentInput ? self.agentInput(event, tab) : NO;
  }
-@@ -2586,28 +2602,99 @@ void PageHost::StartBrowserStrip() {
+@@ -2585,28 +2601,99 @@ void PageHost::StartBrowserStrip() {
      };
      // Agents (tsubasa_agent.mm in the UI): real input into a page, and keeping its page running
      // while it's off screen.

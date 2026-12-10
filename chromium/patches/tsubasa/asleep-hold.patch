@@ -31,7 +31,7 @@ Index: src/content/browser/web_contents/web_contents_impl.cc
 ===================================================================
 --- src.orig/content/browser/web_contents/web_contents_impl.cc
 +++ src/content/browser/web_contents/web_contents_impl.cc
-@@ -295,6 +295,9 @@ TsubasaHoldReloadFn g_tsubasa_hold_reloa
+@@ -296,6 +296,9 @@ TsubasaHoldReloadFn g_tsubasa_hold_reloa
  void SetTsubasaHoldReload(TsubasaHoldReloadFn fn) {
    g_tsubasa_hold_reload = fn;
  }

@@ -52,7 +52,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
 ===================================================================
 --- src.orig/chrome/browser/tsubasa/page_host.mm
 +++ src/chrome/browser/tsubasa/page_host.mm
-@@ -902,7 +902,9 @@ void PushTab(TsubasaWindowController* co
+@@ -901,7 +901,9 @@ void PushTab(TsubasaWindowController* co
    tsubasa::MediaWatcher::FromWebContents(contents)->MutedChanged();
    if (auto* driver = favicon::ContentFaviconDriver::FromWebContents(contents)) {
      const gfx::Image icon = driver->GetFavicon();
@@ -63,7 +63,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
        [controller setFavicon:icon.ToNSImage() forTab:id];
      }
    }
-@@ -2192,6 +2194,15 @@ void PageHost::StartBrowserStrip() {
+@@ -2191,6 +2193,15 @@ void PageHost::StartBrowserStrip() {
        return g_restoring_asleep || (g_page_host && g_page_host->browser_strip_ &&
                                      g_page_host->browser_strip_->Owns(contents));
      });

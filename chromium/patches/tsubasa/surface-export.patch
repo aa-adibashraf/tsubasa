@@ -603,7 +603,7 @@ Index: src/chrome/browser/ui/tabs/BUILD.gn
 ===================================================================
 --- src.orig/chrome/browser/ui/tabs/BUILD.gn
 +++ src/chrome/browser/ui/tabs/BUILD.gn
-@@ -760,6 +760,10 @@ if (!is_android) {
+@@ -755,6 +755,10 @@ if (!is_android) {
        "//ui/webui",
      ]
  
@@ -618,9 +618,9 @@ Index: src/chrome/browser/ui/tabs/tab_features.cc
 ===================================================================
 --- src.orig/chrome/browser/ui/tabs/tab_features.cc
 +++ src/chrome/browser/ui/tabs/tab_features.cc
-@@ -383,6 +383,11 @@
+@@ -387,6 +387,11 @@
  #include "components/safe_browsing/content/browser/safe_browsing_tab_observer.h"
- #include "components/safe_browsing/content/browser/ui_manager.h"
+ #include "components/safe_browsing/content/browser/url_checker/async_check_tracker.h"
  #include "components/safe_browsing/core/common/features.h"
 +
 +#endif
@@ -630,7 +630,7 @@ Index: src/chrome/browser/ui/tabs/tab_features.cc
  #endif
  
  namespace tabs {
-@@ -438,6 +443,11 @@ void TabFeatures::Init(TabInterface& tab
+@@ -441,6 +446,11 @@ void TabFeatures::Init(TabInterface& tab
  
    infobars::ContentInfoBarManager::CreateForWebContents(tab.GetContents());
  
@@ -801,7 +801,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/page_host.mm
-@@ -0,0 +1,3242 @@
+@@ -0,0 +1,3241 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +
@@ -1403,8 +1403,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
 +    case RequestType::kClipboard: return @"doc.on.clipboard.fill";
 +    case RequestType::kMidiSysex: return @"pianokeys";
 +    case RequestType::kMultipleDownloads: return @"arrow.down.circle.fill";
-+    case RequestType::kStorageAccess:
-+    case RequestType::kTopLevelStorageAccess: return @"externaldrive.fill";
++    case RequestType::kStorageAccess: return @"externaldrive.fill";
 +    case RequestType::kWindowManagement: return @"macwindow.on.rectangle";
 +    case RequestType::kLocalFonts: return @"textformat";
 +    case RequestType::kIdleDetection: return @"moon.zzz.fill";
@@ -2233,10 +2232,10 @@ Index: src/chrome/browser/tsubasa/page_host.mm
 +    }
 +    if (getenv("TSUBASA_TEST_QUERY")) {
 +      LOG(WARNING) << "tsubasa: history \"" << base::SysNSStringToUTF8(text) << "\" (" << (append ? "older" : "first")
-+                   << "): " << items.count << " pages, more " << !results.reached_beginning();
++                   << "): " << items.count << " pages, more " << results.has_more_results();
 +    }
 +    if (@available(macOS 14, *)) {
-+      [controller_ setPanelHistory:items forQuery:text append:append more:!results.reached_beginning()];
++      [controller_ setPanelHistory:items forQuery:text append:append more:results.has_more_results()];
 +    }
 +  }
 +
@@ -4060,7 +4059,7 @@ Index: src/chrome/browser/chrome_browser_main.cc
 ===================================================================
 --- src.orig/chrome/browser/chrome_browser_main.cc
 +++ src/chrome/browser/chrome_browser_main.cc
-@@ -355,9 +355,14 @@
+@@ -357,9 +357,14 @@
  #include "chrome/browser/chrome_for_testing/chrome_browser_main_extra_parts_cft.h"
  #include "chrome/browser/chrome_for_testing/config.h"
  #include "chrome/browser/optimization_guide/model_execution/optimization_guide_global_state.h"
@@ -4075,7 +4074,7 @@ Index: src/chrome/browser/chrome_browser_main.cc
  namespace {
  
  #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || \
-@@ -1612,6 +1617,14 @@ void ChromeBrowserMainParts::PostProfile
+@@ -1635,6 +1640,14 @@ void ChromeBrowserMainParts::PostProfile
      chrome_extra_part->PostProfileInit(profile, is_initial_profile);
    }
  
@@ -4108,7 +4107,7 @@ Index: src/content/browser/renderer_host/render_widget_host_view_mac.mm
  
  #import <Carbon/Carbon.h>
  
-@@ -1698,8 +1705,27 @@ void RenderWidgetHostViewMac::ProcessAck
+@@ -1704,8 +1711,27 @@ void RenderWidgetHostViewMac::ProcessAck
    }
  }
  
@@ -4136,7 +4135,7 @@ Index: src/content/browser/renderer_host/render_widget_host_view_mac.mm
    ns_view_->DidOverscroll(blink::mojom::DidOverscrollParams::New(
        params.accumulated_overscroll, params.latest_overscroll_delta,
        params.current_fling_velocity, params.causal_event_viewport_point,
-@@ -2791,4 +2817,71 @@ Class GetRenderWidgetHostViewCocoaClassF
+@@ -2862,4 +2888,71 @@ Class GetRenderWidgetHostViewCocoaClassF
    return [RenderWidgetHostViewCocoa class];
  }
  
@@ -4711,7 +4710,7 @@ Index: src/components/remote_cocoa/app_shim/bridged_content_view.mm
 ===================================================================
 --- src.orig/components/remote_cocoa/app_shim/bridged_content_view.mm
 +++ src/components/remote_cocoa/app_shim/bridged_content_view.mm
-@@ -369,6 +369,17 @@ ui::TextEditCommand GetTextEditCommandFo
+@@ -416,6 +416,17 @@ SEL EditingActionForKeyEquivalent(NSEven
    // This is important when the window has a native titlebar, in which case the
    // superview is taller than the contentView.
    NSPoint pointInView = [self convertPoint:point fromView:self.superview];
@@ -4798,7 +4797,7 @@ Index: src/chrome/browser/ui/navigator/browser_navigator.cc
  #include <algorithm>
  #include <memory>
  #include <optional>
-@@ -576,9 +578,18 @@ std::unique_ptr<content::WebContents> Cr
+@@ -581,9 +583,18 @@ std::unique_ptr<content::WebContents> Cr
    // will stay in the same BrowsingInstance (creating frame proxies as needed)
    // preserving the requested opener relationship along the way.
    scoped_refptr<content::SiteInstance> initial_site_instance_for_new_contents =
@@ -4820,7 +4819,7 @@ Index: src/chrome/browser/ui/navigator/browser_navigator.cc
  
    WebContents::CreateParams create_params(
        params.browser->GetProfile(), initial_site_instance_for_new_contents);
-@@ -1239,6 +1250,11 @@ base::WeakPtr<content::NavigationHandle>
+@@ -1292,6 +1303,11 @@ base::WeakPtr<content::NavigationHandle>
  }  // namespace internal
  
  base::WeakPtr<content::NavigationHandle> Navigate(NavigateParams* params) {
@@ -4861,7 +4860,7 @@ Index: src/components/remote_cocoa/app_shim/native_widget_mac_nswindow.mm
 ===================================================================
 --- src.orig/components/remote_cocoa/app_shim/native_widget_mac_nswindow.mm
 +++ src/components/remote_cocoa/app_shim/native_widget_mac_nswindow.mm
-@@ -980,6 +980,13 @@ struct NSEdgeAndCornerThicknesses {
+@@ -1005,6 +1005,13 @@ struct NSEdgeAndCornerThicknesses {
    if (remote_cocoa::IsNSToolbarFullScreenWindow(object)) {
      return nil;
    }
@@ -4879,15 +4878,15 @@ Index: src/chrome/browser/ui/find_bar/find_bar_controller.cc
 ===================================================================
 --- src.orig/chrome/browser/ui/find_bar/find_bar_controller.cc
 +++ src/chrome/browser/ui/find_bar/find_bar_controller.cc
-@@ -21,6 +21,7 @@
+@@ -20,6 +20,7 @@
+ #include "chrome/browser/ui/page_action/page_action_controller.h"
  #include "chrome/browser/ui/page_action/page_action_icon_type.h"
- #include "chrome/browser/ui/tabs/public/tab_features.h"
  #include "chrome/browser/ui/tabs/tab_strip_model.h"
 +#include "chrome/browser/tsubasa/navigate_hook.h"
  #include "components/find_in_page/find_tab_helper.h"
  #include "components/find_in_page/find_types.h"
  #include "components/tabs/public/tab_interface.h"
-@@ -73,6 +74,11 @@ FindBarController::~FindBarController()
+@@ -72,6 +73,11 @@ FindBarController::~FindBarController()
  }
  
  void FindBarController::Show(bool find_next, bool forward_direction) {
@@ -5727,7 +5726,7 @@ Index: src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
 ===================================================================
 --- src.orig/chrome/browser/renderer_context_menu/render_view_context_menu.cc
 +++ src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-@@ -772,6 +772,11 @@ int CollapseCommandsForUMA(int id) {
+@@ -795,6 +795,11 @@ int CollapseCommandsForUMA(int id) {
      return IDC_CONTENT_CONTEXT_PROTOCOL_HANDLER_FIRST;
    }
  
@@ -5739,8 +5738,8 @@ Index: src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
    if (id >= IDC_SPELLCHECK_LANGUAGES_FIRST &&
        id <= IDC_SPELLCHECK_LANGUAGES_LAST) {
      return IDC_SPELLCHECK_LANGUAGES_FIRST;
-@@ -1070,6 +1075,48 @@ content::RenderFrameHost* GetRenderFrame
-   return nullptr;
+@@ -1100,6 +1105,48 @@ bool HasSearchProviderItem(const ui::Sim
+              .has_value();
  }
  
 +// Tsubasa: Download Image, the right-clicked image straight into the downloads folder (no save
@@ -5788,7 +5787,7 @@ Index: src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
  }  // namespace
  
  // static
-@@ -2349,6 +2396,7 @@ void RenderViewContextMenu::AppendImageI
+@@ -2396,6 +2443,7 @@ void RenderViewContextMenu::AppendImageI
      AddItemWithOptionalIcon(IDC_CONTENT_CONTEXT_OPENIMAGENEWTAB,
                              IDS_CONTENT_CONTEXT_OPENIMAGENEWTAB, kImageIcon);
    }
@@ -5796,7 +5795,7 @@ Index: src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
    menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_SAVEIMAGEAS,
                                    IDS_CONTENT_CONTEXT_SAVEIMAGEAS);
    menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_COPYIMAGE,
-@@ -3626,6 +3674,7 @@ bool RenderViewContextMenu::IsCommandIdE
+@@ -3713,6 +3761,7 @@ bool RenderViewContextMenu::IsCommandIdE
        return IsSaveLinkAsEnabled();
  
      case IDC_CONTENT_CONTEXT_SAVEIMAGEAS:
@@ -5804,7 +5803,7 @@ Index: src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
        return IsSaveImageAsEnabled();
  
      // The images shown in the most visited thumbnails can't be opened or
-@@ -4013,6 +4062,11 @@ void RenderViewContextMenu::ExecuteComma
+@@ -4104,6 +4153,11 @@ void RenderViewContextMenu::ExecuteComma
        ExecSaveAs();
        break;
  
@@ -6006,7 +6005,7 @@ Index: src/chrome/browser/ui/views/permissions/permission_prompt_factory.cc
  #include <algorithm>
  #include <memory>
  
-@@ -323,6 +325,14 @@ std::unique_ptr<permissions::PermissionP
+@@ -322,6 +324,14 @@ std::unique_ptr<permissions::PermissionP
      return nullptr;
    }
  
@@ -6034,7 +6033,7 @@ Index: src/content/browser/web_contents/web_contents_impl.cc
  #include <stddef.h>
  
  #include <algorithm>
-@@ -286,6 +288,14 @@
+@@ -287,6 +289,14 @@
  
  namespace content {
  
@@ -6049,7 +6048,7 @@ Index: src/content/browser/web_contents/web_contents_impl.cc
  namespace {
  
  // These values are persisted to logs. Entries should not be renumbered and
-@@ -5430,7 +5440,11 @@ void WebContentsImpl::UpdateVisibilityAn
+@@ -5451,7 +5461,11 @@ void WebContentsImpl::UpdateVisibilityAn
    // SetActive() can immediately begin a navigation, synchronously emitting the
    // relevant events. Ensure this is done after the WebContents has successfully
    // transitioned to the visible state. See crbug.com/383189046 for details.
@@ -6074,7 +6073,7 @@ Index: src/chrome/browser/app_controller_mac.mm
  
  namespace {
  
-@@ -2078,6 +2079,19 @@ class AppControllerProfileObserver : pub
+@@ -2081,6 +2082,19 @@ class AppControllerProfileObserver : pub
      }
    }
  
@@ -6125,7 +6124,7 @@ Index: src/chrome/browser/devtools/devtools_window.cc
 ===================================================================
 --- src.orig/chrome/browser/devtools/devtools_window.cc
 +++ src/chrome/browser/devtools/devtools_window.cc
-@@ -132,6 +132,7 @@
+@@ -138,6 +138,7 @@
  #include "chrome/browser/ui/web_modal/browser_window_modal_dialog_delegate.h"  // nogncheck crbug.com/40147906
  #include "components/keep_alive_registry/keep_alive_types.h"
  #include "components/keep_alive_registry/scoped_keep_alive.h"
@@ -6133,7 +6132,7 @@ Index: src/chrome/browser/devtools/devtools_window.cc
  #endif
  
  using blink::WebInputEvent;
-@@ -1424,9 +1425,17 @@ DevToolsWindow* DevToolsWindow::Create(
+@@ -1494,9 +1495,17 @@ DevToolsWindow* DevToolsWindow::Create(
    }
  #endif  // !BUILDFLAG(IS_ANDROID)
  
@@ -6153,7 +6152,7 @@ Index: src/chrome/browser/devtools/devtools_window.cc
    std::unique_ptr<WebContents> main_web_contents =
        WebContents::Create(WebContents::CreateParams(profile));
    main_web_contents->GetController().LoadURL(
-@@ -1441,10 +1450,16 @@ DevToolsWindow* DevToolsWindow::Create(
+@@ -1511,10 +1520,16 @@ DevToolsWindow* DevToolsWindow::Create(
    if (!settings.empty()) {
      SetPreferencesFromJson(profile, settings);
    }
@@ -6174,7 +6173,7 @@ Index: src/chrome/browser/devtools/devtools_window.cc
  }
  
  // static
-@@ -1794,6 +1809,10 @@ void DevToolsWindow::SetIsDocked(bool do
+@@ -1864,6 +1879,10 @@ void DevToolsWindow::SetIsDocked(bool do
    if (life_stage_ == kClosing) {
      return;
    }
@@ -6183,13 +6182,13 @@ Index: src/chrome/browser/devtools/devtools_window.cc
 +    dock_requested = true;
 +  }
  
-   CHECK(can_dock_ || !dock_requested, base::NotFatalUntil::M161);
-   if (!can_dock_) {
+   // TODO(crbug.com/579584319): CHECK-exclusion: Convert to a CHECK once we are
+   // confident it won't be triggered.
 Index: src/chrome/browser/devtools/devtools_window.h
 ===================================================================
 --- src.orig/chrome/browser/devtools/devtools_window.h
 +++ src/chrome/browser/devtools/devtools_window.h
-@@ -589,6 +589,9 @@ class DevToolsWindow : public DevToolsUI
+@@ -596,6 +596,9 @@ class DevToolsWindow : public DevToolsUI
    const bool can_dock_;
    bool close_on_detach_;
    LifeStage life_stage_;

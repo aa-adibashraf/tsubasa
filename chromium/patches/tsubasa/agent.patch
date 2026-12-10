@@ -340,7 +340,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  - (void)tsubasaRunScript:(NSString*)script inTab:(TsubasaTab)tab done:(void (^)(id))done {
    if (self.runScript) {
      self.runScript(script, tab, done);
-@@ -2575,6 +2584,40 @@ void PageHost::StartBrowserStrip() {
+@@ -2574,6 +2583,40 @@ void PageHost::StartBrowserStrip() {
                reply),
            ISOLATED_WORLD_ID_CHROME_INTERNAL);
      };

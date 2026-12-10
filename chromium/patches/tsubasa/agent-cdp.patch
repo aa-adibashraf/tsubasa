@@ -27,7 +27,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  - (void)tsubasaAgentTab:(TsubasaTab)tab working:(BOOL)working {
    if (self.agentWorking) self.agentWorking(tab, working);
  }
-@@ -923,6 +934,111 @@ static std::vector<GURL>& PeekPending()
+@@ -922,6 +933,111 @@ static std::vector<GURL>& PeekPending()
  // DevTools' frontend): the cache off, network throttling, colour scheme and reduced motion, and
  // how many errors its console has had since it last loaded. Made on first use; gone with the tab.
  API_AVAILABLE(macos(14.0))
@@ -139,7 +139,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  class TsubasaDevClient : public content::DevToolsAgentHostClient {
   public:
    TsubasaDevClient(TsubasaTab tab, TsubasaWindowController* controller) : tab_(tab), controller_(controller) {}
-@@ -2718,6 +2834,19 @@ void PageHost::StartBrowserStrip() {
+@@ -2717,6 +2833,19 @@ void PageHost::StartBrowserStrip() {
        const gfx::PointF p = view->TransformPointToRootCoordSpaceF(gfx::PointF(point.x, point.y));
        return NSMakePoint(p.x(), p.y());
      };

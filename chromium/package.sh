@@ -82,7 +82,8 @@ if [[ -d $sparkle/Sparkle.framework ]]; then
   # Its XPC services are for sandboxed apps; Tsubasa isn't one.
   rm -rf "$app/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices" "$app/Contents/Frameworks/Sparkle.framework/XPCServices"
   for kv in "SUFeedURL string $feed" "SUPublicEDKey string $(cat $here/sparkle-public-key.txt)" \
-            "SUEnableAutomaticChecks bool true" "SUScheduledCheckInterval integer 86400"; do
+            "SUEnableAutomaticChecks bool true" "SUScheduledCheckInterval integer 86400" \
+            "SUAutomaticallyUpdate bool true"; do
     k=${kv%% *}; rest=${kv#* }; t=${rest%% *}; v=${rest#* }
     /usr/libexec/PlistBuddy -c "Delete :$k" "$plist" 2>/dev/null || true
     /usr/libexec/PlistBuddy -c "Add :$k $t $v" "$plist"

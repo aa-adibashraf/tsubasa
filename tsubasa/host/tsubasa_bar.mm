@@ -616,6 +616,7 @@ NSMenu* TsubasaBarItemsMenu(void) {
   TsubasaControl* _layoutButton;
   TsubasaControl* _extensionsButton;
   TsubasaControl* _downloadsButton;
+  TsubasaControl* _updateButton;  // an update downloaded: a click restarts into it
   CAShapeLayer* _downloadRing;
   NSMutableArray<TsubasaControl*>* _extPins;
   TsubasaExtensionPopover* _extPopover;  // an extension's own popup, under its button
@@ -794,7 +795,31 @@ NSMenu* TsubasaBarItemsMenu(void) {
   _layoutButton.action = ^(TsubasaControl* c) {
     [weak togglePopover:3 anchor:c];
   };
-  [_right addObjectsFromArray:@[ extensions, downloads, _memoryButton, _searchButton, _layoutButton ]];
+  // Update: only while a downloaded update waits for Tsubasa to quit (tsubasa_updates.mm).
+  _updateButton = [[TsubasaControl alloc] initWithFrame:NSZeroRect];
+  _updateButton.cornerRadius = kItemR;
+  [_updateButton addSubview:TsubasaSymbolView(@"arrow.down.circle.fill", 12 * _ui, NSFontWeightMedium, NSColor.labelColor)];
+  [_updateButton addSubview:TsubasaLabel(@"Update", TsubasaFont(12 * _ui, NSFontWeightMedium), NSColor.labelColor)];
+  _updateButton.action = ^(TsubasaControl* c) {
+    NSString* version = TsubasaUpdateReady();
+    NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
+    NSMenuItem* head = [[NSMenuItem alloc]
+        initWithTitle:version.length ? [NSString stringWithFormat:@"Tsubasa %@ is ready", version] : @"A new Tsubasa is ready"
+               action:nil
+        keyEquivalent:@""];
+    head.enabled = NO;
+    [menu addItem:head];
+    TsubasaSettingsBlockItem* now = [[TsubasaSettingsBlockItem alloc] initWithTitle:@"Restart to Update" action:@selector(fire:) keyEquivalent:@""];
+    now.target = now;
+    now.block = ^{ TsubasaRestartToUpdate(); };
+    [menu addItem:now];
+    NSMenuItem* later = [[NSMenuItem alloc] initWithTitle:@"Later: it installs when you quit" action:nil keyEquivalent:@""];
+    later.enabled = NO;
+    [menu addItem:later];
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, -4) inView:c];
+  };
+  _updateButton.toolTip = @"An update is ready: your pages come back after the restart";
+  [_right addObjectsFromArray:@[ _updateButton, extensions, downloads, _memoryButton, _searchButton, _layoutButton ]];
   extensions.info = @"extensions";
   downloads.info = @"downloads";
   _memoryButton.info = @"memory";
@@ -886,6 +911,7 @@ NSMenu* TsubasaBarItemsMenu(void) {
                                                            static_cast<unsigned long>(_right.count)];
   for (NSDictionary* d in _host.downloads) [key appendFormat:@"|%@:%@:%@", d[@"id"], d[@"state"], d[@"progress"]];
   for (NSDictionary* e in _host.extensions) [key appendFormat:@"|%@:%@", e[@"id"], e[@"pinned"]];
+  [key appendFormat:@"|update:%@", TsubasaUpdateReady()];
   [key appendFormat:@"|shows:%@", [[NSUserDefaults.standardUserDefaults arrayForKey:@"TsubasaBarHidden"] componentsJoinedByString:@","]];
   // The chat's agent (its capsule), else one run elsewhere while it works.
   NSDictionary* chat = TsubasaAgentChatCapsule();
@@ -994,12 +1020,28 @@ NSMenu* TsubasaBarItemsMenu(void) {
     _searchButton.frame = NSMakeRect(0, 0, kItem, kItem);
     _searchButton.toolTip = @"Search (⌘T)";
   }
-  // What the person chose to show. Downloads shows itself while something downloads.
+  // Update: a bright green arrow (like the agent's own colours, the same in every theme), the word in
+  // the bar's ink, on a tint of the green.
+  {
+    NSColor* green = [NSColor colorWithSRGBRed:0.3 green:0.9 blue:0.55 alpha:1];
+    NSImageView* arrow = _updateButton.subviews[0];
+    NSTextField* word = static_cast<NSTextField*>(_updateButton.subviews[1]);
+    arrow.contentTintColor = green;
+    word.textColor = ink;
+    arrow.frame = NSMakeRect(round(8 * _ui), 0, round(16 * _ui), kItem);
+    const CGFloat ww = TsubasaTextWidth(word), wh = word.intrinsicContentSize.height;
+    word.frame = NSMakeRect(kItem, (kItem - wh) / 2, ww, wh);
+    _updateButton.frame = NSMakeRect(0, 0, kItem + ww + 10, kItem);
+    _updateButton.fill = [green colorWithAlphaComponent:0.2];
+  }
+  // What the person chose to show. Downloads shows itself while something downloads; Update only
+  // while one waits.
   BOOL downloading = NO;
   for (NSDictionary* d in _host.downloads) downloading |= [d[@"state"] intValue] == 0;
   for (TsubasaControl* c in _right) {
     NSString* item = c.info;
-    const BOOL shows = !item || TsubasaBarShows(item) || (c == _downloadsButton && downloading);
+    const BOOL shows = c == _updateButton ? TsubasaUpdateReady() != nil
+                                          : !item || TsubasaBarShows(item) || (c == _downloadsButton && downloading);
     if (c.hidden == shows) c.hidden = !shows;
   }
   // Pinned extensions sit before the puzzle button.

@@ -24,7 +24,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  #include "chrome/browser/tsubasa/shield.h"
  #include "components/permissions/permission_request.h"
  #include "components/permissions/permission_uma_util.h"
-@@ -2260,6 +2263,49 @@ void PageHost::StartBrowserStrip() {
+@@ -2259,6 +2262,49 @@ void PageHost::StartBrowserStrip() {
          it->second->Answer(answer);  // may destroy it
        }
      };

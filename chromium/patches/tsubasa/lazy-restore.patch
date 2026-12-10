@@ -64,7 +64,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  // Tsubasa's UI is libtsubasa_mac.dylib (tsubasa/host/build.sh), loaded at run time so
  // UI changes never need a Chromium rebuild. Its controller class is reached by
  // name: nothing here links against it.
-@@ -2118,8 +2152,8 @@ void PageHost::StartBrowserStrip() {
+@@ -2117,8 +2151,8 @@ void PageHost::StartBrowserStrip() {
      // Tsubasa wakes its pages itself (the activate block above): Chrome's own load-when-shown
      // would wake every asleep page whose window comes back from behind another app.
      content::SetTsubasaHoldReload([](content::WebContents* contents) {
@@ -75,7 +75,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
      });
      BrowserWindowInterface* browser = CreateBrowserWindow(
          BrowserWindowCreateParams(profile_.get(), /*from_user_gesture=*/true));
-@@ -2455,6 +2489,27 @@ void PageHost::StartBrowserStrip() {
+@@ -2454,6 +2488,27 @@ void PageHost::StartBrowserStrip() {
        }
        return false;
      };
@@ -103,7 +103,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
      delegate.restoreIn = ^(NSString* url, uint64_t partition) {
        g_next_partition = partition;
        chrome::AddTabAt(browser_window, GURL(base::SysNSStringToUTF8(url)), -1, /*foreground=*/false);
-@@ -2615,7 +2670,10 @@ void PageHost::StartBrowserStrip() {
+@@ -2614,7 +2669,10 @@ void PageHost::StartBrowserStrip() {
              if (!contents) {
                return;
              }

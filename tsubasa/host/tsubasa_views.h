@@ -413,6 +413,16 @@ void TsubasaStartShield(NSString* dir);
 
 // Starts Sparkle's updater when the app carries it (tsubasa_updates.mm); nothing in a dev build.
 void TsubasaStartUpdates(void);
+// Whether updates run (a packaged app with Sparkle); whether they download and install by
+// themselves (Settings › About); a check now (Sparkle's window), or the restart when one waits.
+BOOL TsubasaUpdatesAvailable(void);
+BOOL TsubasaUpdatesAutomatic(void);
+void TsubasaSetUpdatesAutomatic(BOOL on);
+void TsubasaCheckForUpdates(void);
+// The version downloaded and waiting to install when Tsubasa quits (nil: none; empty: unknown), and
+// installing it now: Tsubasa quits, updates and opens again with its pages.
+NSString* TsubasaUpdateReady(void);
+void TsubasaRestartToUpdate(void);
 
 // Search from anywhere (tsubasa_anywhere.mm): the person's shortcut opens ⌘T over any app.
 // TsubasaStartAnywhere registers it (again when Settings changes it); `fired` runs on the main

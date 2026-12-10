@@ -55,7 +55,7 @@ Index: src/chrome/app/chrome_crash_reporter_client.cc
 ===================================================================
 --- src.orig/chrome/app/chrome_crash_reporter_client.cc
 +++ src/chrome/app/chrome_crash_reporter_client.cc
-@@ -154,7 +154,7 @@ void ChromeCrashReporterClient::GetProdu
+@@ -158,7 +158,7 @@ void ChromeCrashReporterClient::GetProdu
    product_name = "Chrome_Linux";
  #endif  // defined(ADDRESS_SANITIZER)
  #elif BUILDFLAG(IS_MAC)

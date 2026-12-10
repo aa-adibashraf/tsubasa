@@ -74,7 +74,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  #include "chrome/browser/tsubasa/agent_input.h"
  #include "chrome/browser/tsubasa/real_opener.h"
  #include "chrome/browser/tsubasa/importer.h"
-@@ -724,6 +726,24 @@ NSString* PermissionSymbol(permissions::
+@@ -723,6 +725,24 @@ NSString* PermissionSymbol(permissions::
    }
  }
  
@@ -99,7 +99,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  class TsubasaPermissionPrompt : public permissions::PermissionPrompt {
   public:
    TsubasaPermissionPrompt(id controller, TsubasaTab tab, permissions::PermissionPrompt::Delegate* delegate)
-@@ -749,9 +769,16 @@ class TsubasaPermissionPrompt : public p
+@@ -748,9 +768,16 @@ class TsubasaPermissionPrompt : public p
        @"quiet" : @(delegate->ShouldCurrentRequestUseQuietUI()),
      };
      PermissionPrompts()[tab_] = this;
@@ -117,7 +117,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
        }
      }
    }
-@@ -797,6 +824,7 @@ class TsubasaPermissionPrompt : public p
+@@ -796,6 +823,7 @@ class TsubasaPermissionPrompt : public p
    __weak id controller_;
    TsubasaTab tab_;
    base::WeakPtr<permissions::PermissionPrompt::Delegate> delegate_;
@@ -125,7 +125,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
  };
  
  // Separate logins: a space's own storage is the partition "tsubasa/space-<id>",
-@@ -2462,6 +2490,34 @@ void PageHost::StartBrowserStrip() {
+@@ -2461,6 +2489,34 @@ void PageHost::StartBrowserStrip() {
      };
      // Permission prompts: Tsubasa's card under the page's grip.
      delegate.permissionAnswer = ^(TsubasaTab tab, uint32_t answer) {
@@ -160,7 +160,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
        auto it = PermissionPrompts().find(tab);
        if (it != PermissionPrompts().end()) {
          it->second->Answer(answer);  // may destroy it
-@@ -2547,6 +2603,46 @@ void PageHost::StartBrowserStrip() {
+@@ -2546,6 +2602,46 @@ void PageHost::StartBrowserStrip() {
        }
        return std::make_unique<TsubasaPermissionPrompt>(g_page_host->ui_->controller, tab, delegate);
      };

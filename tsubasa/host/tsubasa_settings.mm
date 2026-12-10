@@ -336,7 +336,7 @@ static NSString* HostOrURL(NSString* url) {
     @"Passwords" : @"Your passwords from Apple's Passwords app, through iCloud Passwords.",
     @"Boosts" : @"Your own changes to sites, seen only in your Tsubasa. Each keeps what it's for, so an agent can repair it when the site changes.",
     @"Agents" : @"Your coding agents can use Tsubasa: they work in their own space, in the background, signed in as you.",
-    @"About" : @"Pages side by side on a strip. Built on Helium and Chromium.",
+    @"About" : @"Pages side by side on a strip. Built on ungoogled-chromium.",
   };
 
   TsubasaSettingSection* general = section(@"General", @"gearshape.fill", NSColor.systemGrayColor, ^NSArray* {
@@ -973,14 +973,60 @@ static NSString* HostOrURL(NSString* url) {
   });
   TsubasaSettingSection* about = section(@"About", @"info.circle.fill", NSColor.systemGrayColor, ^NSArray* {
     TsubasaSettingsWindow* me = weak;
-    return @[ [me group:nil
+    NSBundle* main = NSBundle.mainBundle;
+    NSString* version = [main objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
+    NSMutableArray* updates = [NSMutableArray array];
+    if (TsubasaUpdatesAvailable()) {
+      NSString* ready = TsubasaUpdateReady();
+      [updates addObject:[me row:@"Update automatically"
+                          detail:@"New versions download in the background and install when you quit Tsubasa. Off: Tsubasa asks first."
+                           words:@"update updates automatic automatically download install sparkle version"
+                         control:^NSView* {
+                           return [me toggle:TsubasaUpdatesAutomatic() change:^(BOOL on) { TsubasaSetUpdatesAutomatic(on); }];
+                         }]];
+      [updates addObject:[me row:ready ? (ready.length ? [NSString stringWithFormat:@"Tsubasa %@ is ready", ready] : @"An update is ready")
+                                       : [@"Version " stringByAppendingString:version]
+                          detail:ready ? @"It installs when you quit, or now: Tsubasa opens again with your pages."
+                                       : @"Tsubasa looks for a new version once a day."
+                           words:@"update updates check now version restart"
+                         control:^NSView* {
+                           return ready ? [me button:@"Restart to Update" press:^(NSButton*) { TsubasaRestartToUpdate(); }]
+                                        : [me button:@"Check Now" press:^(NSButton*) { TsubasaCheckForUpdates(); }];
+                         }]];
+    }
+    // The project: a star helps others find it; problems go to its issues. Each opens as a page beside
+    // the one in front, and Settings steps aside.
+    void (^open)(NSString*) = ^(NSString* url) {
+      TsubasaSettingsWindow* m = weak;
+      if (!m) return;
+      tsubasa_core_open(m->_host.core, url.UTF8String);
+      [m->_host wake];
+      [m->_window orderOut:nil];
+    };
+    TsubasaSettingGroup* project = [me group:@"Open source"
+                                        rows:@[
+                                          [me row:@"Tsubasa is free and open source"
+                                               detail:@"GPL-3.0. If you like it, a star on GitHub helps others find it."
+                                                words:@"github star open source license gpl code repository support"
+                                              control:^NSView* {
+                                                return [me button:@"Star on GitHub" press:^(NSButton*) { open(@"https://github.com/aa-adibashraf/tsubasa"); }];
+                                              }],
+                                          [me row:@"Something not right?"
+                                               detail:@"Tell us on GitHub: what you did, and what happened."
+                                                words:@"bug report problem issue feedback github help"
+                                              control:^NSView* {
+                                                return [me button:@"Report a Problem" press:^(NSButton*) { open(@"https://github.com/aa-adibashraf/tsubasa/issues"); }];
+                                              }],
+                                        ]];
+    NSArray* groups = @[ project, [me group:nil
                    rows:@[
-                     [me row:@"Tsubasa" detail:@"Pages side by side on a strip. Built on Helium and Chromium." words:@"about version tsubasa helium" control:nil],
+                     [me row:@"Tsubasa" detail:@"Pages side by side on a strip. Built on ungoogled-chromium." words:@"about version tsubasa helium" control:nil],
                      [me row:@"Keyboard"
                           detail:@"⌘T finds anything; its Commands scope lists every command with its keys."
                            words:@"keyboard shortcuts keys commands"
                          control:nil],
                    ]] ];
+    return updates.count ? [@[ [me group:@"Updates" rows:updates] ] arrayByAddingObjectsFromArray:groups] : groups;
   });
   NSArray<TsubasaSettingSection*>* all = @[ general, spaces, layout, links, passwords, boosts, agents, about ];
   for (TsubasaSettingSection* x in all) x.detail = details[x.name];
@@ -1798,10 +1844,10 @@ static NSString* HostOrURL(NSString* url) {
 
 - (void)show:(int)tab {
   if (!_window) [self build];
-  // 0 this space, 1 layout, 2 behaviour (the old tabs' numbers), 3 passwords, 4 boosts.
-  const NSInteger sections[] = {1, 2, 0, 4, 5};
+  // 0 this space, 1 layout, 2 behaviour (the old tabs' numbers), 3 passwords, 4 boosts, 5 about.
+  const NSInteger sections[] = {1, 2, 0, 4, 5, 7};
   _search.stringValue = @"";
-  [self select:sections[std::clamp(tab, 0, 4)]];
+  [self select:sections[std::clamp(tab, 0, 5)]];
   NSWindow* host = _host.window;
   const NSRect hf = host.frame;
   if (!_window.visible) {
