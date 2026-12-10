@@ -291,6 +291,8 @@ void tsubasa_core_set(TsubasaCore*, uint32_t which, uint32_t value);
 uint32_t tsubasa_core_agent_space(TsubasaCore*);
 // The next tab the browser adds goes to `space`, at its end, without touching the space in front.
 void tsubasa_core_next_tab_in(TsubasaCore*, uint32_t space);
+// 1 if the page is in the agents' space (touches no lists the caller may hold).
+uint32_t tsubasa_core_page_in_agent_space(TsubasaCore*, TsubasaId id);
 // A page a link in another space's page opened (an agent's, in the background): into that space
 // right after its opener, a real page (not Peek); the space in front keeps its focus. 1 if moved.
 uint32_t tsubasa_core_tab_follow_opener(TsubasaCore*, TsubasaId tab, TsubasaId opener);
