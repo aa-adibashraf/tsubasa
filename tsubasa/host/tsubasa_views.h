@@ -226,6 +226,8 @@ struct TsubasaLists {
 - (void)showLink:(NSString*)url forTab:(TsubasaTab)tab;
 // A column a float took, back in the strip.
 - (void)returnColumn:(TsubasaTab)tab;
+// A full-screen page: its column fills `container` and the strip leaves it alone; 0 puts it back.
+- (void)setFullscreen:(TsubasaTab)tab in:(nullable NSView*)container;
 // The tab whose column holds `view` (0: none).
 - (TsubasaTab)tabOwning:(NSView*)view;
 // Find in page in a page's grip: opens its find bar (focused, with `text`); NO if the page has no

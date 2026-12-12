@@ -68,9 +68,49 @@ static NSScreen* BenchScreen() {
 - (BOOL)tsubasaTestPopoverShown;
 - (NSString*)tsubasaTestSpaceNames;
 - (void)tsubasaTestDeleteSpace:(uint32_t)space;
+- (void)setFullscreenTab:(TsubasaTab)tab;
 @end
 
 API_AVAILABLE(macos(14.0))
+// --minikeystest: a stand-in for Chrome's CommandDispatcher (only what Tsubasa asks of it), the
+// browser window that owns one, and a view that counts the keys it gets.
+@interface TestDispatcher : NSObject
+@property BOOL redispatching;
+- (BOOL)isEventBeingRedispatched:(NSEvent*)event;
+@end
+@implementation TestDispatcher
+- (BOOL)isEventBeingRedispatched:(NSEvent*)event {
+  return self.redispatching;
+}
+@end
+@interface TestChromeWindow : NSWindow
+@property(strong) TestDispatcher* dispatcher;
+@property int keysBack;  // keys handed back to it
+@end
+@implementation TestChromeWindow
+- (TestDispatcher*)commandDispatcher {
+  return self.dispatcher;
+}
+- (void)sendEvent:(NSEvent*)event {
+  if (event.type == NSEventTypeKeyDown && self.dispatcher.redispatching) {
+    self.keysBack++;
+    return;
+  }
+  [super sendEvent:event];
+}
+@end
+@interface TestKeyCounter : NSView
+@property int keys;
+@end
+@implementation TestKeyCounter
+- (BOOL)acceptsFirstResponder {
+  return YES;
+}
+- (void)keyDown:(NSEvent*)event {
+  self.keys++;
+}
+@end
+
 @interface TestDelegate : NSObject <TsubasaWindowDelegate>
 @property(weak) TsubasaWindowController* tsubasa;
 @property(strong) NSMutableDictionary<NSNumber*, NSView*>* views;
@@ -354,7 +394,7 @@ int main(int argc, const char** argv) {
       NSString* dylib = @(argv[1]);
       NSString* snap = nil;
       BOOL folderTest = NO, peekTest = NO, spacesPopTest = NO, unreadTest = NO, pinAwayTest = NO;
-      BOOL anywhereTest = NO, settingsTest = NO, manyTabsTest = NO;
+      BOOL anywhereTest = NO, settingsTest = NO, manyTabsTest = NO, tabWidthTest = NO, fullscreenTest = NO;
       BOOL onMain = NO, script = NO, clicks = NO, typing = NO, m5 = NO, sleeps = NO, spaces = NO, themes = NO, panelKeys = NO, segments = NO, overviewSpaces = NO, historyTest = NO, moveTest = NO, findTest = NO, downloadTest = NO, mediaTest = NO, passwordsTest = NO, popupTest = NO, linkTest = NO, pickerTest = NO, renameTest = NO, loginsTest = NO, devTest = NO, closeTest = NO, edgeTest = NO, themeType = NO, deleteSpace = NO, pickFolders = NO, copyLink = NO, appIcons = NO, miniKeys = NO;
       for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--snap") && i + 1 < argc) snap = @(argv[++i]);
@@ -382,6 +422,8 @@ int main(int argc, const char** argv) {
         else if (!strcmp(argv[i], "--appicontest")) appIcons = YES;
         else if (!strcmp(argv[i], "--settingstest")) settingsTest = YES;
         else if (!strcmp(argv[i], "--manytabstest")) manyTabsTest = YES;
+        else if (!strcmp(argv[i], "--tabwidthtest")) tabWidthTest = YES;
+        else if (!strcmp(argv[i], "--fullscreentest")) fullscreenTest = YES;
         else if (!strcmp(argv[i], "--overviewspacetest")) overviewSpaces = YES;
         else if (!strcmp(argv[i], "--historytest")) historyTest = YES;
         else if (!strcmp(argv[i], "--movetest")) moveTest = YES;
@@ -406,7 +448,8 @@ int main(int argc, const char** argv) {
         return 1;
       }
       NSString* error = nil;
-      const NSSize size = NSMakeSize(std::min<CGFloat>(1440, screen.visibleFrame.size.width),
+      // TSUBASA_TEST_WIDTH=points: a narrower window.
+      const NSSize size = NSMakeSize(std::min<CGFloat>(getenv("TSUBASA_TEST_WIDTH") ? atof(getenv("TSUBASA_TEST_WIDTH")) : 1440, screen.visibleFrame.size.width),
                                      std::min<CGFloat>(900, screen.visibleFrame.size.height));
       if (!dlopen(dylib.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL)) {
         fprintf(stderr, "test_host: dlopen: %s\n", dlerror());
@@ -481,6 +524,102 @@ int main(int argc, const char** argv) {
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3000 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
           fprintf(stderr, "test_host: many tabs middle snap=%d\n", SnapWindow(tsubasa.window, [snap stringByAppendingString:@"-middle.png"]));
+          [NSApp terminate:nil];
+        });
+      }
+      if (fullscreenTest && snap) {
+        // A page goes full screen (Chrome says which): it alone fills the window, over the bar and
+        // the strip; back, it's in its column again and the bar shows.
+        auto at = ^(double secs, dispatch_block_t b) {
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), b);
+        };
+        NSWindow* w = tsubasa.window;
+        auto report = ^(const char* when) {
+          NSView* page = delegate.views[@(102)];
+          NSView* root = w.contentView;
+          const NSRect r = [page convertRect:page.bounds toView:nil];
+          NSView* top = root.subviews.lastObject;
+          fprintf(stderr, "test_host: fullscreen %s: page %s window %s fills %d on top %d\n", when, NSStringFromRect(r).UTF8String,
+                  NSStringFromRect(root.bounds).UTF8String, NSEqualRects(NSIntegralRect(r), NSIntegralRect([root convertRect:root.bounds toView:nil])),
+                  [page isDescendantOf:top]);
+        };
+        at(1.2, ^{ [tsubasa setFullscreenTab:102]; });
+        at(1.8, ^{ report("on"); SnapWindow(w, [snap stringByAppendingString:@"-on.png"]); [tsubasa setFullscreenTab:0]; });
+        at(2.6, ^{ report("off"); SnapWindow(w, [snap stringByAppendingString:@"-off.png"]); [NSApp terminate:nil]; });
+      }
+      if (tabWidthTest && snap) {
+        // Tab titles on, four pages, the third in front: each tab's width is its title's. The page
+        // in front changes title (a site's own page to page, as YouTube's does without loading):
+        // its tab follows, and the others keep their titles where there's room.
+        void* lib = dlopen(dylib.fileSystemRepresentation, RTLD_NOW | RTLD_NOLOAD);
+        auto set = reinterpret_cast<void (*)(void*, uint32_t, uint32_t)>(dlsym(lib, "tsubasa_core_set"));
+        if (set) set([tsubasa core], 17, 1);
+        // TSUBASA_TEST_AI=1: Apple Intelligence's short titles too (the person's setting).
+        if (set && getenv("TSUBASA_TEST_AI")) set([tsubasa core], 18, 1);
+        for (TsubasaTab t = 101; t <= 104; ++t) [tsubasa removeTab:t];
+        NSArray<NSArray<NSString*>*>* four = @[
+          @[ @"Evening radio mix", @"https://music.youtube.com/playlist" ], @[ @"(1) Facebook", @"https://www.facebook.com/" ],
+          @[ @"A rather long video title that goes on and on - YouTube", @"https://www.youtube.com/" ],
+          @[ @"Home / X", @"https://x.com/home" ]
+        ];
+        for (NSUInteger i = 0; i < four.count; ++i) {
+          const TsubasaTab id = 600 + i;
+          NSView* v = FakePage(i, four[i][0]);
+          delegate.views[@(id)] = v;
+          [tsubasa addTab:id view:v append:YES active:i == (getenv("TSUBASA_TEST_FRONT") ? 3u : 2u)];
+          [tsubasa setTab:id partition:0];
+          [tsubasa updateTab:id title:four[i][0] url:four[i][1] loading:-1 audio:0];
+        }
+        // Pinned, as the person's are (TSUBASA_TEST_UNPINNED=1: not).
+        auto pageDo = reinterpret_cast<void (*)(void*, uint64_t, uint32_t)>(dlsym(lib, "tsubasa_core_page_do"));
+        if (pageDo && !getenv("TSUBASA_TEST_UNPINNED")) {
+          for (TsubasaTab t = 600; t < 604; ++t) pageDo([tsubasa core], t, 0);
+        }
+        auto at = ^(double secs, dispatch_block_t b) {
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), b);
+        };
+        auto widths = ^(const char* when) {
+          fprintf(stderr, "test_host: tab widths %s:", when);
+          for (TsubasaTab t = 600; t < 605; ++t) {
+            const NSRect r = [tsubasa tsubasaTestDockItem:t];
+            fprintf(stderr, " %.0f@%.0f", r.size.width, r.origin.x);
+          }
+          fprintf(stderr, "\n");
+        };
+        // Something plays (the player takes room left of the tabs).
+        at(0.5, ^{
+          [tsubasa setTab:600 media:@{@"title" : @"Evening radio mix — a long song title by an artist", @"artist" : @"Various artists",
+                                     @"source" : @"music.youtube.com", @"playing" : @YES, @"muted" : @NO, @"actions" : @7}];
+        });
+        at(1.5, ^{
+          widths("long title");
+          SnapWindow(tsubasa.window, [snap stringByAppendingString:@"-long.png"]);
+          if (getenv("TSUBASA_TEST_STUCK_DRAG")) {
+            // A tab dragged whose mouse-up never arrives (it went to something else).
+            NSWindow* w = tsubasa.window;
+            const NSRect r = [tsubasa tsubasaTestDockItem:601];
+            const NSPoint a = NSMakePoint(NSMidX(r), NSMidY(r)), b = NSMakePoint(NSMidX(r) + 40, NSMidY(r));
+            for (auto [type, p] : {std::pair{NSEventTypeLeftMouseDown, a}, std::pair{NSEventTypeLeftMouseDragged, b}}) {
+              [w sendEvent:[NSEvent mouseEventWithType:type location:p modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                          windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+            }
+          }
+          [tsubasa updateTab:602 title:@"(27) YouTube" url:@"https://www.youtube.com/" loading:-1 audio:0];
+          // A new page, as a link opens one.
+          NSView* v = FakePage(4, @"Project");
+          delegate.views[@(604)] = v;
+          [tsubasa addTab:604 view:v append:YES active:NO];
+          [tsubasa setTab:604 partition:0];
+          [tsubasa updateTab:604 title:@"example/project" url:@"https://github.com/example/project" loading:-1 audio:0];
+        });
+        at(3.0, ^{
+          widths("short title");
+          SnapWindow(tsubasa.window, [snap stringByAppendingString:@"-short.png"]);
+          [tsubasa tabActivated:603];
+        });
+        at(4.5, ^{
+          widths("X in front");
+          SnapWindow(tsubasa.window, [snap stringByAppendingString:@"-x.png"]);
           [NSApp terminate:nil];
         });
       }
@@ -732,10 +871,31 @@ int main(int argc, const char** argv) {
           state(@"after New space");
           NSWindow* x = popoverWindow();
           if (!x) return;
+          // The name field drawn once (it once showed its text twice, offset: "Sp7ace 7").
+          SnapWindow(x, [snap stringByAppendingString:@"-0-new.png"]);
           // The name is selected: typing replaces it, one letter at a time.
+          int n = 0;
           for (NSString* c in @[ @"D", @"e", @"v", @"i", @"s", @"e" ]) {
             keyTo(x, c, 0, 0);
             [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            if (n++ == 0) SnapWindow(x, [snap stringByAppendingString:@"-1-letter.png"]);
+          }
+          SnapWindow(x, [snap stringByAppendingString:@"-2-typed.png"]);
+          {
+            // Each editable field in the popover, and the field editor: one name field only.
+            NSMutableArray<NSView*>* stack = [NSMutableArray arrayWithObject:x.contentView];
+            int fields = 0;
+            while (stack.count) {
+              NSView* v = stack.firstObject;
+              [stack removeObjectAtIndex:0];
+              if ([v isKindOfClass:NSTextField.class] && ((NSTextField*)v).editable) {
+                ++fields;
+                fprintf(stderr, "test_host: name field \"%s\" %s\n", ((NSTextField*)v).stringValue.UTF8String, NSStringFromRect([v convertRect:v.bounds toView:nil]).UTF8String);
+              }
+              if ([v isKindOfClass:NSTextView.class]) fprintf(stderr, "test_host: text view \"%s\" in %s\n", ((NSTextView*)v).string.UTF8String, NSStringFromClass(v.superview.superview.class).UTF8String);
+              [stack addObjectsFromArray:v.subviews];
+            }
+            fprintf(stderr, "test_host: name fields %d\n", fields);
           }
         });
         at(3.4, ^{
@@ -820,6 +980,30 @@ int main(int argc, const char** argv) {
         at(2.0, ^{ key(miniWindow, @"r", 15, cmd); });
         at(2.1, ^{ key(miniWindow, @"[", 33, cmd); });
         at(2.2, ^{ key(miniWindow, @"s", 1, cmd | NSEventModifierFlagOption); });
+        // A letter the page didn't take: Chrome hands it back to AppKit as the browser window's, and
+        // AppKit gives it to the mini window again. Its page must get it once (it was typed twice).
+        at(2.3, ^{
+          TestKeyCounter* page = [[TestKeyCounter alloc] initWithFrame:NSMakeRect(0, 0, 10, 10)];
+          [miniWindow.contentView addSubview:page];
+          [miniWindow makeFirstResponder:page];
+          TestChromeWindow* chrome = [[TestChromeWindow alloc] initWithContentRect:NSMakeRect(-9000, -9000, 10, 10)
+                                                                         styleMask:NSWindowStyleMaskBorderless
+                                                                           backing:NSBackingStoreBuffered
+                                                                             defer:NO];
+          chrome.releasedWhenClosed = NO;
+          chrome.dispatcher = [TestDispatcher new];
+          key(miniWindow, @"a", 0, 0);
+          chrome.dispatcher.redispatching = YES;
+          NSEvent* back = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+                                          timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:chrome.windowNumber context:nil
+                                         characters:@"a" charactersIgnoringModifiers:@"a" isARepeat:NO keyCode:0];
+          [miniWindow sendEvent:back];
+          [miniWindow performKeyEquivalent:back];
+          chrome.dispatcher.redispatching = NO;
+          fprintf(stderr, "test_host: typed a, page got %d, handed back to the browser window %d\n", page.keys, chrome.keysBack);
+          [page removeFromSuperview];
+          [chrome close];
+        });
         at(2.4, ^{ fprintf(stderr, "test_host: strip focus %llu, pages %u\n", tsubasa.tsubasaTestFocused, tsubasa.tsubasaTestPageCount); });
         // ⌘F: the header's find bar; typing finds in the mini page; ⌘G / ⇧⌘G step; Esc closes.
         auto field = ^NSTextField*(void) {
@@ -2148,7 +2332,7 @@ int main(int argc, const char** argv) {
           mouse(NSEventTypeLeftMouseUp, pin);
         });
         at(4.0, ^{ shot(3); [NSApp terminate:nil]; });
-      } else if (snap && !settingsTest) {  // the settings test ends itself, later than 3 s
+      } else if (snap && !settingsTest && !tabWidthTest && !fullscreenTest) {  // these end themselves, later than 3 s
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
           fprintf(stderr, "test_host: snap %d\n", [tsubasa snapshotTo:snap]);
           [NSApp terminate:nil];

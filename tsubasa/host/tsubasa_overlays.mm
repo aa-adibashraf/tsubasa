@@ -14,6 +14,8 @@
 
 #import "tsubasa_views.h"
 
+#import <objc/message.h>
+
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -105,6 +107,19 @@ void FillTop(NSImageView* v, NSImage* image) {
 - (void)fire:(id)sender;
 @end
 
+// A key the page didn't take, which Chrome hands back to AppKit ([NSApp sendEvent:]) as the browser
+// window's, for its menus and shortcuts. AppKit gives it to the key window, this one, whose page would
+// take it a second time: every letter typed twice. Chrome's own windows turn such a key away
+// (CommandDispatcher's preSendEvent:), so it goes back to the browser window, as Chrome expects.
+static BOOL TsubasaKeyRedispatched(NSEvent* event, NSWindow* mine) {
+  NSWindow* window = event.window;
+  if (!window || window == mine || ![window respondsToSelector:@selector(commandDispatcher)]) return NO;
+  id dispatcher = [window performSelector:@selector(commandDispatcher)];
+  if (![dispatcher respondsToSelector:@selector(isEventBeingRedispatched:)]) return NO;
+  BOOL (*being)(id, SEL, NSEvent*) = reinterpret_cast<BOOL (*)(id, SEL, NSEvent*)>(objc_msgSend);
+  return being(dispatcher, @selector(isEventBeingRedispatched:), event);
+}
+
 @implementation TsubasaMiniPanel {
   TsubasaControl* _pressed;  // the control a press began on, until it's released
 }
@@ -117,6 +132,7 @@ void FillTop(NSImageView* v, NSImage* image) {
   return YES;
 }
 - (BOOL)performKeyEquivalent:(NSEvent*)event {
+  if (TsubasaKeyRedispatched(event, self)) return [event.window performKeyEquivalent:event];
   if (event.type == NSEventTypeKeyDown && self.onKey && self.onKey(event)) return YES;
   return [super performKeyEquivalent:event];
 }
@@ -128,6 +144,11 @@ void FillTop(NSImageView* v, NSImage* image) {
 // them there in Helium (the panel's title bar sits over the header, and the panel isn't always
 // key), so a press on a control goes to it, and its drag and release follow it.
 - (void)sendEvent:(NSEvent*)event {
+  if ((event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp || event.type == NSEventTypeFlagsChanged) &&
+      TsubasaKeyRedispatched(event, self)) {
+    [event.window sendEvent:event];
+    return;
+  }
   if (event.type == NSEventTypeKeyDown && self.onKey && self.onKey(event)) return;
   switch (event.type) {
     case NSEventTypeLeftMouseDown:

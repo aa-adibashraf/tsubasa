@@ -327,6 +327,9 @@ API_AVAILABLE(macos(14.0))
 - (NSRect)windowFrameOfTab:(TsubasaTab)tab;
 // An event from a tab's protocol session (-tsubasaProtocol:params:tab:done:).
 - (void)tsubasaTab:(TsubasaTab)tab protocolEvent:(NSString*)method params:(NSDictionary<NSString*, id>*)params;
+// A page went full screen (a video's full-screen button, the Fullscreen API), or 0: none is. Chrome
+// makes the window full screen; Tsubasa shows that page alone, filling the window, until then.
+- (void)setFullscreenTab:(TsubasaTab)tab;
 
 @end
 

@@ -2353,6 +2353,12 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   std::unordered_map<TsubasaTab, NSRect> _ovRects;  // where each page shows (root points)
   TsubasaOverviewCatcher* _catcher;
   NSView* _ovLabel;
+  // A page in full screen: its column is out of the strip, filling the window (setFullscreen:in:).
+  TsubasaTab _fullTab;
+  __weak NSView* _fullFrom;  // where its column was (the strip, Peek or the mini window)
+  NSRect _fullFrame;
+  NSAutoresizingMaskOptions _fullColumnMask, _fullPageMask;
+  CGFloat _fullRadius;
 }
 
 @synthesize overviewShown = _overview;
@@ -2464,6 +2470,10 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
 }
 
 - (void)removeTab:(TsubasaTab)tab {
+  if (tab == _fullTab) {
+    _fullTab = 0;
+    _fullFrom = nil;
+  }
   [_devEdges[@(tab)] removeFromSuperview];
   [_devEdges removeObjectForKey:@(tab)];
   [_devPanes[@(tab)] removeFromSuperview];
@@ -2481,6 +2491,49 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
 
 - (NSView*)columnOf:(TsubasaTab)tab {
   return _columns[@(tab)];
+}
+
+- (void)setFullscreen:(TsubasaTab)tab in:(NSView*)container {
+  if (tab == _fullTab) return;
+  if (_fullTab) {
+    // Back where it was (Peek and the mini window place theirs again; the strip on its next frame).
+    TsubasaColumnView* c = _columns[@(_fullTab)];
+    NSView* from = _fullFrom ?: _columnsView;
+    if (c) {
+      [c removeFromSuperview];
+      c.autoresizingMask = _fullColumnMask;
+      c.frame = _fullFrame;
+      c.layer.cornerRadius = _fullRadius;
+      NSView* page = c.subviews.firstObject;
+      page.autoresizingMask = _fullPageMask;
+      page.frame = c.bounds;
+      [from addSubview:c];
+    }
+    _fullTab = 0;
+    _fullFrom = nil;
+  }
+  TsubasaColumnView* c = tab && container ? _columns[@(tab)] : nil;
+  if (!c) return;
+  _fullTab = tab;
+  _fullFrom = c.superview;
+  _fullFrame = c.frame;
+  _fullColumnMask = c.autoresizingMask;
+  _fullRadius = c.layer.cornerRadius;
+  NSView* page = c.subviews.firstObject;
+  _fullPageMask = page.autoresizingMask;
+  [c removeFromSuperview];
+  c.hidden = NO;
+  c.layer.opacity = 1;
+  c.layer.transform = CATransform3DIdentity;
+  c.layer.cornerRadius = 0;
+  c.frame = container.bounds;
+  c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  page.frame = c.bounds;
+  page.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  [container addSubview:c];
+  _shadows[@(tab)].hidden = YES;
+  _grips[@(tab)].hidden = YES;
+  _edges[@(tab)].hidden = YES;
 }
 
 - (void)returnColumn:(TsubasaTab)tab {
@@ -3159,6 +3212,13 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
     TsubasaColumnView* column = _columns[key];
     if (!column) continue;
     placed[p.id] = true;
+    if (p.id == _fullTab) {
+      // Full screen: it fills the window (setFullscreen:in:), and its shadow, grip and edge wait.
+      TsubasaAttach(_shadows[key], _shadowsView, NO, NO);
+      TsubasaAttach(_grips[key], _gripsView, NO, NO);
+      TsubasaAttach(_edges[key], _gripsView, NO, YES);
+      continue;
+    }
     if (p.flags & (kTsubasaPagePeek | kTsubasaPageMini)) {
       // Above the strip: the overlays place it. Handed back (closing), it stays hidden.
       _shadows[key].hidden = YES;
