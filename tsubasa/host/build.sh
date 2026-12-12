@@ -42,7 +42,7 @@ done
 swift_link=(-L $sdk/usr/lib/swift -L $toolchain/lib/swift/macosx -Wl,-rpath,/usr/lib/swift -weak_framework FoundationModels -weak_framework Translation -framework NaturalLanguage)
 clang++ $common -dynamiclib -install_name @rpath/libtsubasa_mac.dylib \
   $here/tsubasa_style.mm $here/tsubasa_strip.mm $here/tsubasa_bar.mm $here/tsubasa_panel.mm $here/tsubasa_overlays.mm $here/tsubasa_shield.mm $here/tsubasa_updates.mm $here/tsubasa_translate.mm $here/tsubasa_agent.mm $here/tsubasa_agent_setup.mm $here/tsubasa_agent_chat.mm $here/tsubasa_watches.mm $here/tsubasa_boosts.mm $here/tsubasa_aboutyou.mm $here/tsubasa_localhost.mm $here/tsubasa_anywhere.mm \
-  $here/tsubasa_settings.mm $here/tsubasa_titles.mm $here/tsubasa_appicon.mm $here/tsubasa_menus.mm $here/tsubasa_theme.mm $here/tsubasa_files.mm $here/tsubasa_window.mm \
+  $here/tsubasa_settings.mm $here/tsubasa_titles.mm $here/tsubasa_appicon.mm $here/tsubasa_menus.mm $here/tsubasa_theme.mm $here/tsubasa_files.mm $here/tsubasa_applesignin.mm $here/tsubasa_window.mm \
   $target/$profile/libtsubasa_core.a \
   -framework AppKit -framework QuartzCore -framework CoreFoundation -framework Security -framework Carbon \
   -framework UniformTypeIdentifiers -framework Network -framework UserNotifications -framework Symbols -framework IOSurface -framework ImageIO -framework QuickLookThumbnailing -liconv \

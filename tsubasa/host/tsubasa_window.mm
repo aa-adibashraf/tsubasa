@@ -204,6 +204,7 @@ BOOL TsubasaCanNameDownloads(void) {
   id _eventMonitor;  // inside a host window: its events come through this
   TsubasaRootView* _root;
   TsubasaStrip* _strip;
+  TsubasaAppleVeil* _appleVeil;  // over a page while Sign in with Apple's sheet is up
   TsubasaBar* _bar;
   TsubasaOverlays* _overlays;
   TsubasaPanel* _panel;
@@ -1002,6 +1003,44 @@ static NSString* TsubasaFavSite(NSString* url) {
 // ⌘T › Fill Password: the page had no login field to go to.
 - (void)applePasswordsFocusedField:(BOOL)found {
   if (!found) NSBeep();
+}
+
+- (void)appleSignInBeganForTab:(TsubasaTab)tab {
+  [_appleVeil endSignedIn:NO];
+  _appleVeil = nil;
+  NSView* column = [_strip columnOf:tab];
+  if (!column || column.hidden) return;
+  TsubasaSpaceInfo spaces[32];
+  const uint32_t n = tsubasa_core_spaces(_core, spaces, 32);
+  NSColor* colour = NSColor.controlAccentColor;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (spaces[i].current) colour = TsubasaColor(spaces[i].swatch, 1);
+  }
+  TsubasaAppleVeil* veil = [[TsubasaAppleVeil alloc] initWithFrame:column.bounds colour:colour];
+  [column addSubview:veil positioned:NSWindowAbove relativeTo:nil];
+  _appleVeil = veil;
+  // From where the person clicked (the pointer is still there: the sheet comes a moment later),
+  // over a picture of the page as it is.
+  NSWindow* window = column.window;
+  const NSPoint inWindow = window ? [window convertPointFromScreen:NSEvent.mouseLocation] : NSZeroPoint;
+  const NSPoint point = [veil convertPoint:inWindow fromView:nil];
+  __weak TsubasaAppleVeil* weakVeil = veil;
+  [self captureTab:tab
+              size:column.bounds.size
+              done:^(NSImage* image) {
+                TsubasaAppleVeil* v = weakVeil;
+                if (!v) return;
+                if (image) {
+                  [v beginFrom:point page:image];
+                } else {
+                  [v removeFromSuperview];
+                }
+              }];
+}
+
+- (void)appleSignInEndedForTab:(TsubasaTab)tab signedIn:(BOOL)signedIn {
+  [_appleVeil endSignedIn:signedIn];
+  _appleVeil = nil;
 }
 
 - (void)media:(TsubasaTab)tab volume:(double)volume {

@@ -22,6 +22,7 @@ any script at another tree, such as a new Chromium version prepared beside the c
 | `peek-pages`, `link-preview`, `extension-windows`, `protocol-prompt`, `popup-keys`, `webview-focus` | Peek, the mini window and pop-ups: extension pop-up windows and "open this app?" prompts shown in Tsubasa's own window, and keyboard focus kept where it belongs. |
 | `pip`, `asleep-hold`, `no-hover-cards`, `no-download-bubble` | Picture in picture, asleep pages, and Chrome UI that Tsubasa replaces kept hidden. |
 | `boosts`, `panel-history` | Boosts (your own changes to sites) and history for the ⌘T panel. |
+| `passkeys`, `apple-signin` | Passkeys from iCloud Keychain with Touch ID (the page's window found in Tsubasa's own windows), and Sign in with Apple with macOS's own sheet (`apple_signin`: Apple's sign-in runs in a WebKit view, which hands it to macOS; Apple's answer goes back to the page). Both need Apple's web browser passkey entitlement (below). |
 
 ## Outside the patches
 
@@ -78,7 +79,12 @@ are best run in a terminal window of their own.
    if it's there).
 3. It signs inside out the way ungoogled-chromium-macos does (hardened runtime, Chromium's helper
    entitlements), using your Apple Development identity. Pass `--identity "Developer ID
-   Application: …"` for a build to hand out, or `--identity -` for ad hoc.
+   Application: …"` for a build to hand out, or `--identity -` for ad hoc. With a Developer ID it
+   also embeds the provisioning profile that carries Apple's web browser passkey entitlement
+   (`com.apple.developer.web-browser.public-key-credential`, granted to the App ID by Apple on
+   request): `$TSUBASA_PROFILE`, by default `$TSUBASA_WORK/chromium/signing/Tsubasa_Developer_ID.provisionprofile`.
+   Passkeys with Touch ID, the iCloud Passwords helper and Sign in with Apple's sheet need it;
+   without the profile the app is signed without them.
 4. It verifies the app, then installs it in `/Applications`. The previous copy goes to the Trash,
    and it won't replace a running Tsubasa. `--no-install` stops at
    `$TSUBASA_WORK/chromium/dist/<time>/`.
