@@ -7,6 +7,9 @@
 // new version downloads in the background and installs when Tsubasa quits, without asking. Until
 // then the bar shows Update and the app menu "Restart to Update", so a person who never quits still
 // gets it on a click; their pages come back after the restart. With it off, Sparkle asks first.
+//
+// After an update, the bar's Update place shows What's New instead, for a week or until it's
+// clicked: it opens the changelog on the site (TsubasaChangelogURL).
 
 #import <AppKit/AppKit.h>
 
@@ -21,6 +24,7 @@ id g_updater;                     // SPUStandardUpdaterController
 TsubasaUpdaterDelegate* g_delegate;  // the updater holds it weakly
 NSString* g_ready;                // the version waiting to install, or nil
 void (^g_install)(void);          // installs it now and relaunches
+NSString* g_whatsNew;             // this build, when Tsubasa was updated to it lately, or nil
 
 // Sends a no-result message by name (Sparkle isn't linked).
 void Send(id target, NSString* name, id arg = nil) {
@@ -54,6 +58,31 @@ void SetMenuItems() {
   }
 }
 
+// What's New: this build (CFBundleVersion: Chromium's version and the packaging time, so every
+// release differs) against the one seen last time. A copy from before this was there kept no build,
+// but Sparkle's own record of its checks says it ran before. TSUBASA_WHATS_NEW shows it to try.
+void NoteBuild() {
+  NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
+  NSString* build = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"];
+  if (!build.length && getenv("TSUBASA_WHATS_NEW")) build = @"dev";  // the test host has no bundle
+  if (!build.length) return;
+  NSString* seen = [d stringForKey:@"TsubasaLastBuild"];
+  const BOOL updated = seen ? ![seen isEqualToString:build] : [d objectForKey:@"SULastCheckTime"] != nil;
+  if (updated || getenv("TSUBASA_WHATS_NEW")) {
+    [d setObject:build forKey:@"TsubasaWhatsNewBuild"];
+    [d setObject:NSDate.date forKey:@"TsubasaWhatsNewSince"];
+  }
+  [d setObject:build forKey:@"TsubasaLastBuild"];
+  NSDate* since = [d objectForKey:@"TsubasaWhatsNewSince"];
+  if ([[d stringForKey:@"TsubasaWhatsNewBuild"] isEqualToString:build] && [since isKindOfClass:NSDate.class] &&
+      -since.timeIntervalSinceNow < 7 * 24 * 3600) {
+    g_whatsNew = build;
+  } else {
+    [d removeObjectForKey:@"TsubasaWhatsNewBuild"];
+    [d removeObjectForKey:@"TsubasaWhatsNewSince"];
+  }
+}
+
 }  // namespace
 
 @implementation TsubasaUpdaterDelegate
@@ -84,6 +113,8 @@ void SetMenuItems() {
 void TsubasaStartUpdates(void) {
   if (g_updater) return;
   NSBundle* main = NSBundle.mainBundle;
+  if (![main objectForInfoDictionaryKey:@"SUFeedURL"] && !getenv("TSUBASA_WHATS_NEW")) return;
+  NoteBuild();
   if (![main objectForInfoDictionaryKey:@"SUFeedURL"]) return;
   NSString* path = [main.privateFrameworksPath stringByAppendingPathComponent:@"Sparkle.framework"];
   NSBundle* sparkle = [NSBundle bundleWithPath:path];
@@ -136,4 +167,20 @@ NSString* TsubasaUpdateReady(void) {
 
 void TsubasaRestartToUpdate(void) {
   if (g_install) g_install();
+}
+
+NSString* TsubasaChangelogURL(void) {
+  return @"https://tsubasa.download/changelog";
+}
+
+BOOL TsubasaWhatsNew(void) {
+  return g_whatsNew != nil;
+}
+
+void TsubasaDismissWhatsNew(void) {
+  if (!g_whatsNew) return;
+  g_whatsNew = nil;
+  [NSUserDefaults.standardUserDefaults removeObjectForKey:@"TsubasaWhatsNewBuild"];
+  [NSUserDefaults.standardUserDefaults removeObjectForKey:@"TsubasaWhatsNewSince"];
+  [NSNotificationCenter.defaultCenter postNotificationName:@"TsubasaBarItemsChanged" object:nil];
 }

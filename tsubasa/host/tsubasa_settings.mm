@@ -1005,6 +1005,15 @@ static NSString* HostOrURL(NSString* url) {
     };
     TsubasaSettingGroup* project = [me group:@"Open source"
                                         rows:@[
+                                          [me row:@"What's new"
+                                               detail:@"Every version of Tsubasa and what changed in it."
+                                                words:@"changelog what's new whats new changes release notes version history"
+                                              control:^NSView* {
+                                                return [me button:@"See What's New" press:^(NSButton*) {
+                                                  TsubasaDismissWhatsNew();
+                                                  open(TsubasaChangelogURL());
+                                                }];
+                                              }],
                                           [me row:@"Tsubasa is free and open source"
                                                detail:@"GPL-3.0. If you like it, a star on GitHub helps others find it."
                                                 words:@"github star open source license gpl code repository support"
