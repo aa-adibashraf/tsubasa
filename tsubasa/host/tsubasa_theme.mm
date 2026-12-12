@@ -254,6 +254,7 @@ NSString* TsubasaSpaceSymbol(uint32_t icon) {
   NSArray<TsubasaControl*>* _presetDots;
   NSArray<NSSlider*>* _sliders;  // intensity, grain, darkness
   NSTextField* _name;
+  BOOL _focusedOnce;  // a new space's name took the keyboard (viewDidMoveToWindow)
   TsubasaControl* _iconButton;
   NSPopUpButton* _wallpaper;
   TsubasaLook _look;
@@ -285,10 +286,18 @@ NSString* TsubasaSpaceSymbol(uint32_t icon) {
 
 - (void)viewDidMoveToWindow {
   [super viewDidMoveToWindow];
-  if (_fresh && self.window) {
-    // A new space: type its name straight away.
-    [self.window makeFirstResponder:_name];
-    [_name.currentEditor selectAll:nil];
+  if (_fresh && self.window && !_focusedOnce) {
+    // A new space: type its name straight away, once the popover is showing. Started while it was
+    // still coming up, the edit kept that first field editor in the field, and the window gave out
+    // another for the typing: the old name stayed, selected, under the new ("Sp7ace 7").
+    _focusedOnce = YES;
+    __weak TsubasaThemeView* weak = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      TsubasaThemeView* me = weak;
+      if (!me || !me.window) return;
+      [me.window makeFirstResponder:me->_name];
+      [me->_name.currentEditor selectAll:nil];
+    });
   }
 }
 
