@@ -1982,10 +1982,17 @@ NSMenu* TsubasaBarItemsMenu(void) {
     std::vector<TsubasaId> ids;   // … whose they are
     std::vector<int> places;      // … and where they are in the bar
     int place = 0, front = -1;
-    CGFloat fixed = 0;
+    // The same widths the tabs get below (their titles' TsubasaTextWidth is 4 over the text's own,
+    // the row starts 2 in, and pinned pages end with a separator): planned narrower than drawn, the
+    // last tab was cut off at the dock's edge instead of folding.
+    CGFloat fixed = 2;
     TsubasaId lastFolder = 0;
+    BOOL lastPinned = NO;
     for (const TsubasaPageInfo& p : lists.pages) {
       if (p.flags & (kTsubasaPageClosing | kTsubasaPagePeek | kTsubasaPageMini)) continue;
+      const BOOL pinnedPage = (p.flags & kTsubasaPagePinned) != 0;
+      if (lastPinned && !pinnedPage) fixed += 8;
+      lastPinned = pinnedPage;
       if (p.folder != lastFolder && p.folder && foldName.count(p.folder)) fixed += round(120 * _ui);  // its label
       lastFolder = p.folder;
       if (p.folder && foldName.count(p.folder) && foldName[p.folder].second) continue;
@@ -2004,9 +2011,9 @@ NSMenu* TsubasaBarItemsMenu(void) {
       shown[p.id] = text;
       const BOOL inFront = (p.flags & kTsubasaPageFocused) != 0;
       fixed += kItem + 2;
-      const CGFloat tw = ceil([text sizeWithAttributes:attrs].width);
+      const CGFloat tw = ceil([text sizeWithAttributes:attrs].width) + 4;
       if (inFront) {
-        fixed += 12 + std::min<CGFloat>(150, tw);
+        fixed += 12 + std::min<CGFloat>(150, tw) + ((p.flags & kTsubasaPagePinAway) ? round(12 * _ui) : 0);
         front = place;
       } else {
         widths.push_back(tw);
@@ -2269,11 +2276,15 @@ NSMenu* TsubasaBarItemsMenu(void) {
   }
   // The + keeps the dock even without pages.
   _dockWidth = std::max<CGFloat>(x, kItem + 4);
-  // While a page is dragged the drag places the items (the new homes apply at the drop).
-  if (_dragTab) {
+  // While a page is dragged the drag places the items (the new homes apply at the drop). A drag
+  // whose mouse-up never came (its tab went from under it, or something else took the release) is
+  // over: left on, it froze every tab where it was, titles changing inside the old places, a wide
+  // gap where a long title had been and new tabs never placed.
+  if (_dragTab && (NSEvent.pressedMouseButtons & 1) && _items[@(_dragTab)]) {
     [self hideDecorForDrag];
     return;
   }
+  if (_dragTab) [self endStaleDrag];
   // Items slide to their new places; new ones fade in where they land.
   [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
     ctx.duration = 0.24;
@@ -2662,6 +2673,24 @@ NSMenu* TsubasaBarItemsMenu(void) {
     }];
   }
   [host wake];
+}
+
+// A drag that lost its mouse-up: nothing moves, the dragged tab looks like the others again and
+// buildDock places every tab.
+- (void)endStaleDrag {
+  TsubasaDockItem* item = _items[@(_dragTab)];
+  _dragTab = 0;
+  if (item) {
+    item.layer.zPosition = 0;
+    item.layer.shadowOpacity = 0;
+    item.layer.masksToBounds = YES;
+    [self hoverFolder:0 item:item];
+    item.alphaValue = 1;
+    item.key = nil;  // its look again (asleep's dimming) on the next lists
+    [_host relist];
+  }
+  [self hideChips];
+  for (NSView* v in _dockDecor) v.hidden = NO;
 }
 
 // While a page is dragged the folders' capsules and the separators go; the folders' labels stay
