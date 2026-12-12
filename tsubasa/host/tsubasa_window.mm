@@ -232,6 +232,9 @@ BOOL TsubasaCanNameDownloads(void) {
   CGFloat _devWidth;  // the drawer's width last dragged to (-1: the default)
   NSMutableSet<NSNumber*>* _inspecting;  // pages whose DevTools is picking an element (Inspect lit)
   BOOL _storeFrozen;  // quitting: the pages were saved before the browser closed their tabs
+  // A page in full screen (setFullscreenTab:) and the view it fills, over everything else.
+  TsubasaTab _fullscreenTab;
+  NSView* _fullscreenView;
   NSDictionary<NSString*, id>* _applePasswords;  // the browser's word on iCloud Passwords
   NSMutableSet<NSNumber*>* _seenDownloads;  // ids seen (nil until the first list: those don't fly)
   NSMutableDictionary<NSNumber*, NSNumber*>* _downloadStates;  // each download's last state
@@ -1982,7 +1985,38 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   [self wake];
 }
 
+- (void)setFullscreenTab:(TsubasaTab)tab {
+  if (tab == _fullscreenTab) return;
+  if (tab && ![_strip columnOf:tab]) tab = 0;
+  _fullscreenTab = tab;
+  if (tab && !_fullscreenView) {
+    _fullscreenView = [[NSView alloc] initWithFrame:_root.bounds];
+    _fullscreenView.wantsLayer = YES;
+    _fullscreenView.layer.backgroundColor = NSColor.blackColor.CGColor;
+    _fullscreenView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  }
+  if (tab) {
+    // In front of everything Tsubasa draws (the bar, the strip, Peek, the panel).
+    [_fullscreenView removeFromSuperview];
+    _fullscreenView.frame = _root.bounds;
+    [_root addSubview:_fullscreenView];
+    [_strip setFullscreen:0 in:nil];
+    [_strip setFullscreen:tab in:_fullscreenView];
+    // The keyboard stays with the page (Esc leaves full screen; a player's own keys work).
+    if (NSView* page = TsubasaKeyViewIn([_strip columnOf:tab])) [_window makeFirstResponder:page];
+  } else {
+    [_strip setFullscreen:0 in:nil];
+    [_fullscreenView removeFromSuperview];
+    [self keyboardToPageIfLost];
+  }
+  [self wake];
+}
+
 - (void)removeTab:(TsubasaTab)tab {
+  if (tab == _fullscreenTab) {
+    _fullscreenTab = 0;
+    [_fullscreenView removeFromSuperview];
+  }
   TsubasaBoostsTabClosed(tab);
   [_devtools removeObjectForKey:@(tab)];
   [_developer removeObjectForKey:@(tab)];
