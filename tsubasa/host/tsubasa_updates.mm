@@ -170,7 +170,7 @@ void TsubasaRestartToUpdate(void) {
 }
 
 NSString* TsubasaChangelogURL(void) {
-  return @"https://tsubasa.download/changelog/";
+  return @"https://tsubasa.download/changelog";
 }
 
 BOOL TsubasaWhatsNew(void) {
