@@ -1,0 +1,802 @@
+Index: src/chrome/browser/chrome_content_browser_client.cc
+===================================================================
+--- src.orig/chrome/browser/chrome_content_browser_client.cc
++++ src/chrome/browser/chrome_content_browser_client.cc
+@@ -209,6 +209,7 @@
+ #include "chrome/browser/tracing/chrome_tracing_delegate.h"
+ #include "chrome/browser/translate/translate_service.h"
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/tsubasa/apple_signin.h"  // nogncheck
+ #include "chrome/browser/tsubasa/shield.h"  // nogncheck
+ #endif
+ #include "chrome/browser/ui/blocked_content/blocked_window_params.h"
+@@ -5818,6 +5819,7 @@ void ChromeContentBrowserClient::CreateT
+     content::NavigationThrottleRegistry& registry) {
+ #if BUILDFLAG(IS_MAC)
+   tsubasa::MaybeAddShieldThrottle(registry);
++  tsubasa::MaybeAddAppleSignInThrottle(registry);
+ #endif
+   CreateAndAddChromeThrottlesForNavigation(registry);
+ }
+Index: src/chrome/browser/tsubasa/BUILD.gn
+===================================================================
+--- src.orig/chrome/browser/tsubasa/BUILD.gn
++++ src/chrome/browser/tsubasa/BUILD.gn
+@@ -12,6 +12,8 @@ source_set("tsubasa") {
+     "agent_input.mm",
+     "apple_passwords.h",
+     "apple_passwords.mm",
++    "apple_signin.h",
++    "apple_signin.mm",
+     "builtin_extensions.h",
+     "builtin_extensions.mm",
+     "extension_popup.h",
+Index: src/chrome/browser/tsubasa/apple_signin.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/apple_signin.h
+@@ -0,0 +1,50 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++//
++// Sign in with Apple on websites with macOS's own sheet (Touch ID), as Safari does. A page going
++// to Apple's sign-in (appleid.apple.com/auth/authorize) is held back; the same address loads in a
++// WebKit view in the page's window, where WebKit hands it to macOS and macOS shows its sheet; the
++// answer Apple gives (an address, a form, or a message to the page that opened Apple's popup) goes
++// back to the page in Chromium. Cancel leaves the page as it was (a popup closes); when macOS
++// can't (no Apple Account, "Use a different Apple Account"), Apple's web page shows instead.
++// Needs the web-browser entitlement (com.apple.developer.web-browser.public-key-credential):
++// without it nothing is held back. TSUBASA_APPLE_SHEET=0 turns it off.
++#ifndef CHROME_BROWSER_TSUBASA_APPLE_SIGNIN_H_
++#define CHROME_BROWSER_TSUBASA_APPLE_SIGNIN_H_
++
++#include <memory>
++
++struct NavigateParams;
++class GURL;
++
++namespace content {
++class NavigationThrottleRegistry;
++class WebContents;
++}  // namespace content
++
++namespace tsubasa {
++
++// Whether `url` is Apple's sign-in page for websites.
++bool IsAppleSignIn(const GURL& url);
++
++// Holds back a page's own navigation to Apple's sign-in (a link, a redirect).
++void MaybeAddAppleSignInThrottle(content::NavigationThrottleRegistry& registry);
++
++// Shows a popup that was held back after all (Apple's web page in it): Tsubasa puts it where
++// popups go. `opener` may be null.
++using AppleSignInReveal = void (*)(std::unique_ptr<content::WebContents> popup, content::WebContents* opener);
++// Takes a page out of Tsubasa's strip (it goes as if closed), or null when it isn't one of its.
++using AppleSignInTakeTab = std::unique_ptr<content::WebContents> (*)(content::WebContents* tab);
++// The page under the sheet: 0 the sheet is coming (a veil over it), 1 signed in, 2 it ended
++// otherwise.
++using AppleSignInShade = void (*)(content::WebContents* page, int phase);
++void SetAppleSignInHooks(AppleSignInReveal reveal, AppleSignInTakeTab take_tab, AppleSignInShade shade);
++
++// A popup or tab a page opens to Apple's sign-in (Apple's script): kept, hidden, while the sheet
++// is up, so the page still sees it open. True when it was taken from `params`. One the page opens
++// empty and then sends to Apple (x.com) is taken out of the strip when it heads there.
++bool HoldAppleSignInPopup(NavigateParams* params);
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_APPLE_SIGNIN_H_
+Index: src/chrome/browser/tsubasa/apple_signin.mm
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/apple_signin.mm
+@@ -0,0 +1,620 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#include "chrome/browser/tsubasa/apple_signin.h"
++
++#import <AppKit/AppKit.h>
++#import <Security/Security.h>
++#import <WebKit/WebKit.h>
++#include <dlfcn.h>
++
++#include <memory>
++#include <string>
++#include <utility>
++
++#include "base/apple/scoped_cftyperef.h"
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/json/string_escape.h"
++#include "base/logging.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/supports_user_data.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "base/values.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/navigation_throttle.h"
++#include "content/public/browser/navigation_throttle_registry.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/common/referrer.h"
++#include "services/network/public/cpp/resource_request_body.h"
++#include "services/network/public/mojom/referrer_policy.mojom-shared.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/gfx/native_ui_types.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++// How Apple's answer came back from the WebKit view.
++enum TsubasaAppleEnd : int {
++  kTsubasaAppleNavigate = 0,  // a: the address to go to (the site's, with the answer in it)
++  kTsubasaAppleForm = 1,      // a: where to post, b: the form, url-encoded
++  kTsubasaAppleMessage = 2,   // a: the message for the page that opened Apple's popup, b: its origin
++  kTsubasaAppleCancel = 3,    // the sheet was cancelled
++  kTsubasaAppleWeb = 4,       // macOS didn't take it: Apple's web page is needed
++};
++
++namespace {
++
++constexpr char kAppleHost[] = "appleid.apple.com";
++constexpr char kAppleOrigin[] = "https://appleid.apple.com";
++
++// In the WebKit view, before Apple's answer page runs: what it would send to the opener (Apple's
++// popup flow) or post as a form comes here instead.
++NSString* const kHook = @R"JS((() => {
++  const send = (o) => { try { webkit.messageHandlers.tsubasaAppleSignIn.postMessage(o); } catch (e) {} };
++  const opener = {
++    postMessage: (data, origin) => send({kind: 'message',
++        data: typeof data === 'string' ? data : JSON.stringify(data), origin: String(origin || '*')}),
++    closed: false, focus() {}, close() {},
++  };
++  try { Object.defineProperty(window, 'opener', { get: () => opener, configurable: true }); } catch (e) {}
++  const post = (f) => send({kind: 'form', action: f.action, method: String(f.method || 'get').toLowerCase(),
++      body: new URLSearchParams(new FormData(f)).toString()});
++  HTMLFormElement.prototype.submit = function () { post(this); };
++  document.addEventListener('submit', (e) => { e.preventDefault(); post(e.target); }, true);
++})();)JS";
++
++// What a sign-in did, step by step (sites and steps, never Apple's answer), in
++// ~/Library/Logs/Tsubasa/apple-signin.log: the only way to see why one ended as it did.
++void Trail(NSString* line) {
++  static NSString* path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Tsubasa/apple-signin.log"];
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent
++                            withIntermediateDirectories:YES
++                                             attributes:nil
++                                                  error:nil];
++    NSDictionary* info = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
++    if (info.fileSize > 256 * 1024) {
++      [NSFileManager.defaultManager removeItemAtPath:path error:nil];
++    }
++  });
++  NSDateFormatter* f = [[NSDateFormatter alloc] init];
++  f.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS";
++  NSString* text = [NSString stringWithFormat:@"%@ %@\n", [f stringFromDate:NSDate.date], line];
++  NSFileHandle* h = [NSFileHandle fileHandleForWritingAtPath:path];
++  if (!h) {
++    [text writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil];
++    return;
++  }
++  [h seekToEndOfFile];
++  [h writeData:[text dataUsingEncoding:NSUTF8StringEncoding]];
++  [h closeFile];
++}
++
++NSString* Where(NSURL* url) {
++  return [NSString stringWithFormat:@"%@%@", url.host ?: @"?", url.path ?: @""];
++}
++
++}  // namespace
++
++// The WebKit view in the page's window. WebKit catches the load of Apple's sign-in and hands it
++// to macOS (AppSSO), which shows its sheet on this window; what loads after is Apple's answer.
++@interface TsubasaAppleSheet : NSObject <WKNavigationDelegate, WKScriptMessageHandler>
++- (instancetype)initWithURL:(NSURL*)url
++                     window:(NSWindow*)window
++                       done:(void (^)(int end, NSString* a, NSString* b))done;
++- (void)stop;
++@end
++
++@implementation TsubasaAppleSheet {
++  WKWebView* _web;
++  void (^_done)(int, NSString*, NSString*);
++  NSInteger _generation;
++}
++
++- (instancetype)initWithURL:(NSURL*)url
++                     window:(NSWindow*)window
++                       done:(void (^)(int end, NSString* a, NSString* b))done {
++  if ((self = [super init])) {
++    _done = [done copy];
++    // WebKit only when it's needed (it isn't otherwise in the browser process).
++    static void* webkit = dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_LAZY);
++    Class webViewClass = NSClassFromString(@"WKWebView");
++    if (!webkit || !webViewClass) {
++      LOG(ERROR) << "tsubasa: Apple sign-in: WebKit didn't load";
++      return self;
++    }
++    WKWebViewConfiguration* config = [[NSClassFromString(@"WKWebViewConfiguration") alloc] init];
++    [config.userContentController addScriptMessageHandler:self
++                                             contentWorld:[NSClassFromString(@"WKContentWorld") pageWorld]
++                                                     name:@"tsubasaAppleSignIn"];
++    [config.userContentController
++        addUserScript:[[NSClassFromString(@"WKUserScript") alloc] initWithSource:kHook
++                                                                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
++                                                                forMainFrameOnly:YES]];
++    // Out of sight: only its window matters (the sheet comes down from it).
++    _web = [[webViewClass alloc] initWithFrame:NSMakeRect(0, 0, 1, 1) configuration:config];
++    _web.navigationDelegate = self;
++    _web.alphaValue = 0;
++    [window.contentView addSubview:_web positioned:NSWindowBelow relativeTo:nil];
++    Trail([NSString stringWithFormat:@"start %@ (window %@)", Where(url), window.isKeyWindow ? @"key" : @"not key"]);
++    [_web loadRequest:[NSURLRequest requestWithURL:url]];
++  }
++  return self;
++}
++
++- (void)finish:(int)end a:(NSString*)a b:(NSString*)b {
++  if (_done) {
++    static NSString* const kEnds[] = {@"address", @"form", @"message", @"cancel", @"web page"};
++    Trail([NSString stringWithFormat:@"end: %@%@", end >= 0 && end <= 4 ? kEnds[end] : @"?",
++                                     end <= kTsubasaAppleForm && a.length ? [@" to " stringByAppendingString:Where([NSURL URLWithString:a])] : @""]);
++  }
++  auto done = _done;
++  _done = nil;
++  [self stop];
++  if (done) {
++    done(end, a ?: @"", b ?: @"");
++  }
++}
++
++- (void)stop {
++  _done = nil;
++  if (_web) {
++    _web.navigationDelegate = nil;
++    [_web.configuration.userContentController removeAllScriptMessageHandlers];
++    [_web stopLoading];
++    [_web removeFromSuperview];
++    _web = nil;
++  }
++}
++
++// Nothing more happens within `seconds`: end as `end`.
++- (void)endIfQuiet:(int)end after:(NSTimeInterval)seconds {
++  const NSInteger generation = _generation;
++  __weak TsubasaAppleSheet* weakSelf = self;
++  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
++    TsubasaAppleSheet* me = weakSelf;
++    if (me && me->_done && me->_generation == generation) {
++      [me finish:end a:nil b:nil];
++    }
++  });
++}
++
++- (void)webView:(WKWebView*)webView
++    decidePolicyForNavigationAction:(WKNavigationAction*)action
++                    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
++  NSURL* url = action.request.URL;
++  const bool main = action.targetFrame == nil || action.targetFrame.isMainFrame;
++  const bool web = [url.scheme isEqualToString:@"https"] || [url.scheme isEqualToString:@"http"];
++  if (_done && main && web && ![url.host isEqualToString:@(kAppleHost)]) {
++    // Apple's answer on its way to the site: the site gets it in Chromium.
++    decisionHandler(WKNavigationActionPolicyCancel);
++    NSData* body = action.request.HTTPBody;
++    if ([action.request.HTTPMethod isEqualToString:@"POST"]) {
++      if (body.length) {
++        [self finish:kTsubasaAppleForm a:url.absoluteString b:[[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding]];
++      } else {
++        [self finish:kTsubasaAppleWeb a:nil b:nil];
++      }
++    } else {
++      [self finish:kTsubasaAppleNavigate a:url.absoluteString b:nil];
++    }
++    return;
++  }
++  decisionHandler(WKNavigationActionPolicyAllow);
++}
++
++- (void)webView:(WKWebView*)webView didStartProvisionalNavigation:(WKNavigation*)navigation {
++  Trail([NSString stringWithFormat:@"loading %@", Where(webView.URL)]);
++  ++_generation;
++}
++
++- (void)webView:(WKWebView*)webView
++    didFailProvisionalNavigation:(WKNavigation*)navigation
++                       withError:(NSError*)error {
++  Trail([NSString stringWithFormat:@"load stopped: %@ %ld", error.domain, (long)error.code]);
++  ++_generation;
++  if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
++    // macOS took the load: its answer loads next (within milliseconds); nothing more is a Cancel.
++    [self endIfQuiet:kTsubasaAppleCancel after:1.0];
++  } else if (_done) {
++    [self finish:kTsubasaAppleWeb a:nil b:nil];
++  }
++}
++
++- (void)webView:(WKWebView*)webView didFail:(WKNavigation*)navigation withError:(NSError*)error {
++  if (_done && !([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled)) {
++    [self finish:kTsubasaAppleWeb a:nil b:nil];
++  }
++}
++
++- (void)webView:(WKWebView*)webView didFinishNavigation:(WKNavigation*)navigation {
++  Trail([NSString stringWithFormat:@"loaded %@", Where(webView.URL)]);
++  // Apple's answer page sends its answer as it loads. A page on Apple's site that doesn't is
++  // Apple's own sign-in page: macOS didn't take it.
++  ++_generation;
++  [self endIfQuiet:kTsubasaAppleWeb after:1.5];
++}
++
++- (void)userContentController:(WKUserContentController*)controller didReceiveScriptMessage:(WKScriptMessage*)message {
++  if (!_done || ![message.body isKindOfClass:[NSDictionary class]] ||
++      ![message.frameInfo.securityOrigin.host isEqualToString:@(kAppleHost)]) {
++    return;
++  }
++  NSDictionary* body = message.body;
++  NSString* kind = body[@"kind"];
++  if ([kind isEqualToString:@"message"]) {
++    [self finish:kTsubasaAppleMessage a:body[@"data"] b:body[@"origin"]];
++  } else if ([kind isEqualToString:@"form"]) {
++    NSString* action = body[@"action"];
++    NSString* form = body[@"body"];
++    if ([body[@"method"] isEqualToString:@"post"]) {
++      [self finish:kTsubasaAppleForm a:action b:form];
++    } else {
++      NSURLComponents* components = [NSURLComponents componentsWithString:action];
++      components.percentEncodedQuery = form;
++      [self finish:kTsubasaAppleNavigate a:components.URL.absoluteString b:nil];
++    }
++  }
++}
++
++@end
++
++namespace tsubasa {
++
++namespace {
++
++AppleSignInReveal g_reveal = nullptr;
++AppleSignInTakeTab g_take_tab = nullptr;
++AppleSignInShade g_shade = nullptr;
++
++content::WebContents* OpenerOf(content::WebContents* contents) {
++  content::RenderFrameHost* opener = contents && contents->HasOpener() ? contents->GetOpener() : nullptr;
++  return opener ? content::WebContents::FromRenderFrameHost(opener) : nullptr;
++}
++
++bool HasEntitlement() {
++  static const bool has = [] {
++    base::apple::ScopedCFTypeRef<SecTaskRef> task(SecTaskCreateFromSelf(nullptr));
++    if (!task) {
++      return false;
++    }
++    base::apple::ScopedCFTypeRef<CFTypeRef> value(SecTaskCopyValueForEntitlement(
++        task.get(), CFSTR("com.apple.developer.web-browser.public-key-credential"), nullptr));
++    return !!value;
++  }();
++  return has;
++}
++
++bool Enabled() {
++  const char* off = getenv("TSUBASA_APPLE_SHEET");
++  if (off && std::string(off) == "0") {
++    return false;
++  }
++  return HasEntitlement();
++}
++
++NSWindow* WindowOf(content::WebContents* contents) {
++  if (!contents) {
++    return nil;
++  }
++  NSView* view = contents->GetNativeView().GetNativeNSView();
++  NSWindow* window = view.window;
++  return window.visible ? window : nil;
++}
++
++// A page that may load Apple's sign-in as it is: once (Apple's web page after macOS didn't take
++// it), or for as long as it's a held popup.
++constexpr char kPassKey[] = "tsubasa-apple-signin-pass";
++struct Pass : public base::SupportsUserData::Data {
++  explicit Pass(bool sticky) : sticky(sticky) {}
++  bool sticky;
++};
++
++void SetPass(content::WebContents* contents, bool sticky) {
++  contents->SetUserData(kPassKey, std::make_unique<Pass>(sticky));
++}
++
++bool TakePass(content::WebContents* contents) {
++  auto* pass = static_cast<Pass*>(contents->GetUserData(kPassKey));
++  if (!pass) {
++    return false;
++  }
++  if (!pass->sticky) {
++    contents->RemoveUserData(kPassKey);
++  }
++  return true;
++}
++
++// One sign-in at a time: the page (or the page that opened the popup), the popup if there is
++// one, and the WebKit view.
++class Session {
++ public:
++  static std::unique_ptr<Session>& Current() {
++    static base::NoDestructor<std::unique_ptr<Session>> current;
++    return *current;
++  }
++
++  static void Start(content::WebContents* page, std::unique_ptr<content::WebContents> popup, const GURL& url) {
++    if (std::unique_ptr<Session> old = std::move(Current())) {
++      old->End(kTsubasaAppleCancel, "", "");
++      base::SingleThreadTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, std::move(old));
++    }
++    NSWindow* window = WindowOf(page);
++    if (!window) {
++      return;
++    }
++    Current() = std::make_unique<Session>(page, std::move(popup), url);
++    Session* session = Current().get();
++    base::WeakPtr<Session> weak = session->weak_factory_.GetWeakPtr();
++    session->sheet_ = [[TsubasaAppleSheet alloc] initWithURL:[NSURL URLWithString:base::SysUTF8ToNSString(url.spec())]
++                                                      window:window
++                                                        done:^(int end, NSString* a, NSString* b) {
++                                                          if (weak) {
++                                                            weak->End(end, base::SysNSStringToUTF8(a),
++                                                                      base::SysNSStringToUTF8(b));
++                                                          }
++                                                        }];
++    LOG(WARNING) << "tsubasa: Apple sign-in for " << url.host() << (session->popup_ ? " (popup)" : "");
++    Trail([NSString stringWithFormat:@"session: %s, %s", std::string(page->GetLastCommittedURL().host()).c_str(),
++                                     session->popup_ ? "popup held" : "page"]);
++    if (g_shade) {
++      g_shade(page, 0);
++    }
++  }
++
++  Session(content::WebContents* page, std::unique_ptr<content::WebContents> popup, const GURL& url)
++      : page_(page->GetWeakPtr()), popup_(std::move(popup)), url_(url) {}
++
++  ~Session() { [sheet_ stop]; }
++
++ private:
++  void End(int end, const std::string& a, const std::string& b) {
++    [sheet_ stop];
++    LOG(WARNING) << "tsubasa: Apple sign-in ended: " << end;
++    if (g_shade && page_) {
++      const bool signed_in = end == kTsubasaAppleNavigate || end == kTsubasaAppleForm || end == kTsubasaAppleMessage;
++      g_shade(page_.get(), signed_in ? 1 : 2);
++    }
++    if (popup_) {
++      EndPopup(end, a, b);
++    } else {
++      EndPage(end, a, b);
++    }
++  }
++
++  // Apple's answer (or Apple's web page) in the page that went to Apple's sign-in.
++  void EndPage(int end, const std::string& a, const std::string& b) {
++    content::WebContents* page = page_.get();
++    if (page) {
++      switch (end) {
++        case kTsubasaAppleNavigate:
++          Load(page, GURL(a), nullptr);
++          break;
++        case kTsubasaAppleForm:
++          Load(page, GURL(a), &b);
++          break;
++        case kTsubasaAppleCancel:
++          break;
++        case kTsubasaAppleMessage:
++          // Apple's popup flow in a tab Tsubasa didn't hold back (opened before it could): the
++          // tab loads Apple's page, the message goes to its opener from there, and it closes.
++          if (page->HasOpener()) {
++            SetPass(page, /*sticky=*/true);
++            page->GetController().LoadURL(url_, content::Referrer(), ui::PAGE_TRANSITION_LINK, std::string());
++            message_ = a;
++            message_origin_ = b.empty() ? "*" : b;
++            Deliver();
++            return;
++          }
++          [[fallthrough]];
++        default:
++          SetPass(page, /*sticky=*/false);
++          page->GetController().LoadURL(url_, content::Referrer(), ui::PAGE_TRANSITION_LINK, std::string());
++          break;
++      }
++    }
++    Finish();
++  }
++
++  // Apple's popup: its message goes to the page that opened it, from the popup (on Apple's
++  // site, as Apple's script expects); a Cancel closes it; anything else shows it.
++  void EndPopup(int end, const std::string& a, const std::string& b) {
++    switch (end) {
++      case kTsubasaAppleMessage:
++        message_ = a;
++        message_origin_ = b.empty() ? "*" : b;
++        Deliver();
++        return;
++      case kTsubasaAppleCancel:
++        Finish();
++        return;
++      case kTsubasaAppleNavigate:
++        Load(popup_.get(), GURL(a), nullptr);
++        break;
++      case kTsubasaAppleForm:
++        Load(popup_.get(), GURL(a), &b);
++        break;
++      default:
++        break;
++    }
++    popup_->RemoveUserData(kPassKey);
++    if (g_reveal) {
++      g_reveal(std::move(popup_), page_.get());
++    }
++    Finish();
++  }
++
++  // The popup has Apple's page in it (it loads, out of sight, while the sheet is up): from there
++  // the message reaches its opener as Apple's own would. Then the popup closes.
++  void Deliver() {
++    content::WebContents* from = popup_ ? popup_.get() : page_.get();
++    content::RenderFrameHost* frame = from ? from->GetPrimaryMainFrame() : nullptr;
++    if (!frame || !page_) {
++      Finish();
++      return;
++    }
++    if (frame->GetLastCommittedOrigin() != url::Origin::Create(GURL(kAppleOrigin))) {
++      if (++tries_ > 100) {  // 10 s
++        LOG(ERROR) << "tsubasa: Apple sign-in: the popup never reached Apple's page";
++        Trail(@"popup never reached Apple's page");
++        Finish();
++        return;
++      }
++      retry_.Start(FROM_HERE, base::Milliseconds(100),
++                   base::BindOnce(&Session::Deliver, weak_factory_.GetWeakPtr()));
++      return;
++    }
++    std::string data;
++    std::string origin;
++    base::EscapeJSONString(message_, /*put_in_quotes=*/true, &data);
++    base::EscapeJSONString(message_origin_, /*put_in_quotes=*/true, &origin);
++    const std::string script = "(() => { if (window.opener) { window.opener.postMessage(" + data + ", " + origin +
++                               "); return true; } return false; })()";
++    frame->ExecuteJavaScriptInIsolatedWorld(
++        base::UTF8ToUTF16(script),
++        base::BindOnce(
++            [](base::WeakPtr<Session> session, base::Value delivered) {
++              const bool ok = delivered.is_bool() && delivered.GetBool();
++              Trail(ok ? @"message delivered" : @"message not delivered: no opener");
++              // Closed once the page has had the message (it treats a popup closed first as a cancel).
++              base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++                  FROM_HERE, base::BindOnce(&Session::Delivered, session), base::Milliseconds(300));
++            },
++            weak_factory_.GetWeakPtr()),
++        ISOLATED_WORLD_ID_CHROME_INTERNAL);
++  }
++
++  // A held popup goes with the session; a tab that played the popup closes.
++  void Delivered() {
++    if (!popup_ && page_) {
++      page_->RemoveUserData(kPassKey);
++      page_->ClosePage();
++    }
++    Finish();
++  }
++
++  // The site's address with Apple's answer, as a link from Apple's page would load it (a form
++  // posts it).
++  static void Load(content::WebContents* contents, const GURL& url, const std::string* form) {
++    if (!contents || !url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
++      return;
++    }
++    content::NavigationController::LoadURLParams params(url);
++    params.transition_type = ui::PAGE_TRANSITION_LINK;
++    params.initiator_origin = url::Origin::Create(GURL(kAppleOrigin));
++    params.referrer = content::Referrer(GURL(std::string(kAppleOrigin) + "/"), network::mojom::ReferrerPolicy::kOrigin);
++    if (form) {
++      params.load_type = content::NavigationController::LOAD_TYPE_HTTP_POST;
++      params.post_data = network::ResourceRequestBody::CreateFromCopyOfBytes(base::as_byte_span(*form));
++      params.extra_headers = "Content-Type: application/x-www-form-urlencoded";
++    }
++    contents->GetController().LoadURLWithParams(params);
++  }
++
++  // Gone after the current task (End may run inside WebKit's callback).
++  void Finish() {
++    weak_factory_.InvalidateWeakPtrs();
++    if (Current().get() == this) {
++      base::SingleThreadTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, std::move(Current()));
++    }
++  }
++
++  base::WeakPtr<content::WebContents> page_;
++  std::unique_ptr<content::WebContents> popup_;
++  GURL url_;
++  TsubasaAppleSheet* __strong sheet_ = nil;
++  std::string message_;
++  std::string message_origin_;
++  int tries_ = 0;
++  base::OneShotTimer retry_;
++  base::WeakPtrFactory<Session> weak_factory_{this};
++};
++
++class AppleSignInThrottle : public content::NavigationThrottle {
++ public:
++  explicit AppleSignInThrottle(content::NavigationThrottleRegistry& registry) : content::NavigationThrottle(registry) {}
++
++  ThrottleCheckResult WillStartRequest() override { return Check(); }
++  ThrottleCheckResult WillRedirectRequest() override { return Check(); }
++  const char* GetNameForLogging() override { return "TsubasaAppleSignInThrottle"; }
++
++ private:
++  ThrottleCheckResult Check() {
++    content::NavigationHandle* handle = navigation_handle();
++    content::WebContents* contents = handle->GetWebContents();
++    if (!IsAppleSignIn(handle->GetURL()) || handle->IsPost() || TakePass(contents) ||
++        !(WindowOf(contents) || WindowOf(OpenerOf(contents)))) {
++      return PROCEED;
++    }
++    // After this navigation has stopped.
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&AppleSignInThrottle::Begin, contents->GetWeakPtr(), handle->GetURL()));
++    return CANCEL_AND_IGNORE;
++  }
++
++  // A page a page opened (its script waits to hear back through it): out of the strip and out of
++  // sight, to Apple's page, while the sheet is up on its opener's window. Any other: the sheet on
++  // its own window.
++  static void Begin(base::WeakPtr<content::WebContents> contents, GURL url) {
++    if (!contents) {
++      return;
++    }
++    Trail([NSString stringWithFormat:@"held a load to Apple in %s (opener: %s)",
++                                     std::string(contents->GetLastCommittedURL().host()).c_str(), OpenerOf(contents.get()) ? "yes" : "no"]);
++    content::WebContents* opener = OpenerOf(contents.get());
++    std::unique_ptr<content::WebContents> held =
++        opener && WindowOf(opener) && g_take_tab ? g_take_tab(contents.get()) : nullptr;
++    if (!held) {
++      Session::Start(contents.get(), nullptr, url);
++      return;
++    }
++    SetPass(held.get(), /*sticky=*/true);
++    held->GetController().LoadURL(url, content::Referrer(), ui::PAGE_TRANSITION_LINK, std::string());
++    Session::Start(opener, std::move(held), url);
++  }
++};
++
++}  // namespace
++
++bool IsAppleSignIn(const GURL& url) {
++  return url.SchemeIs("https") && url.host() == kAppleHost && url.path() == "/auth/authorize" &&
++         url.query().find("client_id=") != std::string::npos;
++}
++
++void MaybeAddAppleSignInThrottle(content::NavigationThrottleRegistry& registry) {
++  if (registry.GetNavigationHandle().IsInPrimaryMainFrame() && Enabled()) {
++    registry.AddThrottle(std::make_unique<AppleSignInThrottle>(registry));
++  }
++}
++
++void SetAppleSignInHooks(AppleSignInReveal reveal, AppleSignInTakeTab take_tab, AppleSignInShade shade) {
++  g_reveal = reveal;
++  g_take_tab = take_tab;
++  g_shade = shade;
++}
++
++bool HoldAppleSignInPopup(NavigateParams* params) {
++  // Opened by the page's script (window.open: a popup, or a tab when it gives no size), which
++  // keeps it as its opener to hear back from.
++  if (!Enabled() || !IsAppleSignIn(params->url) || !params->contents_to_insert ||
++      !params->contents_to_insert->HasOpener() || !params->source_contents || !WindowOf(params->source_contents)) {
++    return false;
++  }
++  Trail(@"held a popup to Apple");
++  std::unique_ptr<content::WebContents> popup = std::move(params->contents_to_insert);
++  SetPass(popup.get(), /*sticky=*/true);
++  Session::Start(params->source_contents, std::move(popup), params->url);
++  return true;
++}
++
++}  // namespace tsubasa
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -22,6 +22,7 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
++#include "third_party/blink/public/mojom/window_features/window_features.mojom.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+ #include "chrome/browser/ui/exclusive_access/exclusive_access_manager.h"
+@@ -66,6 +67,7 @@
+ #include "chrome/browser/tsubasa/builtin_extensions.h"
+ #include "components/favicon/core/favicon_service.h"
+ #include "chrome/browser/favicon/favicon_service_factory.h"
++#include "chrome/browser/tsubasa/apple_signin.h"
+ #include "chrome/browser/tsubasa/extension_popup.h"
+ #include "chrome/browser/tsubasa/extension_window_hook.h"
+ #include "chrome/browser/tsubasa/permission_hook.h"
+@@ -3319,6 +3321,40 @@ void PageHost::StartBrowserStrip() {
+           return;
+       }
+     };
++    // Sign in with Apple's popups (tsubasa/apple_signin.h): shown, after all, as a popup is (in
++    // Peek); a tab a page sent to Apple's sign-in leaves the strip while the sheet is up.
++    tsubasa::SetAppleSignInHooks(
++        [](std::unique_ptr<content::WebContents> held, content::WebContents* opener) {
++          if (!g_page_host || !g_page_host->browser_strip_) {
++            return;
++          }
++          const GURL url = held->GetVisibleURL();
++          PeekPending().push_back(url);
++          chrome::AddWebContents(g_page_host->browser_strip_->browser_.get(), opener, std::move(held), url,
++                                 WindowOpenDisposition::kNewForegroundTab, blink::mojom::WindowFeatures());
++        },
++        [](content::WebContents* tab) -> std::unique_ptr<content::WebContents> {
++          if (!g_page_host || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->Owns(tab)) {
++            return nullptr;
++          }
++          TabStripModel* model = g_page_host->browser_strip_->browser_->GetTabStripModel();
++          const int index = model->GetIndexOfWebContents(tab);
++          return index == TabStripModel::kNoTab ? nullptr : model->DetachWebContentsAtForInsertion(index);
++        },
++        [](content::WebContents* page, int phase) {
++          const TsubasaTab id = g_page_host && g_page_host->ui_ ? IdOf(page) : 0;
++          if (!id) {
++            return;
++          }
++          if (@available(macOS 14, *)) {
++            TsubasaWindowController* tsubasa = g_page_host->ui_->controller;
++            if (phase == 0) {
++              [tsubasa appleSignInBeganForTab:id];
++            } else {
++              [tsubasa appleSignInEndedForTab:id signedIn:phase == 1];
++            }
++          }
++        });
+     // A ⇧-click (a new window in Chrome) opens in Peek when the setting is on.
+     tsubasa::g_navigate_hook = [](NavigateParams* params) -> bool {
+       if (!g_page_host || !g_page_host->ui_) {
+@@ -3334,6 +3370,11 @@ void PageHost::StartBrowserStrip() {
+           return true;
+         }
+       }
++      // Apple's sign-in in a popup or tab a page's script opens (Apple's script): macOS's own
++      // sheet instead, the popup kept out of sight meanwhile (tsubasa/apple_signin.h).
++      if (tsubasa::HoldAppleSignInPopup(params)) {
++        return true;
++      }
+       // A page asking for a window: a ⇧-click (kNewWindow) or a popup (window.open with a size,
+       // sign-in windows): a page in Tsubasa instead (another browser window would be a plain
+       // Chromium one). Popups float in Peek; they keep their opener (window.opener, close()).
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -260,6 +260,11 @@ API_AVAILABLE(macos(14.0))
+ - (void)setApplePasswords:(NSDictionary<NSString*, id>*)status;
+ // Fill: whether the page had a login field to focus.
+ - (void)applePasswordsFocusedField:(BOOL)found;
++// Sign in with Apple (the browser shows macOS's sheet over the window): the page under it goes
++// quiet under a veil from where the person clicked, until it ends. `signedIn`: Apple's answer went
++// to the page.
++- (void)appleSignInBeganForTab:(TsubasaTab)tab;
++- (void)appleSignInEndedForTab:(TsubasaTab)tab signedIn:(BOOL)signedIn;
+ // An extension's popup (the browser's own popup page, not a tab): shown in a popover under the
+ // extension's button in the bar (or the extensions button), at `size`, which it may change; closed
+ // by the browser (window.close(), esc, another popup) or by Tsubasa (tsubasaExtensionPopupClosed).

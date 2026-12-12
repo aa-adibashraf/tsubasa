@@ -27,3 +27,4 @@ tsubasa/panel-history.patch
 tsubasa/fullscreen.patch
 tsubasa/discard-storage.patch
 tsubasa/passkeys.patch
+tsubasa/apple-signin.patch

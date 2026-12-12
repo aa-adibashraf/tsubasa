@@ -260,6 +260,11 @@ API_AVAILABLE(macos(14.0))
 - (void)setApplePasswords:(NSDictionary<NSString*, id>*)status;
 // Fill: whether the page had a login field to focus.
 - (void)applePasswordsFocusedField:(BOOL)found;
+// Sign in with Apple (the browser shows macOS's sheet over the window): the page under it goes
+// quiet under a veil from where the person clicked, until it ends. `signedIn`: Apple's answer went
+// to the page.
+- (void)appleSignInBeganForTab:(TsubasaTab)tab;
+- (void)appleSignInEndedForTab:(TsubasaTab)tab signedIn:(BOOL)signedIn;
 // An extension's popup (the browser's own popup page, not a tab): shown in a popover under the
 // extension's button in the bar (or the extensions button), at `size`, which it may change; closed
 // by the browser (window.close(), esc, another popup) or by Tsubasa (tsubasaExtensionPopupClosed).

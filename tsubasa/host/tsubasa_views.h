@@ -601,6 +601,16 @@ void TsubasaTranslatePage(id<TsubasaWindowDelegate> delegate,
                           BOOL original,
                           void (^say)(NSString* text, NSString* symbol));
 
+// Sign in with Apple's veil over a page while macOS's sheet is up (tsubasa_applesignin.mm): a
+// picture of the page through a shader, a shockwave from `point` (the view's own coordinates),
+// the page turning to liquid in the space's colour.
+@interface TsubasaAppleVeil : NSView
+- (instancetype)initWithFrame:(NSRect)frame colour:(NSColor*)colour;
+- (void)beginFrom:(NSPoint)point page:(NSImage*)page;
+// Clears (a moment's brightening first when `signedIn`) and goes.
+- (void)endSignedIn:(BOOL)signedIn;
+@end
+
 NS_ASSUME_NONNULL_END
 
 #endif  // TSUBASA_VIEWS_H_
