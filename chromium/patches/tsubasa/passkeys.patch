@@ -1,0 +1,63 @@
+Index: src/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
+===================================================================
+--- src.orig/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
++++ src/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
+@@ -1398,6 +1398,15 @@ void ChromeAuthenticatorRequestDelegate:
+     return;
+   }
+ 
++  // Tsubasa: the window the page is shown in, which is Tsubasa's own (not a
++  // views::Widget) for pages in Tsubasa's windows. Without it iCloud Keychain
++  // (passkeys with Touch ID) is never offered.
++  if (const gfx::NativeWindow window =
++          WindowForNativeView(web_contents->GetNativeView())) {
++    discovery_factory->set_nswindow(window);
++    return;
++  }
++
+   // Not all contexts in which this code runs have a BrowserWindow.
+   // Notably the dialog containing a WebContents that is used for signing
+   // into a new profile does not. Thus the NSWindow is fetched more directly.
+Index: src/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h
+===================================================================
+--- src.orig/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h
++++ src/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h
+@@ -7,6 +7,8 @@
+ 
+ #include <memory>
+ 
++#include "ui/gfx/native_ui_types.h"
++
+ // Returns true if iCloud Keychain is configured for passkeys on this device.
+ // When available, this queries Apple's
+ // `isDeviceConfiguredForPasskeys` API. Otherwise, it falls back to checking
+@@ -21,4 +23,8 @@ struct ScopedICloudKeychainOverride {
+ std::unique_ptr<ScopedICloudKeychainOverride>
+ OverrideICloudKeychainConfiguredForPasskeys(bool configured);
+ 
++// Tsubasa: the window a page's view is in. Tsubasa shows pages in its own
++// AppKit windows, not views::Widgets, so the widget lookup finds none there.
++gfx::NativeWindow WindowForNativeView(gfx::NativeView view);
++
+ #endif  // CHROME_BROWSER_WEBAUTHN_CHROME_AUTHENTICATOR_REQUEST_DELEGATE_MAC_H_
+Index: src/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.mm
+===================================================================
+--- src.orig/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.mm
++++ src/chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.mm
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h"
+ 
++#import <AppKit/AppKit.h>
+ #import <Foundation/Foundation.h>
+ 
+ #include <memory>
+@@ -48,3 +49,8 @@ std::unique_ptr<ScopedICloudKeychainOver
+ OverrideICloudKeychainConfiguredForPasskeys(bool configured) {
+   return std::make_unique<Override>(configured);
+ }
++
++gfx::NativeWindow WindowForNativeView(gfx::NativeView view) {
++  NSView* ns_view = view.GetNativeNSView();
++  return gfx::NativeWindow(ns_view ? ns_view.window : nil);
++}

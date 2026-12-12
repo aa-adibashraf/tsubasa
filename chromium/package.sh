@@ -14,6 +14,12 @@
 #
 # A UI change needs only this again (no browser rebuild). Signing follows ungoogled-chromium-macos's
 # sign_and_package_app.sh: inside out, hardened runtime, Chromium's entitlements for the helpers.
+#
+# Passkeys and Apple's iCloud Passwords helper need Apple's web-browser entitlement
+# (com.apple.developer.web-browser.public-key-credential), which only a Developer ID signature can
+# carry, with its provisioning profile embedded: $TSUBASA_PROFILE, by default
+# $TSUBASA_CHROMIUM/signing/Tsubasa_Developer_ID.provisionprofile (kept out of the repo). Other
+# identities sign without it (macOS would refuse to launch the app with the profile's claim).
 set -e
 here=${0:A:h}
 repo=${here:h}
@@ -133,8 +139,33 @@ fi
 sign --identifier "$bundle_id.cli" --options runtime "$app/Contents/Helpers/tsubasa"
 # Tsubasa's UI: the browser loads it with library validation on, so it carries the same team.
 sign --identifier "$bundle_id.ui" "$app/Contents/Frameworks/libtsubasa_mac.dylib"
+app_entitlements="$entitlements/app-entitlements.plist"
+profile=${TSUBASA_PROFILE:-$TSUBASA_CHROMIUM/signing/Tsubasa_Developer_ID.provisionprofile}
+if [[ $identity == "Developer ID Application:"* ]]; then
+  if [[ -f $profile ]]; then
+    # The profile's own entitlements, as granted (application id, team, the web-browser key), added
+    # to Chromium's; nothing it doesn't list.
+    granted=$dist/profile.plist
+    security cms -D -i "$profile" > $granted
+    pb() { /usr/libexec/PlistBuddy -c "$1" "$2"; }
+    team=$(pb 'Print :Entitlements:com.apple.developer.team-identifier' $granted)
+    [[ $(pb 'Print :Entitlements:com.apple.application-identifier' $granted) == "$team.$bundle_id" ]] ||
+      { echo "package: $profile isn't for $bundle_id" >&2; exit 1; }
+    [[ $(pb 'Print :Entitlements:com.apple.developer.web-browser.public-key-credential' $granted) == true ]] ||
+      { echo "package: $profile lacks the web-browser entitlement" >&2; exit 1; }
+    app_entitlements=$dist/app-entitlements.plist
+    cp "$entitlements/app-entitlements.plist" $app_entitlements
+    pb "Add :com.apple.application-identifier string $team.$bundle_id" $app_entitlements
+    pb "Add :com.apple.developer.team-identifier string $team" $app_entitlements
+    pb 'Add :com.apple.developer.web-browser.public-key-credential bool true' $app_entitlements
+    cp "$profile" "$app/Contents/embedded.provisionprofile"
+    echo "package: with the web-browser entitlement (passkeys, iCloud Passwords)"
+  else
+    echo "package: no provisioning profile at $profile: no passkeys or iCloud Passwords helper" >&2
+  fi
+fi
 sign --identifier "$bundle_id" --options restrict,library,runtime,kill \
-  --entitlements "$entitlements/app-entitlements.plist" "$app"
+  --entitlements "$app_entitlements" "$app"
 codesign --verify --deep --strict "$app"
 echo "package: $app (signed, verified)"
 
