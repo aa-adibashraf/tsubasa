@@ -1,0 +1,41 @@
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -866,13 +866,21 @@ std::optional<uint64_t> g_next_partition
+ // rules for links don't apply.
+ bool g_opening_typed = false;
+ 
+-// The engines Settings offers: the browser's web search engines (not its @shortcuts, not
+-// ungoogled-chromium's "No Search").
++bool IsDefaultSearchEngine(TemplateURLService* service, const TemplateURL* t) {
++  return t && t == service->GetDefaultSearchProvider();
++}
++
++// The engines Settings offers: the browser's web search engines (the ones it ships with, Google,
++// and whichever is in use), not its @shortcuts, ungoogled-chromium's "No Search", or the sites'
++// own searches it picks up as you browse (YouTube, GitHub, …). The one in use counts even though
++// CanMakeDefault says no to it (it's default already): left out, Settings showed the first engine
++// in its place.
+ std::vector<TemplateURL*> WebSearchEngines(TemplateURLService* service) {
+   std::vector<TemplateURL*> out;
+   for (TemplateURL* t : service->GetTemplateURLs()) {
+-    if (t->type() == TemplateURL::NORMAL && t->starter_pack_id() == template_url_starter_pack_data::StarterPackId::kNone && t->keyword() != u"nosearch" &&
+-        !t->keyword().starts_with(u"@") && t->url().starts_with("https://") && service->CanMakeDefault(t)) {
++    const bool engine = t->prepopulate_id() > 0 || t->keyword() == u"google.com" || IsDefaultSearchEngine(service, t);
++    if (engine && t->type() == TemplateURL::NORMAL && t->starter_pack_id() == template_url_starter_pack_data::StarterPackId::kNone &&
++        t->keyword() != u"nosearch" && !t->keyword().starts_with(u"@") && t->url().starts_with("https://") && (service->CanMakeDefault(t) || IsDefaultSearchEngine(service, t))) {
+       out.push_back(t);
+     }
+   }
+@@ -2865,9 +2873,8 @@ void PageHost::StartBrowserStrip() {
+       }
+       NSMutableArray* names = [NSMutableArray array];
+       NSInteger current = -1;
+-      const TemplateURL* def = service->GetDefaultSearchProvider();
+       for (TemplateURL* t : WebSearchEngines(service)) {
+-        if (t == def) {
++        if (current < 0 && IsDefaultSearchEngine(service, t)) {
+           current = static_cast<NSInteger>(names.count);
+         }
+         [names addObject:base::SysUTF16ToNSString(t->short_name())];

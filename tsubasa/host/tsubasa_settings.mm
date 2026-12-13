@@ -140,6 +140,9 @@ static NSString* HostOrURL(NSString* url) {
   NSSplitViewController* _split;
   NSSearchField* _search;
   NSTableView* _table;  // the sections (a source list)
+  NSArray* _sideRows;   // the sidebar's rows: a section's index (NSNumber), or a group's heading (NSString; "" a gap)
+  NSTextField* _headTitle;   // the page's header, pinned above it: the section's name
+  NSTextField* _headDetail;  // and a line about it
   BOOL _selecting;      // the table's selection is being set from code
   NSSegmentedControl* _nav;
   NSMutableArray<NSNumber*>* _history;  // sections shown, for back and forward
@@ -160,6 +163,8 @@ static NSString* HostOrURL(NSString* url) {
   _actions = [NSMutableArray array];
   _history = [NSMutableArray array];
   _sections = [self makeSections];
+  // General, Spaces and Layout; then what Tsubasa does on the web; About on its own at the end.
+  _sideRows = @[ @0, @1, @2, @"On the web", @3, @4, @5, @6, @"", @7 ];
   return self;
 }
 
@@ -1181,9 +1186,26 @@ static NSString* HostOrURL(NSString* url) {
                                            trackingMode:NSSegmentSwitchTrackingMomentary
                                                  target:self
                                                  action:@selector(navigate:)];
-  _nav.controlSize = NSControlSizeLarge;
+  _nav.controlSize = NSControlSizeRegular;
   _nav.translatesAutoresizingMaskIntoConstraints = NO;
   [pageView addSubview:_nav];
+  // The header: the section's name and a line about it, pinned while the page scrolls under it.
+  _headTitle = TsubasaLabel(@"", TsubasaFont(22, NSFontWeightSemibold), NSColor.whiteColor);
+  _headTitle.translatesAutoresizingMaskIntoConstraints = NO;
+  [pageView addSubview:_headTitle];
+  _headDetail = [NSTextField wrappingLabelWithString:@""];
+  _headDetail.font = TsubasaFont(13.5, NSFontWeightRegular);
+  _headDetail.textColor = [NSColor colorWithWhite:1 alpha:0.55];
+  _headDetail.maximumNumberOfLines = 2;
+  _headDetail.translatesAutoresizingMaskIntoConstraints = NO;
+  [_headDetail setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationVertical];
+  [pageView addSubview:_headDetail];
+  NSBox* rule = [[NSBox alloc] initWithFrame:NSZeroRect];
+  rule.boxType = NSBoxCustom;
+  rule.borderWidth = 0;
+  rule.fillColor = [NSColor colorWithWhite:1 alpha:0.09];
+  rule.translatesAutoresizingMaskIntoConstraints = NO;
+  [pageView addSubview:rule];
   _scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
   _scroll.drawsBackground = NO;
   _scroll.hasVerticalScroller = YES;
@@ -1194,9 +1216,19 @@ static NSString* HostOrURL(NSString* url) {
   _scroll.documentView = _page;
   [pageView addSubview:_scroll];
   [NSLayoutConstraint activateConstraints:@[
-    [_nav.topAnchor constraintEqualToAnchor:pageView.topAnchor constant:12],
-    [_nav.leadingAnchor constraintEqualToAnchor:pageView.leadingAnchor constant:20],
-    [_scroll.topAnchor constraintEqualToAnchor:pageView.topAnchor constant:kTop],
+    [_headTitle.topAnchor constraintEqualToAnchor:pageView.topAnchor constant:30],
+    [_headTitle.leadingAnchor constraintEqualToAnchor:pageView.leadingAnchor constant:40],
+    [_headTitle.trailingAnchor constraintLessThanOrEqualToAnchor:_nav.leadingAnchor constant:-12],
+    [_nav.centerYAnchor constraintEqualToAnchor:_headTitle.centerYAnchor],
+    [_nav.trailingAnchor constraintEqualToAnchor:pageView.trailingAnchor constant:-28],
+    [_headDetail.topAnchor constraintEqualToAnchor:_headTitle.bottomAnchor constant:3],
+    [_headDetail.leadingAnchor constraintEqualToAnchor:_headTitle.leadingAnchor],
+    [_headDetail.trailingAnchor constraintEqualToAnchor:pageView.trailingAnchor constant:-40],
+    [rule.topAnchor constraintEqualToAnchor:_headDetail.bottomAnchor constant:16],
+    [rule.leadingAnchor constraintEqualToAnchor:pageView.leadingAnchor],
+    [rule.trailingAnchor constraintEqualToAnchor:pageView.trailingAnchor],
+    [rule.heightAnchor constraintEqualToConstant:1],
+    [_scroll.topAnchor constraintEqualToAnchor:rule.bottomAnchor],
     [_scroll.leadingAnchor constraintEqualToAnchor:pageView.leadingAnchor],
     [_scroll.trailingAnchor constraintEqualToAnchor:pageView.trailingAnchor],
     [_scroll.bottomAnchor constraintEqualToAnchor:pageView.bottomAnchor],
@@ -1237,39 +1269,49 @@ static NSString* HostOrURL(NSString* url) {
 // --- The sections' list ---
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView*)tableView {
-  return static_cast<NSInteger>(_sections.count);
+  return static_cast<NSInteger>(_sideRows.count);
+}
+- (CGFloat)tableView:(NSTableView*)tableView heightOfRow:(NSInteger)row {
+  id r = _sideRows[static_cast<NSUInteger>(row)];
+  if ([r isKindOfClass:NSString.class]) return [r length] ? 36 : 14;
+  return 34;
+}
+- (BOOL)tableView:(NSTableView*)tableView shouldSelectRow:(NSInteger)row {
+  return [_sideRows[static_cast<NSUInteger>(row)] isKindOfClass:NSNumber.class];
 }
 - (NSTableRowView*)tableView:(NSTableView*)tableView rowViewForRow:(NSInteger)row {
   return [[TsubasaSettingsRowView alloc] initWithFrame:NSZeroRect];
 }
 - (NSView*)tableView:(NSTableView*)tableView viewForTableColumn:(NSTableColumn*)column row:(NSInteger)row {
-  TsubasaSettingSection* s = _sections[static_cast<NSUInteger>(row)];
+  id r = _sideRows[static_cast<NSUInteger>(row)];
   NSTableCellView* cell = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0, 0, kSidebarW, 34)];
-  // The system's coloured icon tile, then the name.
-  NSView* tile = [[NSView alloc] initWithFrame:NSZeroRect];
-  tile.wantsLayer = YES;
-  tile.layer.cornerRadius = 6.5;
-  tile.layer.cornerCurve = kCACornerCurveContinuous;
-  tile.layer.backgroundColor = s.colour.CGColor;
-  tile.translatesAutoresizingMaskIntoConstraints = NO;
-  NSImageView* icon = TsubasaSymbolView(s.symbol, 12, NSFontWeightSemibold, NSColor.whiteColor);
+  // A group's heading: small and dim, low in its row so it sits with the sections under it.
+  if ([r isKindOfClass:NSString.class]) {
+    NSTextField* h = TsubasaLabel(r, TsubasaFont(12.5, NSFontWeightMedium), [NSColor colorWithWhite:1 alpha:0.42]);
+    h.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell addSubview:h];
+    [NSLayoutConstraint activateConstraints:@[
+      [h.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:22],
+      [h.bottomAnchor constraintEqualToAnchor:cell.bottomAnchor constant:-6],
+    ]];
+    return cell;
+  }
+  // A section: its symbol as a plain line drawing, then its name.
+  TsubasaSettingSection* s = _sections[[r unsignedIntegerValue]];
+  NSString* symbol = [s.symbol stringByReplacingOccurrencesOfString:@".fill" withString:@""];
+  NSImageView* icon = TsubasaSymbolView(symbol, 15, NSFontWeightRegular, [NSColor colorWithWhite:1 alpha:0.82]);
   icon.translatesAutoresizingMaskIntoConstraints = NO;
-  [tile addSubview:icon];
   NSTextField* name = [NSTextField labelWithString:s.name];
-  name.font = TsubasaFont(13.5, NSFontWeightMedium);
-  name.textColor = [NSColor colorWithWhite:1 alpha:0.9];
+  name.font = TsubasaFont(14, NSFontWeightRegular);
+  name.textColor = [NSColor colorWithWhite:1 alpha:0.92];
   name.translatesAutoresizingMaskIntoConstraints = NO;
   cell.textField = name;
-  [cell addSubview:tile];
+  [cell addSubview:icon];
   [cell addSubview:name];
   [NSLayoutConstraint activateConstraints:@[
-    [tile.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:18],
-    [tile.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
-    [tile.widthAnchor constraintEqualToConstant:22],
-    [tile.heightAnchor constraintEqualToConstant:22],
-    [icon.centerXAnchor constraintEqualToAnchor:tile.centerXAnchor],
-    [icon.centerYAnchor constraintEqualToAnchor:tile.centerYAnchor],
-    [name.leadingAnchor constraintEqualToAnchor:tile.trailingAnchor constant:10],
+    [icon.centerXAnchor constraintEqualToAnchor:cell.leadingAnchor constant:32],
+    [icon.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+    [name.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:52],
     [name.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor constant:-14],
     [name.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
   ]];
@@ -1277,8 +1319,10 @@ static NSString* HostOrURL(NSString* url) {
 }
 - (void)tableViewSelectionDidChange:(NSNotification*)note {
   if (_selecting || _table.selectedRow < 0) return;
+  id r = _sideRows[static_cast<NSUInteger>(_table.selectedRow)];
+  if (![r isKindOfClass:NSNumber.class]) return;
   _search.stringValue = @"";
-  [self show:_table.selectedRow remember:YES];
+  [self show:[r integerValue] remember:YES];
 }
 
 - (void)select:(NSInteger)section {
@@ -1297,8 +1341,11 @@ static NSString* HostOrURL(NSString* url) {
   _selecting = YES;
   if (_search.stringValue.length) {
     [_table deselectAll:nil];
-  } else if (_table.selectedRow != _section) {
-    [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:static_cast<NSUInteger>(_section)] byExtendingSelection:NO];
+  } else {
+    const NSUInteger row = [_sideRows indexOfObject:@(_section)];
+    if (row != NSNotFound && _table.selectedRow != static_cast<NSInteger>(row)) {
+      [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
+    }
   }
   _selecting = NO;
   [self rebuild];
@@ -1481,7 +1528,7 @@ static NSString* HostOrURL(NSString* url) {
   [_actions removeAllObjects];
   [_split.view layoutSubtreeIfNeeded];
   const CGFloat W = _scroll.contentView.bounds.size.width, inner = W - 48;
-  __block CGFloat y = 4;
+  __block CGFloat y = 22;
   NSString* q = [_search.stringValue.lowercaseString stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
   TsubasaSettingsFlipped* page = _page;
   // A card: a faint lift off the page, round corners, a hairline edge.
@@ -1495,39 +1542,6 @@ static NSString* HostOrURL(NSString* url) {
     c.layer.borderWidth = 1;
     return c;
   };
-  void (^addTitle)(NSString*, CGFloat) = ^(NSString* text, CGFloat size) {
-    NSTextField* t = TsubasaLabel(text, TsubasaFont(size, NSFontWeightSemibold), NSColor.whiteColor);
-    t.frame = NSMakeRect(28, y, inner, size + 6);
-    [page addSubview:t];
-    y += size + 16;
-  };
-  // The section's header card: its tile, its name, a line about it.
-  void (^addHeader)(TsubasaSettingSection*) = ^(TsubasaSettingSection* s) {
-    NSView* c = card(y);
-    NSView* tile = [[NSView alloc] initWithFrame:NSMakeRect(14, 14, 44, 44)];
-    tile.wantsLayer = YES;
-    tile.layer.cornerRadius = 11;
-    tile.layer.cornerCurve = kCACornerCurveContinuous;
-    tile.layer.backgroundColor = s.colour.CGColor;
-    NSImageView* icon = TsubasaSymbolView(s.symbol, 20, NSFontWeightSemibold, NSColor.whiteColor);
-    icon.frame = tile.bounds;
-    [tile addSubview:icon];
-    NSTextField* name = TsubasaLabel(s.name, TsubasaFont(15, NSFontWeightSemibold), NSColor.whiteColor);
-    name.frame = NSMakeRect(72, 15, inner - 88, 20);
-    NSTextField* d = [NSTextField wrappingLabelWithString:s.detail ?: @""];
-    d.font = TsubasaFont(12.5, NSFontWeightRegular);
-    d.textColor = [NSColor colorWithWhite:1 alpha:0.55];
-    d.preferredMaxLayoutWidth = inner - 88;
-    const CGFloat dh = s.detail.length ? std::ceil(d.intrinsicContentSize.height) : 0;
-    d.frame = NSMakeRect(72, 37, inner - 88, dh);
-    for (NSView* v in @[ tile, name, d ]) [c addSubview:v];
-    const CGFloat h = std::max<CGFloat>(72, 37 + dh + 15);
-    c.frameSize = NSMakeSize(inner, h);
-    tile.frameOrigin = NSMakePoint(14, round((h - 44) / 2));
-    if (!dh) name.frameOrigin = NSMakePoint(72, round((h - 20) / 2));
-    [page addSubview:c];
-    y += h + 22;
-  };
   void (^addGroup)(NSString*, NSArray<TsubasaSettingRow*>*) = ^(NSString* groupTitle, NSArray<TsubasaSettingRow*>* rows) {
     if (groupTitle.length) {
       NSTextField* t = TsubasaLabel(groupTitle, TsubasaFont(13.5, NSFontWeightSemibold), [NSColor colorWithWhite:1 alpha:0.88]);
@@ -1539,7 +1553,20 @@ static NSString* HostOrURL(NSString* url) {
     CGFloat by = 0;
     for (NSUInteger i = 0; i < rows.count; ++i) {
       TsubasaSettingRow* r = rows[i];
-      const CGFloat h = r.detail.length ? kRowDetailH : kRowH;
+      NSView* control = r.control ? r.control() : nil;
+      const CGFloat cw = control ? control.frame.size.width : 0;
+      const CGFloat textW = inner - 32 - (cw ? cw + 20 : 0);
+      // The line about it wraps (it used to be cut short).
+      NSTextField* d = nil;
+      CGFloat dh = 0;
+      if (r.detail.length) {
+        d = [NSTextField wrappingLabelWithString:r.detail];
+        d.font = TsubasaFont(12.5, NSFontWeightRegular);
+        d.textColor = [NSColor colorWithWhite:1 alpha:0.5];
+        d.preferredMaxLayoutWidth = textW;
+        dh = std::ceil([d.cell cellSizeForBounds:NSMakeRect(0, 0, textW, CGFLOAT_MAX)].height);
+      }
+      const CGFloat h = d ? std::max<CGFloat>(kRowDetailH, 13 + 18 + 3 + dh + 13) : kRowH;
       if (i > 0) {
         NSBox* line = [[NSBox alloc] initWithFrame:NSMakeRect(16, by, inner - 32, 1)];
         line.boxType = NSBoxCustom;
@@ -1547,16 +1574,11 @@ static NSString* HostOrURL(NSString* url) {
         line.fillColor = LineColour();
         [box addSubview:line];
       }
-      NSView* control = r.control ? r.control() : nil;
-      const CGFloat cw = control ? control.frame.size.width : 0;
-      const CGFloat textW = inner - 32 - (cw ? cw + 16 : 0);
-      NSTextField* title = TsubasaLabel(r.title, TsubasaFont(13.5, NSFontWeightMedium), [NSColor colorWithWhite:1 alpha:0.92]);
-      title.frame = NSMakeRect(16, by + (r.detail.length ? 12 : (h - 17) / 2), textW, 17);
+      NSTextField* title = TsubasaLabel(r.title, TsubasaFont(14, NSFontWeightRegular), [NSColor colorWithWhite:1 alpha:0.94]);
+      title.frame = NSMakeRect(16, by + (d ? 13 : (h - 18) / 2), textW, 18);
       [box addSubview:title];
-      if (r.detail.length) {
-        NSTextField* d = TsubasaLabel(r.detail, TsubasaFont(12, NSFontWeightRegular), [NSColor colorWithWhite:1 alpha:0.5]);
-        d.frame = NSMakeRect(16, by + 31, textW, 16);
-        d.toolTip = r.detail;
+      if (d) {
+        d.frame = NSMakeRect(16, by + 13 + 18 + 3, textW, dh);
         [box addSubview:d];
       }
       if (control) {
@@ -1570,7 +1592,8 @@ static NSString* HostOrURL(NSString* url) {
     y += by + 26;
   };
   if (q.length) {
-    addTitle([NSString stringWithFormat:@"Results for “%@”", _search.stringValue], 20);
+    _headTitle.stringValue = [NSString stringWithFormat:@"Results for “%@”", _search.stringValue];
+    _headDetail.stringValue = @"Settings from every section that match.";
     BOOL any = NO;
     for (TsubasaSettingSection* s in _sections) {
       for (TsubasaSettingGroup* g in s.groups()) {
@@ -1592,7 +1615,8 @@ static NSString* HostOrURL(NSString* url) {
     }
   } else {
     TsubasaSettingSection* s = _sections[_section];
-    addHeader(s);
+    _headTitle.stringValue = s.name;
+    _headDetail.stringValue = s.detail ?: @"";
     for (TsubasaSettingGroup* g in s.groups()) addGroup(g.title, g.rows);
   }
   _page.frame = NSMakeRect(0, 0, W, std::max<CGFloat>(y + 20, _scroll.contentSize.height));
