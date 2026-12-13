@@ -95,6 +95,9 @@ are best run in a terminal window of their own.
   Apple notarize it, and makes `$TSUBASA_WORK/chromium/releases/<tag>/`: `Tsubasa.dmg` for
   downloads, plus Sparkle's zip and `appcast.xml`, signed with the EdDSA key "tsubasa" in the
   login keychain. `release.sh publish <tag>` uploads them as a GitHub release, marked latest.
+- **The changelog.** Add the release's notes to the website's `changelog.html` (the
+  tsubasa-site repo) and deploy it: after updating, Tsubasa's bar shows **What's New** for a
+  week, and it opens that page.
 - **Updates.** Installed copies read
   `https://github.com/aa-adibashraf/tsubasa/releases/latest/download/appcast.xml` (package.sh puts
   the address in the app; `TSUBASA_FEED` changes it), so the newest release is always the update.

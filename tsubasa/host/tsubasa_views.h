@@ -425,6 +425,11 @@ void TsubasaCheckForUpdates(void);
 // installing it now: Tsubasa quits, updates and opens again with its pages.
 NSString* TsubasaUpdateReady(void);
 void TsubasaRestartToUpdate(void);
+// The changelog on the site. Whether Tsubasa was updated lately (a week, until What's New is
+// clicked: the bar shows it where Update goes), and that click.
+NSString* TsubasaChangelogURL(void);
+BOOL TsubasaWhatsNew(void);
+void TsubasaDismissWhatsNew(void);
 
 // Search from anywhere (tsubasa_anywhere.mm): the person's shortcut opens ⌘T over any app.
 // TsubasaStartAnywhere registers it (again when Settings changes it); `fired` runs on the main

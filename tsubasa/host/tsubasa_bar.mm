@@ -795,13 +795,22 @@ NSMenu* TsubasaBarItemsMenu(void) {
   _layoutButton.action = ^(TsubasaControl* c) {
     [weak togglePopover:3 anchor:c];
   };
-  // Update: only while a downloaded update waits for Tsubasa to quit (tsubasa_updates.mm).
+  // Update: only while a downloaded update waits for Tsubasa to quit (tsubasa_updates.mm). After an
+  // update, What's New in its place: the changelog, as a page beside the one in front.
   _updateButton = [[TsubasaControl alloc] initWithFrame:NSZeroRect];
   _updateButton.cornerRadius = kItemR;
   [_updateButton addSubview:TsubasaSymbolView(@"arrow.down.circle.fill", 12 * _ui, NSFontWeightMedium, NSColor.labelColor)];
   [_updateButton addSubview:TsubasaLabel(@"Update", TsubasaFont(12 * _ui, NSFontWeightMedium), NSColor.labelColor)];
   _updateButton.action = ^(TsubasaControl* c) {
     NSString* version = TsubasaUpdateReady();
+    if (!version) {
+      TsubasaBar* me = weak;
+      if (!me) return;
+      tsubasa_core_open(me->_host.core, TsubasaChangelogURL().UTF8String);
+      [me->_host wake];
+      TsubasaDismissWhatsNew();
+      return;
+    }
     NSMenu* menu = [[NSMenu alloc] initWithTitle:@""];
     NSMenuItem* head = [[NSMenuItem alloc]
         initWithTitle:version.length ? [NSString stringWithFormat:@"Tsubasa %@ is ready", version] : @"A new Tsubasa is ready"
@@ -818,7 +827,6 @@ NSMenu* TsubasaBarItemsMenu(void) {
     [menu addItem:later];
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, -4) inView:c];
   };
-  _updateButton.toolTip = @"An update is ready: your pages come back after the restart";
   [_right addObjectsFromArray:@[ _updateButton, extensions, downloads, _memoryButton, _searchButton, _layoutButton ]];
   extensions.info = @"extensions";
   downloads.info = @"downloads";
@@ -911,7 +919,7 @@ NSMenu* TsubasaBarItemsMenu(void) {
                                                            static_cast<unsigned long>(_right.count)];
   for (NSDictionary* d in _host.downloads) [key appendFormat:@"|%@:%@:%@", d[@"id"], d[@"state"], d[@"progress"]];
   for (NSDictionary* e in _host.extensions) [key appendFormat:@"|%@:%@", e[@"id"], e[@"pinned"]];
-  [key appendFormat:@"|update:%@", TsubasaUpdateReady()];
+  [key appendFormat:@"|update:%@:%d", TsubasaUpdateReady(), TsubasaWhatsNew()];
   [key appendFormat:@"|shows:%@", [[NSUserDefaults.standardUserDefaults arrayForKey:@"TsubasaBarHidden"] componentsJoinedByString:@","]];
   // The chat's agent (its capsule), else one run elsewhere while it works.
   NSDictionary* chat = TsubasaAgentChatCapsule();
@@ -1021,11 +1029,16 @@ NSMenu* TsubasaBarItemsMenu(void) {
     _searchButton.toolTip = @"Search (⌘T)";
   }
   // Update: a bright green arrow (like the agent's own colours, the same in every theme), the word in
-  // the bar's ink, on a tint of the green.
+  // the bar's ink, on a tint of the green. What's New: sparkles, in the same green.
   {
     NSColor* green = [NSColor colorWithSRGBRed:0.3 green:0.9 blue:0.55 alpha:1];
     NSImageView* arrow = _updateButton.subviews[0];
     NSTextField* word = static_cast<NSTextField*>(_updateButton.subviews[1]);
+    const BOOL ready = TsubasaUpdateReady() != nil;
+    arrow.image = TsubasaSymbol(ready ? @"arrow.down.circle.fill" : @"sparkles", 12 * _ui, NSFontWeightMedium);
+    word.stringValue = ready ? @"Update" : @"What's New";
+    _updateButton.toolTip = ready ? @"An update is ready: your pages come back after the restart"
+                                  : @"Tsubasa was updated: see what changed";
     arrow.contentTintColor = green;
     word.textColor = ink;
     arrow.frame = NSMakeRect(round(8 * _ui), 0, round(16 * _ui), kItem);
@@ -1035,12 +1048,12 @@ NSMenu* TsubasaBarItemsMenu(void) {
     _updateButton.fill = [green colorWithAlphaComponent:0.2];
   }
   // What the person chose to show. Downloads shows itself while something downloads; Update only
-  // while one waits.
+  // while one waits (or What's New, after one).
   BOOL downloading = NO;
   for (NSDictionary* d in _host.downloads) downloading |= [d[@"state"] intValue] == 0;
   for (TsubasaControl* c in _right) {
     NSString* item = c.info;
-    const BOOL shows = c == _updateButton ? TsubasaUpdateReady() != nil
+    const BOOL shows = c == _updateButton ? TsubasaUpdateReady() != nil || TsubasaWhatsNew()
                                           : !item || TsubasaBarShows(item) || (c == _downloadsButton && downloading);
     if (c.hidden == shows) c.hidden = !shows;
   }

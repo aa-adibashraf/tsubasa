@@ -462,6 +462,11 @@ int main(int argc, const char** argv) {
         fprintf(stderr, "test_host: %s\n", error.UTF8String);
         return 1;
       }
+      // TSUBASA_WHATS_NEW=1: the bar as after an update (What's New where Update goes).
+      if (getenv("TSUBASA_WHATS_NEW")) {
+        auto start = reinterpret_cast<void (*)()>(dlsym(dlopen(dylib.fileSystemRepresentation, RTLD_NOW | RTLD_NOLOAD), "_Z19TsubasaStartUpdatesv"));
+        if (start) start();
+      }
       TestDelegate* delegate = [[TestDelegate alloc] init];
       delegate.tsubasa = tsubasa;
       delegate.views = [NSMutableDictionary dictionary];
