@@ -186,6 +186,8 @@ pub struct TsubasaCore {
     panel: Arena,
     /// The site ⌘T is searching (its own arena: the panel's is refilled with each read of the rows).
     searching: Arena,
+    /// The panel's completion (`tsubasa_core_panel_completion`).
+    completion: Arena,
     cmd: Arena,
     rules: Arena,
     site: Arena,
@@ -228,7 +230,7 @@ fn domain(url: &str) -> &str {
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_core_new(width: f32, height: f32, scale: f32) -> *mut TsubasaCore {
     let r = Tsubasa::browser((width, height), scale);
-    Box::into_raw(Box::new(TsubasaCore { r, store: None, pages: Arena::default(), folds: Arena::default(), spaces: Arena::default(), panel: Arena::default(), searching: Arena::default(), cmd: Arena::default(), rules: Arena::default(), site: Arena::default(), pins: Arena::default(), clean: Arena::default(), shield_off: CString::default() }))
+    Box::into_raw(Box::new(TsubasaCore { r, store: None, pages: Arena::default(), folds: Arena::default(), spaces: Arena::default(), panel: Arena::default(), searching: Arena::default(), completion: Arena::default(), cmd: Arena::default(), rules: Arena::default(), site: Arena::default(), pins: Arena::default(), clean: Arena::default(), shield_off: CString::default() }))
 }
 
 #[unsafe(no_mangle)]
@@ -1040,6 +1042,25 @@ pub extern "C" fn tsubasa_core_panel_site(p: *mut TsubasaCore) -> *const c_char 
         }
         None => std::ptr::null(),
     }
+}
+
+/// The rest of the selected result's address after what was typed (shown after the text), or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_panel_completion(p: *mut TsubasaCore) -> *const c_char {
+    let Some(c) = core(p) else { return std::ptr::null() };
+    match c.r.panel_completion() {
+        Some(rest) => {
+            c.completion.0.clear();
+            c.completion.put(&rest)
+        }
+        None => std::ptr::null(),
+    }
+}
+
+/// Takes the completion (→ at the end of the field); 1 if there was one.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_panel_complete(p: *mut TsubasaCore) -> u32 {
+    core(p).map_or(0, |c| c.r.panel_complete() as u32)
 }
 
 /// Stops searching a site (⌫ in the empty field); 1 if it was.

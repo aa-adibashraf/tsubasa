@@ -1335,6 +1335,31 @@ impl Tsubasa {
         }
     }
 
+    /// The rest of the selected result's address, when it starts with what was typed: the field shows
+    /// it after the text, and Tab or → takes it (`panel_complete`).
+    pub fn panel_completion(&self) -> Option<String> {
+        if !self.panel.open || self.panel.site.is_some() {
+            return None;
+        }
+        let item = self.panel_results().into_iter().flat_map(|g| g.items).nth(self.panel.sel)?;
+        let url = match &item {
+            Item::Page { space, id } => self.m.spaces.get(*space)?.page(*id)?.url.clone(),
+            Item::SiteHint(site) => site.host.clone(),
+            Item::Suggest(i) if self.panel.suggestions.get(*i).is_some_and(|s| s.search) => return None,
+            Item::Url(_) => return None,
+            other => self.item_url(other)?,
+        };
+        panel::completion(&self.panel.query, &url)
+    }
+
+    /// Takes the completion: the field holds the whole address. False if there was none.
+    pub fn panel_complete(&mut self) -> bool {
+        let Some(rest) = self.panel_completion() else { return false };
+        let q = format!("{}{rest}", self.panel.query);
+        self.set_query(&q);
+        true
+    }
+
     /// Chooses a result. `new_page` (⌘↵): typed text opens as a new tab even from ⌘L; from
     /// anywhere, in the other of the mini window and the browser.
     pub fn choose(&mut self, item: Item, new_page: bool) {
@@ -1490,6 +1515,8 @@ impl Tsubasa {
                 }
             }
             Key::Up if n > 0 => self.panel.sel = (self.panel.sel + n - 1) % n,
+            // Tab takes the completion (a site's row keeps Tab for searching it).
+            Key::Tab if !m.shift && !matches!(self.panel_results().into_iter().flat_map(|g| g.items).nth(self.panel.sel), Some(Item::SiteHint(_))) && self.panel_complete() => {}
             Key::Tab if self.panel.site.is_none() && !m.shift && panel::site_for(&self.panel.query).is_some() => {
                 if let Some(site) = panel::site_for(&self.panel.query) {
                     self.enter_site(site);
@@ -1787,6 +1814,21 @@ mod tests {
         r.set_query("hello there");
         assert!(r.key(&Key::Tab, Mods::default()));
         assert!(r.panel.site.is_none());
+    }
+
+    #[test]
+    fn tab_completes_the_selected_address() {
+        let mut r = tsubasa_with_tabs(1);
+        r.open_panel(false);
+        r.set_query("tsub");
+        r.suggest("tsub", vec![panel::Suggestion::page("What's New", "https://tsubasa.download/changelog")]);
+        assert_eq!(r.panel_completion().as_deref(), Some("asa.download/changelog"));
+        assert!(r.key(&Key::Tab, Mods::default()));
+        assert_eq!(r.panel.query, "tsubasa.download/changelog");
+        // Nothing more to add: Tab is the scope's again.
+        assert_eq!(r.panel_completion(), None);
+        assert!(r.key(&Key::Tab, Mods::default()));
+        assert_eq!(r.panel.query, "tsubasa.download/changelog");
     }
 
     #[test]

@@ -465,6 +465,10 @@ void tsubasa_core_panel_info(TsubasaCore*, TsubasaPanelInfo* out);
 uint32_t tsubasa_core_panel_rows(TsubasaCore*, TsubasaPanelRow* out, uint32_t capacity);
 // Searching one site (Tab on its name in ⌘T): its name (null: not), and leaving it (1 if it was).
 const char* tsubasa_core_panel_site(TsubasaCore*);
+// The rest of the selected result's address after what was typed (the field shows it after the
+// text), or null; and taking it (→ at the end of the field), 1 if there was one. Tab takes it too.
+const char* tsubasa_core_panel_completion(TsubasaCore*);
+uint32_t tsubasa_core_panel_complete(TsubasaCore*);
 uint32_t tsubasa_core_panel_leave_site(TsubasaCore*);
 void tsubasa_core_panel_set_query(TsubasaCore*, const char* text);
 void tsubasa_core_panel_select(TsubasaCore*, uint32_t row);
