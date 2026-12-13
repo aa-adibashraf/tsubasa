@@ -29,3 +29,4 @@ tsubasa/discard-storage.patch
 tsubasa/passkeys.patch
 tsubasa/apple-signin.patch
 tsubasa/search-engines.patch
+tsubasa/auth-session.patch

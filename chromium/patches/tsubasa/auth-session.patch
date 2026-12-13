@@ -1,0 +1,222 @@
+Index: src/chrome/browser/mac/auth_session_request.mm
+===================================================================
+--- src.orig/chrome/browser/mac/auth_session_request.mm
++++ src/chrome/browser/mac/auth_session_request.mm
+@@ -8,6 +8,7 @@
+ #import <Foundation/Foundation.h>
+ 
+ #include <memory>
++#include <set>
+ #include <string>
+ 
+ #include "base/memory/weak_ptr.h"
+@@ -15,6 +16,7 @@
+ #include "base/strings/sys_string_conversions.h"
+ #include "chrome/browser/prefs/incognito_mode_prefs.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/tsubasa/extension_window_hook.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+@@ -28,6 +30,7 @@
+ #include "content/public/browser/web_contents.h"
+ #include "net/base/apple/url_conversions.h"
+ #include "ui/base/base_window.h"
++#include "url/url_constants.h"
+ #include "ui/base/page_transition_types.h"
+ #include "url/url_canon.h"
+ 
+@@ -147,9 +150,35 @@ void AuthSessionRequest::StartNewAuthSes
+     matching_scheme = canonical_scheme.value();
+   }
+ 
+-  // Create a Browser with an empty tab.
++  // Tsubasa: the sign-in page opens in Peek, in Tsubasa's window (a plain Chromium popup window
++  // beside Tsubasa's never showed: the app waited for a sign-in nobody could see). Peek shows the
++  // page's address, read-only, as the popup would, and closes when the sign-in hands its result
++  // back. The profile's own storage, not a private one: macOS's documentation leaves an ephemeral
++  // session to the browser (see CreateBrowser), and the person is often signed in there already.
+   BrowserWindowInterface* browser = nil;
+-  if (!error_string) {
++  content::WebContents* contents = nullptr;
++  if (!error_string && profile && tsubasa::g_extension_window_hook && tsubasa::g_peek_contents_hook) {
++    if (BrowserWindowInterface* tsubasa_window = tsubasa::g_extension_window_hook(profile)) {
++      TabStripModel* model = tsubasa_window->GetTabStripModel();
++      std::set<content::WebContents*> before;
++      for (int i = 0; i < model->count(); ++i) {
++        before.insert(model->GetWebContentsAt(i));
++      }
++      chrome::AddTabAt(tsubasa_window, GURL(url::kAboutBlankURL), -1, /*foreground=*/true);
++      for (int i = 0; i < model->count() && !contents; ++i) {
++        if (!before.contains(model->GetWebContentsAt(i))) {
++          contents = model->GetWebContentsAt(i);
++        }
++      }
++      if (contents) {
++        browser = tsubasa_window;
++        tsubasa::g_peek_contents_hook(contents);
++      }
++    }
++  }
++
++  // Create a Browser with an empty tab.
++  if (!error_string && !browser) {
+     browser = CreateBrowser(request, profile);
+     if (!browser) {
+       error_string = @"Failed to create a WebContents to present the "
+@@ -175,8 +204,9 @@ void AuthSessionRequest::StartNewAuthSes
+ 
+   // Then create the auth session that owns that browser and will intercept
+   // navigation requests.
+-  content::WebContents* contents =
+-      browser->GetTabStripModel()->GetActiveWebContents();
++  if (!contents) {
++    contents = browser->GetTabStripModel()->GetActiveWebContents();
++  }
+   AuthSessionRequest::CreateForWebContents(contents, browser, request,
+                                            matching_scheme);
+ 
+@@ -334,7 +364,12 @@ void AuthSessionRequest::DestroyWebConte
+   // has no tabs left. Close the tab this way (as opposed to, say,
+   // TabStripModel::CloseWebContentsAt) so that the web page will no longer be
+   // able to show any dialogs, particularly a `beforeunload` one.
+-  browser_->GetTabStripModel()->DetachAndDeleteWebContentsAt(0);
++  // Tsubasa: the tab can be one of many (Peek, in Tsubasa's window): its own index.
++  TabStripModel* model = browser_->GetTabStripModel();
++  const int index = model->GetIndexOfWebContents(web_contents());
++  if (index != TabStripModel::kNoTab) {
++    model->DetachAndDeleteWebContentsAt(index);
++  }
+   // The destruction of the WebContents triggers a call to
+   // WebContentsDestroyed() below.
+ }
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -4,6 +4,7 @@
+ #include "chrome/browser/tsubasa/page_host.h"
+ 
+ #import <AppKit/AppKit.h>
++#import <AuthenticationServices/AuthenticationServices.h>
+ 
+ #include <dlfcn.h>
+ #include <servers/bootstrap.h>
+@@ -408,6 +409,41 @@ API_AVAILABLE(macos(14.0))
+ }
+ @end
+ 
++// A stand-in for macOS's sign-in request (ASWebAuthenticationSessionRequest), as Chromium's own
++// auth_session_request_browsertest makes one: TSUBASA_TEST_AUTH_SESSION=<url> hands one to the
++// browser after launch, its callback the scheme "tsubasatest", and says on stderr how it ended.
++@interface TsubasaTestAuthCallback : NSObject
++- (BOOL)matchesURL:(NSURL*)url;
++@end
++@implementation TsubasaTestAuthCallback
++- (BOOL)matchesURL:(NSURL*)url {
++  return [url.scheme caseInsensitiveCompare:@"tsubasatest"] == NSOrderedSame;
++}
++@end
++
++@interface TsubasaTestAuthRequest : NSObject
++@property(strong) NSUUID* UUID;
++@property(strong) NSURL* URL;
++@property(strong) TsubasaTestAuthCallback* callback;
++@end
++@implementation TsubasaTestAuthRequest
++- (NSString*)callbackURLScheme {
++  return @"tsubasatest";
++}
++- (BOOL)shouldUseEphemeralSession {
++  return NO;
++}
++- (NSDictionary*)additionalHeaderFields {
++  return nil;
++}
++- (void)completeWithCallbackURL:(NSURL*)url {
++  fprintf(stderr, "tsubasa: test sign-in completed: %s\n", url.absoluteString.UTF8String);
++}
++- (void)cancelWithError:(NSError*)error {
++  fprintf(stderr, "tsubasa: test sign-in cancelled: %s\n", error.description.UTF8String);
++}
++@end
++
+ namespace tsubasa {
+ 
+ namespace {
+@@ -972,6 +1008,22 @@ void PushTab(TsubasaWindowController* co
+ 
+ // The browser whose tabs are Tsubasa's pages, and the Tsubasa view over its window.
+ // ⇧-clicked links (and extension popups) waiting for their tab: Peek.
++static void StartTestAuthSession() {
++  const char* url = getenv("TSUBASA_TEST_AUTH_SESSION");
++  if (!url || !*url) {
++    return;
++  }
++  TsubasaTestAuthRequest* request = [[TsubasaTestAuthRequest alloc] init];
++  request.UUID = [NSUUID UUID];
++  request.URL = [NSURL URLWithString:@(url)];
++  request.callback = [[TsubasaTestAuthCallback alloc] init];
++  id<ASWebAuthenticationSessionWebBrowserSessionHandling> handler =
++      ASWebAuthenticationSessionWebBrowserSessionManager.sharedManager.sessionHandler;
++  fprintf(stderr, "tsubasa: test sign-in started (handler %d)\n", handler != nil);
++  id fake = request;
++  [handler beginHandlingWebAuthenticationSessionRequest:fake];
++}
++
+ static std::vector<GURL>& PeekPending() {
+   static base::NoDestructor<std::vector<GURL>> urls;
+   return *urls;
+@@ -2892,6 +2944,11 @@ void PageHost::StartBrowserStrip() {
+       }
+     };
+     // Links from other apps (Tsubasa as the default browser): the mini window.
++    // A test: macOS's sign-in, handed to the browser (TSUBASA_TEST_AUTH_SESSION; above).
++    if (getenv("TSUBASA_TEST_AUTH_SESSION")) {
++      base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE, base::BindOnce([] { StartTestAuthSession(); }),
++                                                                      base::Seconds(8));
++    }
+     tsubasa::g_external_urls_hook = [](const std::vector<GURL>& urls) -> bool {
+       if (!g_page_host || !g_page_host->ui_) {
+         return false;
+@@ -3267,6 +3324,14 @@ void PageHost::StartBrowserStrip() {
+       return tsubasa_window->GetProfile() == profile ? tsubasa_window : nullptr;
+     };
+     tsubasa::g_peek_next_hook = [](const GURL& url) { PeekPending().push_back(url); };
++    tsubasa::g_peek_contents_hook = [](content::WebContents* contents) {
++      if (!g_page_host || !g_page_host->ui_ || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->Owns(contents)) {
++        return;
++      }
++      if (@available(macOS 14, *)) {
++        [g_page_host->ui_->controller peekTab:IdOf(contents)];
++      }
++    };
+     tsubasa::g_devtools_owns_hook = [](content::WebContents* inspected) -> bool {
+       return g_page_host && g_page_host->browser_strip_ && g_page_host->browser_strip_->Owns(inspected);
+     };
+Index: src/chrome/browser/tsubasa/extension_window_hook.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/extension_window_hook.h
++++ src/chrome/browser/tsubasa/extension_window_hook.h
+@@ -12,6 +12,9 @@
+ class BrowserWindowInterface;
+ class GURL;
+ class Profile;
++namespace content {
++class WebContents;
++}
+ 
+ namespace tsubasa {
+ 
+@@ -24,6 +27,11 @@ inline ExtensionWindowHook g_extension_w
+ using PeekNextHook = void (*)(const GURL& url);
+ inline PeekNextHook g_peek_next_hook = nullptr;
+ 
++// A page in Tsubasa's window already goes to Peek (macOS's sign-in for an app,
++// mac/auth_session_request.mm: its tab comes in blank, so not by its address).
++using PeekContentsHook = void (*)(content::WebContents* contents);
++inline PeekContentsHook g_peek_contents_hook = nullptr;
++
+ }  // namespace tsubasa
+ 
+ #endif  // CHROME_BROWSER_TSUBASA_EXTENSION_WINDOW_HOOK_H_
