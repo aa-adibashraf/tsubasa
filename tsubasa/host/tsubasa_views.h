@@ -338,6 +338,9 @@ NSMenu* TsubasaBarItemsMenu(void);
 - (instancetype)initWithRoot:(NSView*)root host:(id<TsubasaViewsHost>)host;
 @property(readonly) BOOL shown;
 @property(readonly) NSTextField* field;
+// → at the end of the field: takes the completion shown after the text (the selected result's
+// address). NO if there was none, and → moves the caret as usual.
+- (BOOL)takeCompletion;
 // Where it shows: Tsubasa's window, or (anywhere) a window of its own over another app, without
 // the window's blur and dimming. While hidden.
 @property(readonly, weak) NSView* root;

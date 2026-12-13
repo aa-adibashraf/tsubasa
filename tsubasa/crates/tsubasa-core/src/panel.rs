@@ -416,6 +416,56 @@ pub fn fuzzy(text: &str, q: &str) -> f32 {
     if want.peek().is_none() { 40.0 - t.len() as f32 * 0.1 } else { -1.0 }
 }
 
+/// What the field would complete to as you type (as other browsers do): the rest of `url`, when
+/// its address (without `https://` and `www.`, unless they were typed) starts with what was typed.
+/// None when it doesn't, or when there's nothing more to add.
+pub fn completion(typed: &str, url: &str) -> Option<String> {
+    if typed.is_empty() || typed.contains(char::is_whitespace) {
+        return None;
+    }
+    let t = typed.to_lowercase();
+    let mut a = url.trim();
+    if !t.starts_with("http") {
+        a = a.split_once("://").map_or(a, |(_, rest)| rest);
+        if !t.starts_with("www.") {
+            a = a.strip_prefix("www.").unwrap_or(a);
+        }
+    }
+    let a = a.trim_end_matches('/');
+    let head = a.get(..typed.len())?;
+    (a.len() > typed.len() && head.to_lowercase() == t).then(|| a[typed.len()..].to_string())
+}
+
+/// Words other browsers use for the same thing, for finding commands ("close tab": Close page).
+fn command_words(q: &str) -> String {
+    q.split(' ').map(|w| if w == "tab" || w == "tabs" { "page" } else { w }).collect::<Vec<_>>().join(" ")
+}
+
+/// How well a command answers what was typed: 3 its name exactly, 2 its name starts with it, 1 a
+/// word of its name does; 0 not well enough to stand out (`fuzzy` still finds it in Commands).
+fn command_strength(name: &str, q: &str) -> u8 {
+    let n = name.to_lowercase().replace('…', "");
+    let q = command_words(q.trim());
+    if q.chars().count() < 2 {
+        return 0;
+    }
+    if n == q || n == format!("{q} page") {
+        return 3;
+    }
+    if q.chars().count() >= 3 && n.starts_with(&q) {
+        return 2;
+    }
+    if q.chars().count() >= 3 && n.split(' ').any(|w| w.starts_with(&q)) {
+        return 1;
+    }
+    0
+}
+
+/// The command that answers best, with its strength (`command_strength`).
+fn command_hit(q: &str) -> Option<(u8, usize)> {
+    COMMANDS.iter().enumerate().map(|(i, c)| (command_strength(c.name, q), i)).filter(|x| x.0 > 0).max_by_key(|x| (x.0, std::cmp::Reverse(x.1)))
+}
+
 pub fn looks_like_url(q: &str) -> bool {
     let q = q.trim();
     if q.is_empty() || q.contains(char::is_whitespace) {
@@ -531,7 +581,8 @@ pub fn results(m: &Model, p: &Panel) -> Vec<Group> {
         v.into_iter().take(limit).map(|x| x.1).collect()
     };
     let cmd_items = |q: &str, limit: usize| -> Vec<Item> {
-        let mut v: Vec<(f32, usize)> = COMMANDS.iter().enumerate().filter_map(|(i, c)| { let s = fuzzy(c.name, q); (s >= 0.0).then_some((s, i)) }).collect();
+        let alt = command_words(q);
+        let mut v: Vec<(f32, usize)> = COMMANDS.iter().enumerate().filter_map(|(i, c)| { let s = fuzzy(c.name, q).max(fuzzy(c.name, &alt)); (s >= 0.0).then_some((s, i)) }).collect();
         if !q.is_empty() {
             v.sort_by(|a, b| b.0.total_cmp(&a.0));
         }
@@ -587,7 +638,7 @@ pub fn results(m: &Model, p: &Panel) -> Vec<Group> {
             out.push(Group { label: "This page".into(), items: cmds.iter().filter_map(|c| COMMANDS.iter().position(|x| x.cmd == *c)).map(Item::Cmd).collect() });
             return out;
         }
-        let top = if looks_like_url(raw) { None } else { top_hit(m, p, &q) };
+        let top = if looks_like_url(raw) { None } else { top_hit(m, p, &q).map(|h| h.1) };
         let mut go = Vec::new();
         if looks_like_url(raw) {
             go.push(Item::Url(raw.into()));
@@ -649,7 +700,14 @@ pub fn results(m: &Model, p: &Panel) -> Vec<Group> {
     }
     // Nothing above: the best answer (a site by its name, an open page, a pinned site, a page from
     // history) before the rest, so ↵ goes there.
-    let best = if top.is_empty() && scope == Scope::All { top_hit(m, p, &q) } else { None };
+    let hit = if top.is_empty() && scope == Scope::All { top_hit(m, p, &q) } else { None };
+    // A command by its name ("settings", "downloads", "close tab") comes first too: before a page,
+    // unless a site's own name starts with what was typed; its name exactly, before anything.
+    let cmd = if top.is_empty() && scope == Scope::All { command_hit(&q) } else { None };
+    let best = match (cmd, hit) {
+        (Some((st, i)), hit) if st == 3 || (st == 2 && hit.as_ref().is_none_or(|h| h.0 < 3)) => Some(Item::Cmd(i)),
+        (_, hit) => hit.map(|h| h.1),
+    };
     top.extend(best.clone());
     if !top.is_empty() {
         out.push(Group { label: "Top hit".into(), items: top });
@@ -657,6 +715,14 @@ pub fn results(m: &Model, p: &Panel) -> Vec<Group> {
     if let Some(site) = site_for(raw) {
         if !matches!(&best, Some(Item::SiteHint(_))) {
             out.push(Group { label: "Sites".into(), items: vec![Item::SiteHint(site)] });
+        }
+    }
+    // Commands whose names match well, right under the top hit (otherwise near the end).
+    let cmds_first = scope == Scope::All && cmd.is_some();
+    if cmds_first {
+        let c = cmd_items(&q, 4);
+        if !c.is_empty() {
+            out.push(Group { label: "Commands".into(), items: c });
         }
     }
     if matches!(scope, Scope::All | Scope::Pages) {
@@ -685,7 +751,7 @@ pub fn results(m: &Model, p: &Panel) -> Vec<Group> {
             }
         }
     }
-    if scope == Scope::All {
+    if scope == Scope::All && !cmds_first {
         let c = cmd_items(&q, 4);
         if !c.is_empty() {
             out.push(Group { label: "Commands".into(), items: c });
@@ -703,9 +769,9 @@ pub fn results(m: &Model, p: &Panel) -> Vec<Group> {
 
 /// The best answer to come first: a known site named exactly, else the page (open, pinned, from
 /// history) that answers best (`strength`), open pages before pinned sites before history.
-fn top_hit(m: &Model, p: &Panel, q: &str) -> Option<Item> {
+fn top_hit(m: &Model, p: &Panel, q: &str) -> Option<(u8, Item)> {
     if names_site(q) {
-        return site_for(q).map(Item::SiteHint);
+        return site_for(q).map(|s| (3, Item::SiteHint(s)));
     }
     let mut best: Option<(u8, u8, Item)> = None;
     let mut consider = |st: u8, kind: u8, it: Item| {
@@ -733,7 +799,7 @@ fn top_hit(m: &Model, p: &Panel, q: &str) -> Option<Item> {
     if let Some(site) = site_for(q).filter(|s| s.template.is_some()) {
         consider(1, 0, Item::SiteHint(site));
     }
-    best.map(|b| b.2)
+    best.map(|b| (b.0, b.2))
 }
 
 /// The groups without the top hit a second time further down (and without groups left empty).
@@ -825,6 +891,39 @@ mod tests {
         // Typed on: the old answers no longer count.
         p.query = "rusty".into();
         assert!(!results(&m, &p).iter().flat_map(|g| &g.items).any(|it| matches!(it, Item::Suggest(_))));
+    }
+
+    #[test]
+    fn the_address_completes_what_was_typed() {
+        assert_eq!(completion("git", "https://github.com/").as_deref(), Some("hub.com"));
+        assert_eq!(completion("GitH", "https://www.github.com/aa/tsubasa").as_deref(), Some("ub.com/aa/tsubasa"));
+        assert_eq!(completion("www.git", "https://www.github.com/").as_deref(), Some("hub.com"));
+        assert_eq!(completion("https://gi", "https://github.com/").as_deref(), Some("thub.com"));
+        assert_eq!(completion("github.com", "https://github.com/"), None);
+        assert_eq!(completion("hub", "https://github.com/"), None);
+        assert_eq!(completion("git hub", "https://github.com/"), None);
+    }
+
+    #[test]
+    fn commands_come_up_by_name() {
+        let m = sample::model((1440.0, 900.0));
+        let mut p = Panel::default();
+        p.open(None);
+        let first = |p: &mut Panel, q: &str| {
+            p.query = q.into();
+            results(&m, p)[0].items[0].clone()
+        };
+        let cmd = |c: Cmd| Item::Cmd(COMMANDS.iter().position(|x| x.cmd == c).unwrap());
+        assert_eq!(first(&mut p, "settings"), cmd(Cmd::Settings));
+        assert_eq!(first(&mut p, "downl"), cmd(Cmd::Downloads));
+        assert_eq!(first(&mut p, "close tab"), cmd(Cmd::ClosePage));
+        assert_eq!(first(&mut p, "new tab"), cmd(Cmd::NewPage));
+        // A word of its name: Commands right under the top hit, not after history and search.
+        p.query = "watches".into();
+        let g = results(&m, &p);
+        assert!(g.iter().take(2).any(|g| g.label == "Commands" || g.items.contains(&cmd(Cmd::PageWatches))));
+        // A site by its name still comes first.
+        assert!(matches!(first(&mut p, "github"), Item::SiteHint(_)));
     }
 
     #[test]

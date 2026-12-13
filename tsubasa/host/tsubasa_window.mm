@@ -3472,6 +3472,11 @@ static NSString* TsubasaClipboardText(void) {
   if (panel) {
     // Typing, Backspace and ←→ edit the field.
     if (key == kKeyText && !(mods & (2 | 8))) return NO;
+    // → at the end of the field takes the completion shown after the text.
+    if (key == kKeyRight && !mods && [_panel takeCompletion]) {
+      [self wake];
+      return YES;
+    }
     if (key == kKeyLeft || key == kKeyRight) return NO;
     // ⌫ in an empty field while searching a site: back to all of ⌘T.
     if (key == kKeyBackspace && !mods && _panel.field.stringValue.length == 0 && tsubasa_core_panel_leave_site(_core)) {

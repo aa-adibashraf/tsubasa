@@ -395,6 +395,7 @@ int main(int argc, const char** argv) {
       NSString* snap = nil;
       BOOL folderTest = NO, peekTest = NO, spacesPopTest = NO, unreadTest = NO, pinAwayTest = NO;
       BOOL anywhereTest = NO, settingsTest = NO, manyTabsTest = NO, tabWidthTest = NO, fullscreenTest = NO;
+      BOOL completeTest = NO;
       BOOL onMain = NO, script = NO, clicks = NO, typing = NO, m5 = NO, sleeps = NO, spaces = NO, themes = NO, panelKeys = NO, segments = NO, overviewSpaces = NO, historyTest = NO, moveTest = NO, findTest = NO, downloadTest = NO, mediaTest = NO, passwordsTest = NO, popupTest = NO, linkTest = NO, pickerTest = NO, renameTest = NO, loginsTest = NO, devTest = NO, closeTest = NO, edgeTest = NO, themeType = NO, deleteSpace = NO, pickFolders = NO, copyLink = NO, appIcons = NO, miniKeys = NO;
       for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--snap") && i + 1 < argc) snap = @(argv[++i]);
@@ -417,6 +418,7 @@ int main(int argc, const char** argv) {
         else if (!strcmp(argv[i], "--copylinktest")) copyLink = YES;
         else if (!strcmp(argv[i], "--minikeystest")) miniKeys = YES;
         else if (!strcmp(argv[i], "--paneltest")) panelKeys = YES;
+        else if (!strcmp(argv[i], "--completetest")) completeTest = YES;
         else if (!strcmp(argv[i], "--anywheretest")) anywhereTest = YES;
         else if (!strcmp(argv[i], "--segtest")) segments = YES;
         else if (!strcmp(argv[i], "--appicontest")) appIcons = YES;
@@ -1796,6 +1798,31 @@ int main(int argc, const char** argv) {
           at(t0 + 1.4, ^{ shot([NSString stringWithFormat:@"%lu-%@%@", (unsigned long)i + 1, [k isEqualToString:@"t"] ? @"cmdT-" : @"cmdL-", q]); key(@"\x1b", 53, 0); });
         }
         at(1.0 + steps.count * 2.0 + 0.5, ^{ [NSApp terminate:nil]; });
+      } else if (completeTest && snap) {
+        // ⌘T, type "gi": the selected result's address shows dim after the text; → takes it. Then a
+        // command by its name ("settin") comes up first.
+        NSWindow* w = tsubasa.window;
+        auto at = ^(double secs, dispatch_block_t b) {
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), b);
+        };
+        auto key = ^(NSString* chars, unsigned short code, NSEventModifierFlags mods) {
+          [w sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:mods
+                                       timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil
+                                      characters:chars charactersIgnoringModifiers:chars isARepeat:NO keyCode:code]];
+        };
+        auto type = ^(NSString* text) {
+          NSText* editor = [w.firstResponder isKindOfClass:NSText.class] ? (NSText*)w.firstResponder : nil;
+          [editor insertText:text];
+        };
+        auto shot = ^(NSString* name) {
+          fprintf(stderr, "test_host: snap %s %d\n", name.UTF8String, [tsubasa snapshotTo:[NSString stringWithFormat:@"%@-%@.png", snap, name]]);
+        };
+        at(1.0, ^{ key(@"t", 17, NSEventModifierFlagCommand); });
+        at(1.5, ^{ type(@"gi"); });
+        at(2.0, ^{ shot(@"1-ghost"); key(@"\uf703", 124, 0); });
+        at(2.5, ^{ shot(@"2-completed"); [(NSText*)w.firstResponder selectAll:nil]; type(@"settin"); });
+        at(3.0, ^{ shot(@"3-command"); [(NSText*)w.firstResponder selectAll:nil]; type(@"close tab"); });
+        at(3.5, ^{ shot(@"4-close-tab"); [NSApp terminate:nil]; });
       } else if (panelKeys && snap) {
         // ⌘T, ↓ to the next page (not the focused one): snap its preview; ⌘P pins it, ⌘S sleeps
         // it, ⌘⌫ closes it (one page fewer). ⌫ alone still edits the field.

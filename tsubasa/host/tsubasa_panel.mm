@@ -249,6 +249,8 @@ NSString* VisitWhen(double seconds) {
   NSView* _panel;  // glass
   TsubasaPassView* _content;
   TsubasaPanelField* _field;
+  NSTextField* _ghost;     // the completion, dim after the typed text (Tab or → takes it)
+  NSString* _completion;
   BOOL _watching;
   __weak NSWindow* _watched;
   TsubasaPassView* _chip;  // "This page", or the site being searched
@@ -355,6 +357,9 @@ NSString* VisitWhen(double seconds) {
   _field.cell.wraps = NO;
   _field.cell.usesSingleLineMode = YES;
   [_content addSubview:_field];
+  _ghost = TsubasaLabel(@"", _field.font, White(0.36));
+  _ghost.hidden = YES;
+  [_content addSubview:_ghost positioned:NSWindowBelow relativeTo:_field];
 
   _chip = [[TsubasaPassView alloc] initWithFrame:NSZeroRect];
   _chip.wantsLayer = YES;
@@ -453,6 +458,37 @@ NSString* VisitWhen(double seconds) {
   if (!_shown || _info.scope != 3) return;
   const NSRect seen = _scroll.contentView.documentVisibleRect;
   if (NSMaxY(seen) > _list.frame.size.height - 400 && tsubasa_core_panel_more(_host.core)) [_host wake];
+}
+
+// The completion goes right after the typed text, while the caret is at its end.
+- (BOOL)caretAtEnd {
+  NSText* editor = [_field currentEditor];
+  const NSRange r = editor ? editor.selectedRange : NSMakeRange(_field.stringValue.length, 0);
+  return r.length == 0 && r.location == _field.stringValue.length;
+}
+
+- (void)placeGhost {
+  NSString* text = _field.stringValue;
+  if (!_completion.length || !text.length || self.composing || ![self caretAtEnd]) {
+    _ghost.hidden = YES;
+    return;
+  }
+  _ghost.stringValue = _completion;
+  const NSRect title = [_field.cell titleRectForBounds:_field.bounds];
+  const CGFloat tw = [text sizeWithAttributes:@{NSFontAttributeName : _field.font}].width;
+  const CGFloat x = NSMinX(_field.frame) + NSMinX(title) + tw + 2;  // the field editor's line padding
+  const CGFloat room = NSMaxX(_field.frame) - x;
+  if (room < 24) {
+    _ghost.hidden = YES;
+    return;
+  }
+  _ghost.frame = NSMakeRect(x, NSMinY(_field.frame), room, NSHeight(_field.frame));
+  _ghost.hidden = NO;
+}
+
+- (BOOL)takeCompletion {
+  if (!_shown || ![self fieldHasKeys] || self.composing || ![self caretAtEnd]) return NO;
+  return tsubasa_core_panel_complete(_host.core) != 0;
 }
 
 - (BOOL)composing {
@@ -605,6 +641,15 @@ NSString* VisitWhen(double seconds) {
 
 // --- Contents ---
 
+// The caret moved (←, a click in the text): the completion shows only with it at the end.
+- (BOOL)control:(NSControl*)control textView:(NSTextView*)textView doCommandBySelector:(SEL)sel {
+  if (control == _field) {
+    __weak TsubasaPanel* weak = self;
+    dispatch_async(dispatch_get_main_queue(), ^{ [weak placeGhost]; });
+  }
+  return NO;
+}
+
 - (void)controlTextDidChange:(NSNotification*)note {
   if (_settingText) return;
   tsubasa_core_panel_set_query(_host.core, _field.stringValue.UTF8String);
@@ -620,10 +665,14 @@ NSString* VisitWhen(double seconds) {
   // The core's query follows the field; it only differs on opening (⌘L puts
   // the page's address in).
   if (![query isEqualToString:_field.stringValue] && !self.composing) {
+    // A completion taken (Tab, →): the caret goes after it, to type on.
+    const BOOL completed = _field.stringValue.length && [query hasPrefix:_field.stringValue];
     _settingText = YES;
     _field.stringValue = query;
     _settingText = NO;
+    if (completed) [_field currentEditor].selectedRange = NSMakeRange(query.length, 0);
   }
+  _completion = Str(tsubasa_core_panel_completion(core));
   _rowInfo.resize(64);
   _rowInfo.resize(tsubasa_core_panel_rows(core, _rowInfo.data(), 64));
   [_scopes select:_info.scope animated:_shown];
@@ -1422,8 +1471,10 @@ NSString* VisitWhen(double seconds) {
   for (NSView* v in [_footer.subviews copy]) [v removeFromSuperview];
   // Only what you wouldn't guess (no ↑↓, ↵ or esc).
   // ⌘↵ only means something in ⌘L (⌘T opens every link in a new page anyway).
-  NSArray<NSArray<NSString*>*>* hints = _info.addr ? @[ @[ @"⌘ ↵", @"in a new page" ] ]
-                                                   : @[ @[ @"⇥", @"next scope" ], @[ @"⌘ 1–9", @"pinned sites" ] ];
+  // A completion after the text: ⇥ (or →) takes it.
+  NSArray<NSString*>* tab = _completion.length ? @[ @"⇥", @"complete" ] : @[ @"⇥", @"next scope" ];
+  NSArray<NSArray<NSString*>*>* hints = _info.addr ? (_completion.length ? @[ tab, @[ @"⌘ ↵", @"in a new page" ] ] : @[ @[ @"⌘ ↵", @"in a new page" ] ])
+                                                   : @[ tab, @[ @"⌘ 1–9", @"pinned sites" ] ];
   // From anywhere: where links and searches open.
   if (_info.anywhere) {
     const BOOL mini = _info.anywhere == 1;
@@ -1476,6 +1527,7 @@ NSString* VisitWhen(double seconds) {
   const CGFloat fieldRight = _scopes.hidden ? w - 24 : NSMinX(_scopes.frame) - 12;
   const CGFloat fh = _field.intrinsicContentSize.height;
   _field.frame = NSMakeRect(x, (kInputH - fh) / 2, std::max<CGFloat>(40, fieldRight - x), fh);
+  [self placeGhost];
   _rule.frame = NSMakeRect(20, kInputH, w - 40, 1);
   CGFloat y = kInputH + 1;
 
