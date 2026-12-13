@@ -638,7 +638,14 @@ pub fn results(m: &Model, p: &Panel) -> Vec<Group> {
             out.push(Group { label: "This page".into(), items: cmds.iter().filter_map(|c| COMMANDS.iter().position(|x| x.cmd == *c)).map(Item::Cmd).collect() });
             return out;
         }
-        let top = if looks_like_url(raw) { None } else { top_hit(m, p, &q).map(|h| h.1) };
+        let hit = if looks_like_url(raw) { None } else { top_hit(m, p, &q) };
+        // A command by its name, as in ⌘T: first when it's the best answer ("reload", "close tab").
+        let cmd = if looks_like_url(raw) { None } else { command_hit(&q) };
+        let first = match (cmd, &hit) {
+            (Some((st, i)), hit) if st == 3 || (st == 2 && hit.as_ref().is_none_or(|h| h.0 < 3)) => Some(Item::Cmd(i)),
+            _ => None,
+        };
+        let top = first.clone().or_else(|| hit.map(|h| h.1));
         let mut go = Vec::new();
         if looks_like_url(raw) {
             go.push(Item::Url(raw.into()));
@@ -648,6 +655,12 @@ pub fn results(m: &Model, p: &Panel) -> Vec<Group> {
             go.push(Item::Search(raw.into()));
         }
         out.push(Group { label: "Go to".into(), items: go });
+        if cmd.is_some() {
+            let c = cmd_items(&q, 4);
+            if !c.is_empty() {
+                out.push(Group { label: "Commands".into(), items: c });
+            }
+        }
         let hist = history(5);
         if !hist.is_empty() {
             out.push(Group { label: "From history".into(), items: hist });
@@ -957,6 +970,12 @@ mod tests {
         answer(&mut l, "midjou", vec![Suggestion::page("Midjourney", "https://www.midjourney.com/explore")]);
         let g = results(&m, &l);
         assert_eq!(g[0].items, vec![Item::Suggest(0), Item::Search("midjou".into())]);
+        // A command by its name comes first in ⌘L too.
+        answer(&mut l, "reload", vec![]);
+        let reload = COMMANDS.iter().position(|x| x.cmd == Cmd::Reload).unwrap();
+        assert_eq!(results(&m, &l)[0].items[0], Item::Cmd(reload));
+        answer(&mut l, "close tab", vec![]);
+        assert!(matches!(results(&m, &l)[0].items[0], Item::Cmd(i) if COMMANDS[i].cmd == Cmd::ClosePage));
         assert!(!g.iter().skip(1).any(|g| g.items.contains(&Item::Suggest(0))));
     }
 }
