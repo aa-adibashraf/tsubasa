@@ -1,0 +1,110 @@
+Index: src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+===================================================================
+--- src.orig/chrome/browser/renderer_context_menu/render_view_context_menu.cc
++++ src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+@@ -113,6 +113,7 @@
+ #include "chrome/browser/supervised_user/supervised_user_url_filtering_service_factory.h"
+ #include "chrome/browser/sync/send_tab_to_self_sync_service_factory.h"
+ #include "chrome/browser/translate/chrome_translate_client.h"
++#include "chrome/browser/tsubasa/extension_window_hook.h"
+ #include "chrome/browser/translate/translate_service.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window.h"
+@@ -799,6 +800,10 @@ int CollapseCommandsForUMA(int id) {
+   if (id == 50199) {
+     return IDC_CONTENT_CONTEXT_SAVEIMAGEAS;
+   }
++  // Tsubasa's Open Link in Peek (kTsubasaOpenLinkPeek) counts as Open Link in New Tab.
++  if (id == 50198) {
++    return IDC_CONTENT_CONTEXT_OPENLINKNEWTAB;
++  }
+ 
+   if (id >= IDC_SPELLCHECK_LANGUAGES_FIRST &&
+       id <= IDC_SPELLCHECK_LANGUAGES_LAST) {
+@@ -1110,6 +1115,16 @@ bool HasSearchProviderItem(const ui::Sim
+ // As… saves it.
+ constexpr int kTsubasaDownloadImage = 50199;
+ 
++// Tsubasa: Open Link in Peek, the link in a Peek card over the strip (as a ⇧-click when the setting
++// is on). Tsubasa's link menu: Open Link Beside (Chrome's new tab: beside the page, in the
++// background, as a ⌘-click) and Peek; no new windows, incognito windows, split view or other
++// profiles (plain Chromium windows, outside Tsubasa).
++constexpr int kTsubasaOpenLinkPeek = 50198;
++
++bool TsubasaLinkMenu() {
++  return tsubasa::g_peek_next_hook != nullptr;
++}
++
+ void TsubasaDownloadImage(content::WebContents* source,
+                           content::RenderFrameHost* frame,
+                           const content::ContextMenuParams& params) {
+@@ -2030,8 +2045,8 @@ void RenderViewContextMenu::AppendLinkIt
+     const bool in_app = IsInProgressiveWebApp();
+ 
+     bool show_open_in_new_tab = true;
+-    bool show_open_in_new_window = true;
+-    bool show_open_link_off_the_record = true;
++    bool show_open_in_new_window = !TsubasaLinkMenu();
++    bool show_open_link_off_the_record = !TsubasaLinkMenu();
+ 
+     if (in_app) {
+       show_open_in_new_window = false;
+@@ -2106,7 +2121,10 @@ void RenderViewContextMenu::AppendLinkIt
+       show_open_link_off_the_record = false;
+     }
+ 
+-    if (show_open_in_new_tab) {
++    if (show_open_in_new_tab && TsubasaLinkMenu()) {
++      menu_model_.AddItem(IDC_CONTENT_CONTEXT_OPENLINKNEWTAB, u"Open Link Beside");
++      menu_model_.AddItem(kTsubasaOpenLinkPeek, u"Open Link in Peek");
++    } else if (show_open_in_new_tab) {
+       menu_model_.AddItemWithStringId(
+           IDC_CONTENT_CONTEXT_OPENLINKNEWTAB,
+           in_app ? IDS_CONTENT_CONTEXT_OPENLINKNEWTAB_INAPP
+@@ -2122,7 +2140,7 @@ void RenderViewContextMenu::AppendLinkIt
+     }
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+-    if (show_open_in_new_tab) {
++    if (show_open_in_new_tab && !TsubasaLinkMenu()) {
+       // Opening a link in split view should also go through the same
+       // constraints as opening a link in a new tab since a split view tab is a
+       // new tab that is then joined with the current active tab.
+@@ -2190,7 +2208,7 @@ void RenderViewContextMenu::AppendLinkIt
+ #if !BUILDFLAG(IS_CHROMEOS)
+     // g_browser_process->profile_manager() is null during unit tests.
+     if (g_browser_process->profile_manager() &&
+-        !GetProfile()->IsOffTheRecord()) {
++        !GetProfile()->IsOffTheRecord() && !TsubasaLinkMenu()) {
+       ProfileManager* profile_manager = g_browser_process->profile_manager();
+       // Find all regular profiles other than the current one which have at
+       // least one open window.
+@@ -3739,6 +3757,7 @@ bool RenderViewContextMenu::IsCommandIdE
+     case IDC_CONTENT_CONTEXT_OPENLINKINPROFILE:
+     case IDC_CONTENT_CONTEXT_OPENLINKNEWTAB:
+     case IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW:
++    case kTsubasaOpenLinkPeek:
+       return navigation_allowed && params_.link_url.is_valid() &&
+              IsOpenLinkAllowedByDlp(params_.link_url);
+ 
+@@ -4106,6 +4125,20 @@ void RenderViewContextMenu::ExecuteComma
+       break;
+     }
+ 
++    case kTsubasaOpenLinkPeek:
++      if (tsubasa::g_peek_next_hook) {
++        tsubasa::g_peek_next_hook(params_.link_url);
++      }
++      OpenURLWithExtraHeaders(
++          params_.link_url, params_.frame_url, params_.frame_origin,
++          ui::mojom::WindowOpenDisposition::kNewForegroundTab,
++          ui::PAGE_TRANSITION_LINK,
++          /*extra_headers=*/std::string(),
++          /*started_from_context_menu=*/true,
++          page_load_metrics::NavigationInitiatorHolder::AttacherCallback(
++              chrome_navigation_initiator::kContextMenuOpenLink));
++      break;
++
+     case IDC_CONTENT_CONTEXT_OPENLINKNEWWINDOW:
+       CHECK(!IsInProgressiveWebApp(), base::NotFatalUntil::M163);
+       OpenURLWithExtraHeaders(

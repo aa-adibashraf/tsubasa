@@ -1,8 +1,11 @@
 // Copyright 2026 The Tsubasa Authors
 // Use of this source code is governed by a GPL-3.0 license.
 //
-// Tsubasa's picture in picture button: a small round button at the top right of the video under
-// the pointer. A click floats the video (or brings it back). Tsubasa's own floating when you
+// Tsubasa's picture in picture button: a small round button on the video under the pointer, at
+// its top right, or wherever the site has nothing of its own: a corner where the site shows a
+// control (YouTube's Watch later on a preview) is left alone, and with no clear spot there's no
+// button (the grip's site card can still float the video). A click floats the video (or brings it
+// back). Tsubasa's own floating when you
 // leave a page (the grip's PiP setting) never brings back a video floated from here: that one
 // stays out until you put it back or close it.
 (() => {
@@ -19,6 +22,8 @@
   let frame = 0;
   let lastX = -1;
   let lastY = -1;
+  let spot = 0;        // the candidate spot it's in (index into spots())
+  let recheck = 0;     // while shown: sites fade their own controls in late, so it looks again
 
   const PIP_IN =
     '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" ' +
@@ -98,13 +103,71 @@
     button.setAttribute('aria-label', label);
   }
 
+  // Where the button may go on a video's visible part, best first: the top right corner, the top
+  // left, then down the right side and the left (never the bottom: sites' control bars are there).
+  function spots(r) {
+    const left = Math.max(r.left, 0), right = Math.min(r.right, window.innerWidth);
+    const top = Math.max(r.top, 0), bottom = Math.min(r.bottom, window.innerHeight);
+    const out = [];
+    const step = SIZE + 6;
+    const rows = Math.max(1, Math.floor((bottom - top - 2 * INSET - SIZE) * 0.5 / step) + 1);
+    for (let k = 0; k < Math.min(rows, 3); ++k) {
+      const y = top + INSET + k * step;
+      out.push({ x: right - SIZE - INSET, y });
+      out.push({ x: left + INSET, y });
+    }
+    return out;
+  }
+
+  // Whether the site shows something of its own where the button would go: the topmost thing at a
+  // few points there is visible, and is a control (a button, a link) or something small (an icon,
+  // a title, a duration). Not the video itself, nor a layer spread across it (YouTube's controls
+  // overlay, a bar along its top); shadings let the pointer through, so they never count.
+  function taken(s, video, vr) {
+    const pts = [[SIZE / 2, SIZE / 2], [3, 3], [SIZE - 3, 3], [3, SIZE - 3], [SIZE - 3, SIZE - 3]];
+    for (const [dx, dy] of pts) {
+      const top = document.elementsFromPoint(s.x + dx, s.y + dy).find((el) => el !== host);
+      if (!top || top === video || top === document.documentElement || top === document.body) continue;
+      const tr = top.getBoundingClientRect();
+      const spread = tr.width >= vr.width * 0.6 || tr.height >= vr.height * 0.6;
+      const control = top.closest('button, a[href], input, select, [role="button"], [role="link"], [onclick]');
+      const smallControl = control && control.getBoundingClientRect().width < vr.width * 0.6;
+      if (spread && !smallControl) continue;
+      if (!visible(top)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  // Shown (not faded out, nor hidden) up to the root.
+  function visible(el) {
+    for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
+      const cs = getComputedStyle(e);
+      if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity) < 0.15) return false;
+      if (e === target) break;
+    }
+    return true;
+  }
+
+  // Places the button in the first free spot (the one it's in, if that's still free); none free: no
+  // button. YES if it's placed.
   function place() {
-    if (!target || !target.isConnected) return hide();
+    if (!target || !target.isConnected) {
+      hide();
+      return false;
+    }
     const r = target.getBoundingClientRect();
-    const right = Math.min(r.right, window.innerWidth);
-    const top = Math.max(r.top, 0);
-    button.style.left = `${right - SIZE - INSET}px`;
-    button.style.top = `${top + INSET}px`;
+    const all = spots(r);
+    const order = [spot, ...all.keys()].filter((i, n, a) => i < all.length && a.indexOf(i) === n);
+    const free = order.find((i) => !taken(all[i], target, r));
+    if (free === undefined) {
+      button.classList.remove('shown');
+      return false;
+    }
+    spot = free;
+    button.style.left = `${all[free].x}px`;
+    button.style.top = `${all[free].y}px`;
+    return true;
   }
 
   function show(video) {
@@ -112,15 +175,22 @@
     clearTimeout(hideTimer);
     if (target !== video) {
       target = video;
+      spot = 0;
       paint();
     }
-    place();
-    button.classList.add('shown');
+    if (place()) button.classList.add('shown');
+    if (!recheck) {
+      recheck = setInterval(() => {
+        if (target && place()) button.classList.add('shown');
+      }, 350);
+    }
   }
 
   function hide() {
     if (button) button.classList.remove('shown');
     target = null;
+    clearInterval(recheck);
+    recheck = 0;
   }
 
   function check() {

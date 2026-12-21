@@ -1,0 +1,209 @@
+Index: src/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
+===================================================================
+--- src.orig/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
++++ src/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h
+@@ -5,6 +5,9 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_OVERLAY_VIDEO_OVERLAY_WINDOW_NATIVE_WIDGET_MAC_H_
+ #define CHROME_BROWSER_UI_VIEWS_OVERLAY_VIDEO_OVERLAY_WINDOW_NATIVE_WIDGET_MAC_H_
+ 
++#include "base/memory/weak_ptr.h"
++#include "ui/gfx/geometry/point.h"
++#include "ui/gfx/geometry/rect.h"
+ #include "ui/views/widget/native_widget_mac.h"
+ 
+ class VideoOverlayWindowViews;
+@@ -25,6 +28,18 @@ class VideoOverlayWindowNativeWidgetMac
+   // what it shows, so it's worked out again once that has drawn (and after a resize).
+   void RefreshShadowSoon();
+ 
++  // Tsubasa: where the window goes, in `work_area` (screen coordinates, y down): in the corner it
++  // was last put in (bottom right at first; bottom corners clear of Tsubasa's bar), or, while it's
++  // tucked at the screen's edge, still there (`current`: where it is now, once it has been shown).
++  gfx::Point TsubasaOrigin(const gfx::Rect& work_area,
++                           const gfx::Size& size,
++                           const gfx::Point& current,
++                           bool shown) const;
++  // The window moved: while it's being dragged, it watches for the mouse to come up, and then goes
++  // to the nearest corner, or tucks at the edge if it was pushed mostly past it (a strip of it
++  // stays to pull it back by; the video plays on).
++  void TsubasaMoved();
++
+  protected:
+   // NativeWidgetMac:
+   void PopulateCreateWindowParams(
+@@ -32,6 +47,14 @@ class VideoOverlayWindowNativeWidgetMac
+       remote_cocoa::mojom::CreateWindowParams* params) override;
+   void OnWindowInitialized() override;
+   void OnWindowDidEndLiveResize() override;
++
++ private:
++  void TsubasaWatchDrag();
++  void TsubasaSnap();
++
++  bool tsubasa_watching_drag_ = false;
++  int tsubasa_tucked_ = 0;  // tucked at the screen's edge: -1 the left, 1 the right; 0 not
++  base::WeakPtrFactory<VideoOverlayWindowNativeWidgetMac> tsubasa_weak_factory_{this};
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_OVERLAY_VIDEO_OVERLAY_WINDOW_NATIVE_WIDGET_MAC_H_
+Index: src/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
+===================================================================
+--- src.orig/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
++++ src/chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.mm
+@@ -5,10 +5,31 @@
+ #include "chrome/browser/ui/views/overlay/video_overlay_window_native_widget_mac.h"
+ 
+ #import <Cocoa/Cocoa.h>
++#import <QuartzCore/QuartzCore.h>
+ 
++#include <algorithm>
++#include <cmath>
++
++#include "base/functional/bind.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
+ #include "chrome/browser/ui/views/overlay/video_overlay_window_views.h"
+ #include "components/remote_cocoa/common/native_widget_ns_window.mojom.h"
+ 
++namespace {
++
++// Tsubasa's picture in picture window: its distance from the screen's edges, the room it leaves
++// over Tsubasa's tab bar in a bottom corner, and how much of it shows while it's tucked away.
++constexpr int kTsubasaPipMargin = 16;
++constexpr int kTsubasaPipBottom = 64;
++constexpr int kTsubasaPipPeek = 40;
++// Pushed this far past the screen's edge, it tucks there.
++constexpr double kTsubasaPipTuckPast = 0.35;
++// The corner it was last put in (it opens there): bit 0 the left, bit 1 the top (0: bottom right).
++NSString* const kTsubasaPipCornerKey = @"TsubasaPipCorner";
++
++}  // namespace
++
+ VideoOverlayWindowNativeWidgetMac::VideoOverlayWindowNativeWidgetMac(
+     VideoOverlayWindowViews* widget)
+     : NativeWidgetMac(widget) {}
+@@ -34,6 +55,94 @@ void VideoOverlayWindowNativeWidgetMac::
+ void VideoOverlayWindowNativeWidgetMac::OnWindowDidEndLiveResize() {
+   NativeWidgetMac::OnWindowDidEndLiveResize();
+   RefreshShadowSoon();
++  TsubasaSnap();
++}
++
++gfx::Point VideoOverlayWindowNativeWidgetMac::TsubasaOrigin(
++    const gfx::Rect& work_area,
++    const gfx::Size& size,
++    const gfx::Point& current,
++    bool shown) const {
++  const int top = work_area.y() + kTsubasaPipMargin;
++  const int bottom = std::max(top, work_area.bottom() - size.height() - kTsubasaPipBottom);
++  if (shown && tsubasa_tucked_) {
++    const int x = tsubasa_tucked_ < 0 ? work_area.x() - size.width() + kTsubasaPipPeek
++                                      : work_area.right() - kTsubasaPipPeek;
++    return gfx::Point(x, std::clamp(current.y(), top, bottom));
++  }
++  const NSInteger corner = [NSUserDefaults.standardUserDefaults integerForKey:kTsubasaPipCornerKey];
++  const int x = (corner & 1) ? work_area.x() + kTsubasaPipMargin
++                             : std::max(work_area.x(), work_area.right() - size.width() - kTsubasaPipMargin);
++  return gfx::Point(x, (corner & 2) ? top : bottom);
++}
++
++void VideoOverlayWindowNativeWidgetMac::TsubasaMoved() {
++  // Only a drag (moving it ourselves, or Chromium sizing it, isn't one).
++  if (tsubasa_watching_drag_ || !(NSEvent.pressedMouseButtons & 1)) {
++    return;
++  }
++  tsubasa_watching_drag_ = true;
++  TsubasaWatchDrag();
++}
++
++void VideoOverlayWindowNativeWidgetMac::TsubasaWatchDrag() {
++  // The window server moves the window, so its mouse up never comes here: look for it.
++  if (NSEvent.pressedMouseButtons & 1) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&VideoOverlayWindowNativeWidgetMac::TsubasaWatchDrag,
++                       tsubasa_weak_factory_.GetWeakPtr()),
++        base::Milliseconds(30));
++    return;
++  }
++  tsubasa_watching_drag_ = false;
++  TsubasaSnap();
++}
++
++void VideoOverlayWindowNativeWidgetMac::TsubasaSnap() {
++  NSWindow* window = GetNativeWindow().GetNativeNSWindow();
++  if (!window || !window.visible) {
++    return;
++  }
++  const NSRect f = window.frame;
++  const NSPoint mid = NSMakePoint(NSMidX(f), NSMidY(f));
++  NSScreen* screen = window.screen ?: NSScreen.mainScreen;
++  for (NSScreen* s in NSScreen.screens) {
++    if (NSPointInRect(mid, s.frame)) {
++      screen = s;
++      break;
++    }
++  }
++  if (!screen) {
++    return;
++  }
++  // Cocoa's coordinates: y up.
++  const NSRect vf = screen.visibleFrame;
++  const CGFloat w = f.size.width, h = f.size.height;
++  const CGFloat low = NSMinY(vf) + kTsubasaPipBottom;
++  const CGFloat high = std::max(low, NSMaxY(vf) - h - kTsubasaPipMargin);
++  NSRect target = f;
++  const CGFloat pastLeft = NSMinX(vf) - NSMinX(f), pastRight = NSMaxX(f) - NSMaxX(vf);
++  if (std::max(pastLeft, pastRight) > w * kTsubasaPipTuckPast) {
++    tsubasa_tucked_ = pastLeft > pastRight ? -1 : 1;
++    target.origin.x = tsubasa_tucked_ < 0 ? NSMinX(vf) - w + kTsubasaPipPeek : NSMaxX(vf) - kTsubasaPipPeek;
++    target.origin.y = std::clamp(NSMinY(f), low, high);
++  } else {
++    tsubasa_tucked_ = 0;
++    const bool left = mid.x < NSMidX(vf), up = mid.y > NSMidY(vf);
++    [NSUserDefaults.standardUserDefaults setInteger:(left ? 1 : 0) | (up ? 2 : 0)
++                                             forKey:kTsubasaPipCornerKey];
++    target.origin.x = left ? NSMinX(vf) + kTsubasaPipMargin : NSMaxX(vf) - w - kTsubasaPipMargin;
++    target.origin.y = up ? high : low;
++  }
++  if (std::abs(NSMinX(target) - NSMinX(f)) < 1 && std::abs(NSMinY(target) - NSMinY(f)) < 1) {
++    return;
++  }
++  [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++    context.duration = 0.32;
++    context.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.2:0.9:0.25:1];
++    [window.animator setFrame:target display:YES];
++  }];
+ }
+ 
+ void VideoOverlayWindowNativeWidgetMac::RefreshShadowSoon() {
+Index: src/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
+===================================================================
+--- src.orig/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
++++ src/chrome/browser/ui/views/overlay/video_overlay_window_views.cc
+@@ -541,6 +541,13 @@ gfx::Rect VideoOverlayWindowViews::Calcu
+     origin = default_origin;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  // Tsubasa: the window keeps to a corner (the one it was last put in, clear of Tsubasa's bar), or
++  // stays tucked at the screen's edge.
++  origin = static_cast<VideoOverlayWindowNativeWidgetMac*>(native_widget_private())
++               ->TsubasaOrigin(work_area, window_size, bounds.origin(), has_been_shown_);
++#endif
++
+   return gfx::Rect(origin, window_size);
+ }
+ 
+@@ -587,6 +594,11 @@ void VideoOverlayWindowViews::OnNativeWi
+   is_moving_ = true;
+   enable_controls_after_move_timer_.Reset();
+ 
++#if BUILDFLAG(IS_MAC)
++  // Tsubasa: dragged, it goes to the nearest corner (or tucks at the edge) when it's let go.
++  static_cast<VideoOverlayWindowNativeWidgetMac*>(native_widget_private())->TsubasaMoved();
++#endif
++
+   // Update the maximum size of the widget in case we have moved to another
+   // window.
+   UpdateMaxSize(GetWorkAreaForWindow());

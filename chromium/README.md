@@ -19,9 +19,9 @@ any script at another tree, such as a new Chromium version prepared beside the c
 | `native-hosts` | Native messaging hosts also from Chrome's folders, where apps put theirs (Apple's iCloud Passwords helper is only installed for Chrome). |
 | `widevine`, `shield`, `importer`, `memory`, `lazy-restore` | Widevine for protected video; malware and phishing warnings; importing from other browsers; real per-page memory numbers; restoring pages only when they're opened. |
 | `agent`, `agent-frames`, `agent-cdp`, `page-script`, `real-opener` | What the `tsubasa` command needs to drive pages: frames, the DevTools protocol per page, scripts, a page's real opener. |
-| `peek-pages`, `link-preview`, `extension-windows`, `protocol-prompt`, `popup-keys`, `webview-focus` | Peek, the mini window and pop-ups: extension pop-up windows and "open this app?" prompts shown in Tsubasa's own window, and keyboard focus kept where it belongs. |
-| `pip`, `asleep-hold`, `no-hover-cards`, `no-download-bubble` | Picture in picture, asleep pages, and Chrome UI that Tsubasa replaces kept hidden. |
-| `boosts`, `panel-history` | Boosts (your own changes to sites) and history for the ⌘T panel. |
+| `peek-pages`, `link-preview`, `link-menu`, `extension-windows`, `protocol-prompt`, `popup-keys`, `webview-focus` | Peek, the mini window and pop-ups: a link's menu (Open Link Beside, Open Link in Peek; no new windows), extension pop-up windows and "open this app?" prompts shown in Tsubasa's own window, and keyboard focus kept where it belongs. |
+| `pip`, `pip-place`, `asleep-hold`, `no-hover-cards`, `no-download-bubble` | Picture in picture (its window keeps to a corner clear of the tab bar, snaps to the nearest one when let go, and tucks at the screen's edge), asleep pages, and Chrome UI that Tsubasa replaces kept hidden. |
+| `boosts`, `panel-history`, `duplicate-page` | Boosts (your own changes to sites), history for the ⌘T panel, and Duplicate Page (a copy beside the page, with its history). |
 | `passkeys`, `apple-signin` | Passkeys from iCloud Keychain with Touch ID (the page's window found in Tsubasa's own windows), and Sign in with Apple with macOS's own sheet (`apple_signin`: Apple's sign-in runs in a WebKit view, which hands it to macOS; Apple's answer goes back to the page). Both need Apple's web browser passkey entitlement (below). |
 
 ## Outside the patches
