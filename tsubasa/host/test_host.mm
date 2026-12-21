@@ -51,6 +51,9 @@ static NSScreen* BenchScreen() {
 - (NSString*)tsubasaTestOrder;
 - (uint32_t)tsubasaTestSpace;
 - (NSRect)tsubasaTestDockItem:(TsubasaTab)tab;
+- (NSRect)tsubasaTestLens;
+- (NSString*)tsubasaTestCorners;
+- (void)tsubasaTestSiteCard:(TsubasaTab)tab;
 - (NSRect)tsubasaTestSpaceButton;
 - (NSRect)tsubasaTestPlayer;
 - (NSRect)tsubasaTestPlayerCard;
@@ -394,7 +397,7 @@ int main(int argc, const char** argv) {
       NSString* dylib = @(argv[1]);
       NSString* snap = nil;
       BOOL folderTest = NO, peekTest = NO, spacesPopTest = NO, unreadTest = NO, pinAwayTest = NO;
-      BOOL anywhereTest = NO, settingsTest = NO, manyTabsTest = NO, tabWidthTest = NO, fullscreenTest = NO;
+      BOOL anywhereTest = NO, settingsTest = NO, manyTabsTest = NO, tabWidthTest = NO, fullscreenTest = NO, cornerTest = NO;
       BOOL completeTest = NO;
       BOOL onMain = NO, script = NO, clicks = NO, typing = NO, m5 = NO, sleeps = NO, spaces = NO, themes = NO, panelKeys = NO, segments = NO, overviewSpaces = NO, historyTest = NO, moveTest = NO, findTest = NO, downloadTest = NO, mediaTest = NO, passwordsTest = NO, popupTest = NO, linkTest = NO, pickerTest = NO, renameTest = NO, loginsTest = NO, devTest = NO, closeTest = NO, edgeTest = NO, themeType = NO, deleteSpace = NO, pickFolders = NO, copyLink = NO, appIcons = NO, miniKeys = NO;
       for (int i = 2; i < argc; ++i) {
@@ -426,6 +429,7 @@ int main(int argc, const char** argv) {
         else if (!strcmp(argv[i], "--manytabstest")) manyTabsTest = YES;
         else if (!strcmp(argv[i], "--tabwidthtest")) tabWidthTest = YES;
         else if (!strcmp(argv[i], "--fullscreentest")) fullscreenTest = YES;
+        else if (!strcmp(argv[i], "--cornertest")) cornerTest = YES;
         else if (!strcmp(argv[i], "--overviewspacetest")) overviewSpaces = YES;
         else if (!strcmp(argv[i], "--historytest")) historyTest = YES;
         else if (!strcmp(argv[i], "--movetest")) moveTest = YES;
@@ -554,6 +558,62 @@ int main(int argc, const char** argv) {
         at(1.8, ^{ report("on"); SnapWindow(w, [snap stringByAppendingString:@"-on.png"]); [tsubasa setFullscreenTab:0]; });
         at(2.6, ^{ report("off"); SnapWindow(w, [snap stringByAppendingString:@"-off.png"]); [NSApp terminate:nil]; });
       }
+      if (cornerTest && snap) {
+        // Concentric corners: the pages' and the bar's radii nest inside the window's. Then the lens
+        // under the page in front glides from the first tab to the last: mid-way it's stretched
+        // between them, then it settles on the last one's tab. Then concentric off: squircles of their own radius.
+        void* lib = dlopen(dylib.fileSystemRepresentation, RTLD_NOW | RTLD_NOLOAD);
+        auto set = reinterpret_cast<void (*)(void*, uint32_t, uint32_t)>(dlsym(lib, "tsubasa_core_set"));
+        auto at = ^(double secs, dispatch_block_t b) {
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), b);
+        };
+        NSWindow* w = tsubasa.window;
+        auto report = ^(const char* when, TsubasaTab front) {
+          const NSRect lens = [tsubasa tsubasaTestLens], item = [tsubasa tsubasaTestDockItem:front];
+          NSView* column = [tsubasa columnOf:101];
+          fprintf(stderr, "test_host: corners %s: %s column %.1f lens %s tab %s on-tab %d\n", when, [tsubasa tsubasaTestCorners].UTF8String,
+                  column.layer.cornerRadius, NSStringFromRect(lens).UTF8String, NSStringFromRect(item).UTF8String,
+                  std::abs(NSMinX(lens) - NSMinX(item)) < 0.6 && std::abs(NSMaxX(lens) - NSMaxX(item)) < 0.6);
+        };
+        at(0.8, ^{
+          set([tsubasa core], 1, 2);
+          [tsubasa tsubasaTestScroll:0];  // as Settings does: the window shows the change
+        });
+        at(1.5, ^{
+          report("concentric", 101);
+          SnapWindow(w, [snap stringByAppendingString:@"-concentric.png"]);
+          [tsubasa tabActivated:104];
+        });
+        at(1.62, ^{
+          report("gliding", 104);
+          SnapWindow(w, [snap stringByAppendingString:@"-glide.png"]);
+        });
+        at(2.6, ^{
+          report("settled", 104);
+          SnapWindow(w, [snap stringByAppendingString:@"-settled.png"]);
+          [tsubasa tabActivated:102];
+        });
+        at(3.6, ^{
+          report("back", 102);
+          set([tsubasa core], 20, 0);
+          [tsubasa tsubasaTestScroll:0];
+        });
+        at(4.3, ^{
+          report("squircle", 102);
+          SnapWindow(w, [snap stringByAppendingString:@"-squircle.png"]);
+          [tsubasa tsubasaTestSiteCard:102];
+        });
+        at(5.0, ^{
+          // The site card's popover: its own window, over the page.
+          for (NSWindow* x in NSApp.windows) {
+            if (x != w && x.visible && [NSStringFromClass(x.class) containsString:@"Popover"]) {
+              fprintf(stderr, "test_host: site card %s snap %d\n", NSStringFromSize(x.frame.size).UTF8String,
+                      SnapWindow(x, [snap stringByAppendingString:@"-sitecard.png"]));
+            }
+          }
+          [NSApp terminate:nil];
+        });
+      }
       if (tabWidthTest && snap) {
         // Tab titles on, four pages, the third in front: each tab's width is its title's. The page
         // in front changes title (a site's own page to page, as YouTube's does without loading):
@@ -631,7 +691,7 @@ int main(int argc, const char** argv) {
         });
       }
       if (settingsTest && snap) {
-        // Settings: General, then Web, snapped; then a search.
+        // Settings: General, This space, Boosts, About and Layout, snapped.
         auto at = ^(double secs, dispatch_block_t b) {
           dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), b);
         };
@@ -647,7 +707,8 @@ int main(int argc, const char** argv) {
         at(2.0, ^{ snapSettings(@"general"); [tsubasa showSettings:0]; });
         at(3.0, ^{ snapSettings(@"space"); [tsubasa showSettings:4]; });
         at(4.0, ^{ snapSettings(@"boosts"); [tsubasa showSettings:5]; });
-        at(5.0, ^{ snapSettings(@"about"); [NSApp terminate:nil]; });
+        at(5.0, ^{ snapSettings(@"about"); [tsubasa showSettings:1]; });
+        at(6.0, ^{ snapSettings(@"layout"); [NSApp terminate:nil]; });
       }
       if (appIcons && snap) {
         // Settings › General › Look › App icon: snap the row, click Jade (by its button), check the
@@ -2364,7 +2425,7 @@ int main(int argc, const char** argv) {
           mouse(NSEventTypeLeftMouseUp, pin);
         });
         at(4.0, ^{ shot(3); [NSApp terminate:nil]; });
-      } else if (snap && !settingsTest && !tabWidthTest && !fullscreenTest) {  // these end themselves, later than 3 s
+      } else if (snap && !settingsTest && !tabWidthTest && !fullscreenTest && !cornerTest) {  // these end themselves, later than 3 s
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
           fprintf(stderr, "test_host: snap %d\n", [tsubasa snapshotTo:snap]);
           [NSApp terminate:nil];

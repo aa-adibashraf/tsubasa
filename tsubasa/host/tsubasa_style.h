@@ -42,6 +42,11 @@ TsubasaLook TsubasaGlassLook(TsubasaLook look);
 NSColor* TsubasaGlassTint(void);
 // Darkens a glass view with a layer under its contents (the glass's own tint barely shows).
 void TsubasaShadeGlass(NSView* glass, CGFloat radius);
+// How far a tint inside glass runs past the glass's edges (0: it fits them). Liquid Glass clips its
+// contents to its own shape, but its corners aren't a CALayer's: a tint cut to the same radius
+// leaves the glass's light rim showing round it (a second, rounder corner and a line along the
+// top). Run past the edges, the glass alone shapes it. Seen on macOS 27; 0 where it isn't checked.
+CGFloat TsubasaGlassBleed(void);
 
 NSView* TsubasaMakeGlass(CGFloat radius, BOOL strong);
 NSView* TsubasaGlassContent(NSView* glass);

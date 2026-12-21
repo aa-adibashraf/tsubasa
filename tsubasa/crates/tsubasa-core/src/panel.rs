@@ -142,7 +142,7 @@ pub const COMMANDS: &[CmdInfo] = &[
     CmdInfo { cmd: Cmd::Archive, name: "Archive", about: "Pages swept from the strip. Searchable here; open one to bring it back." },
     CmdInfo { cmd: Cmd::NewSpace, name: "New space", about: "A new space with its own pages, colours and wallpaper." },
     CmdInfo { cmd: Cmd::History, name: "History", about: "Pages you’ve visited, by day. Open one, look in Peek, or delete it from history." },
-    CmdInfo { cmd: Cmd::FillPassword, name: "Fill Password", about: "Go to this page’s login field, where iCloud Passwords offers your passwords." },
+    CmdInfo { cmd: Cmd::FillPassword, name: "Fill Password", about: "Your passwords from the Passwords app, at this page’s login field." },
     CmdInfo { cmd: Cmd::Passwords, name: "Passwords", about: "Open Apple’s Passwords app." },
     CmdInfo { cmd: Cmd::CopyCleanLink, name: "Copy clean link", about: "Copies the page’s link without the trackers sites add to it (utm_, fbclid and the like)." },
     CmdInfo { cmd: Cmd::AskAgent, name: "Ask an agent", about: "Claude Code works in the browser for you, in a chat here: on this page (from ⌘L) or any page you add with @. It stops for you at logins and payments." },

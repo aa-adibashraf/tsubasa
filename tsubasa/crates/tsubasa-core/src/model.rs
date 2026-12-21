@@ -19,6 +19,10 @@ pub enum Width {
     /// Dragged narrower than `COMFORT_WIDTH` on purpose (a phone-width page): that many points on
     /// every screen (at least `MIN_CUSTOM_WIDTH`, at most the strip).
     Points(u16),
+    /// As wide as its site is built for: that many points (at least `COMFORT_WIDTH`, at most the
+    /// strip), measured from the page; 0 not measured yet, as wide as the strip. It follows the
+    /// page to other sites (each measured once, then remembered: `Settings::fit_sites`).
+    Fit(u16),
 }
 
 /// The narrowest a page dragged to its own width goes, in points.
@@ -37,6 +41,7 @@ impl Width {
             Width::TwoThirds => "⅔",
             Width::Full => "full",
             Width::Custom(_) | Width::Points(_) => "custom",
+            Width::Fit(_) => "fit",
         }
     }
     /// One step wider (`by` > 0) or narrower, to the next preset that comes out a different width
@@ -54,23 +59,26 @@ impl Width {
     /// The preset it shows as on a strip `avail` points wide (a third on a small screen shows as
     /// a half); a dragged width is itself.
     pub fn shown(self, avail: f32, gap: f32) -> Width {
-        if matches!(self, Width::Custom(_) | Width::Points(_)) {
+        if matches!(self, Width::Custom(_) | Width::Points(_) | Width::Fit(_)) {
             return self;
         }
         let w = crate::layout::col_width(self, avail, gap);
         Self::ALL.iter().rev().copied().find(|p| (crate::layout::col_width(*p, avail, gap) - w).abs() < 1.0).unwrap_or(self)
     }
     /// As the C ABI and the store carry it: 0–3 the presets, 1000 + thousandths a dragged share,
-    /// 10000 + points a dragged narrow width.
+    /// 10000 + points a dragged narrow width, 20000 + points fitted to its site (20000: not yet).
     pub fn code(self) -> u32 {
         match self {
             Width::Custom(p) => 1000 + u32::from(p),
             Width::Points(p) => 10_000 + u32::from(p),
+            Width::Fit(p) => 20_000 + u32::from(p),
             w => Self::ALL.iter().position(|x| *x == w).unwrap_or(1) as u32,
         }
     }
     pub fn from_code(code: u32) -> Width {
-        if code >= 10_000 {
+        if code >= 20_000 {
+            Width::Fit((code - 20_000).min(u32::from(u16::MAX)) as u16)
+        } else if code >= 10_000 {
             Width::Points((code - 10_000).clamp(MIN_CUSTOM_WIDTH as u32, COMFORT_WIDTH as u32) as u16)
         } else if code >= 1000 {
             Width::Custom((code - 1000).clamp(1, 1000) as u16)
@@ -426,6 +434,14 @@ pub enum Corners {
     Round,
 }
 
+impl Corners {
+    pub const ALL: [Corners; 2] = [Corners::Squircle, Corners::Round];
+}
+
+/// The window's corner radius when the host hasn't said (macOS 26's, for a window without a
+/// toolbar).
+pub const DEFAULT_WINDOW_RADIUS: f32 = 16.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarPos {
     Bottom,
@@ -485,6 +501,9 @@ pub struct Settings {
     pub ring: RingStyle,
     pub glass: Glass,
     pub corners: Corners,
+    /// The window's own corners are concentric with the pages', whichever the shape: their radius is
+    /// the pages' plus the margin between them (else the system's).
+    pub concentric: bool,
     pub bar: BarPos,
     pub launch: Launch,
     pub sweep_hours: u32,
@@ -521,6 +540,26 @@ pub struct Settings {
     pub link_rules: Vec<LinkRule>,
     /// ⌘T's pinned sites (⌘1–9).
     pub pins: Vec<crate::panel::Pin>,
+    /// How wide a new tab opens: a preset, or `Width::Fit(0)` (as wide as its site is built for).
+    pub new_tab_width: Width,
+    /// How wide each site is built for, in points, as last measured (hosts without www.; the
+    /// newest last, at most `MAX_FIT_SITES`).
+    pub fit_sites: Vec<(String, u16)>,
+}
+
+/// Sites whose fitted width is remembered.
+pub const MAX_FIT_SITES: usize = 2000;
+
+impl Settings {
+    /// The width remembered for `host`'s pages.
+    pub fn fit_for(&self, host: &str) -> Option<u16> { self.fit_sites.iter().rev().find(|(h, _)| h == host).map(|(_, w)| *w) }
+    /// Remembers `host`'s width (the newest last; the oldest go past `MAX_FIT_SITES`).
+    pub fn remember_fit(&mut self, host: &str, points: u16) {
+        self.fit_sites.retain(|(h, _)| h != host);
+        self.fit_sites.push((host.to_string(), points));
+        let extra = self.fit_sites.len().saturating_sub(MAX_FIT_SITES);
+        self.fit_sites.drain(..extra);
+    }
 }
 
 impl Default for Settings {
@@ -531,6 +570,7 @@ impl Default for Settings {
             ring: RingStyle::Glow,
             glass: Glass::Liquid,
             corners: Corners::Squircle,
+            concentric: true,
             bar: BarPos::Bottom,
             launch: Launch::Sweep,
             sweep_hours: 24,
@@ -551,6 +591,8 @@ impl Default for Settings {
             agent_pages: 0,
             link_rules: Vec::new(),
             pins: crate::panel::default_pins(),
+            new_tab_width: Width::Half,
+            fit_sites: Vec::new(),
         }
     }
 }
@@ -594,13 +636,22 @@ impl Metrics {
             pad,
             band,
             // A continuous corner looks about two thirds as round as a circular one of the same radius.
-            radius: if s.corners == Corners::Squircle { 20.0 } else { 13.0 },
+            radius: match s.corners {
+                Corners::Squircle => 20.0,
+                Corners::Round => 13.0,
+            },
             fold_pad: if s.folders == FolderStyle::Spine { 3.0 } else { 2.0 },
             spine: if s.folders == FolderStyle::Spine { (24.0 * ui).round() } else { 0.0 },
             deck: (26.0 * ui).round(),
             ui,
         }
     }
+}
+
+impl Metrics {
+    /// The window's corner radius when it's concentric with the pages' (`pad` outside them); None:
+    /// the system's.
+    pub fn window_corner(&self, s: &Settings) -> Option<f32> { s.concentric.then_some(self.radius + self.pad) }
 }
 
 pub struct Model {
@@ -610,6 +661,8 @@ pub struct Model {
     /// Window size in points and its scale.
     pub size: (f32, f32),
     pub scale: f32,
+    /// The window's corner radius, as the host measured it (None: not yet).
+    pub window_radius: Option<f32>,
     pub archive: Vec<Archived>,
     next_id: u64,
     /// The browser's memory as last measured (MB); None until it is.
@@ -624,7 +677,17 @@ impl Model {
             .max()
             .unwrap_or(0)
             + 1;
-        let mut m = Model { spaces, current: 0, settings: Settings::default(), size, scale, archive: Vec::new(), next_id, measured_mb: None };
+        let mut m = Model {
+            spaces,
+            current: 0,
+            settings: Settings::default(),
+            size,
+            scale,
+            window_radius: None,
+            archive: Vec::new(),
+            next_id,
+            measured_mb: None,
+        };
         for s in &mut m.spaces {
             s.normalise();
         }
@@ -641,6 +704,8 @@ impl Model {
     pub fn space(&self) -> &Space { &self.spaces[self.current] }
     pub fn space_mut(&mut self) -> &mut Space { &mut self.spaces[self.current] }
     pub fn metrics(&self) -> Metrics { Metrics::new(&self.settings) }
+    /// The window's corner radius (as measured, else the usual one).
+    pub fn window_radius(&self) -> f32 { self.window_radius.unwrap_or(DEFAULT_WINDOW_RADIUS) }
 
     /// Focuses a page in the current space: wakes it, expands its folder, marks it used.
     /// With `wake_on_focus` off an asleep page stays asleep (the browser says when a click woke it).
@@ -1085,4 +1150,25 @@ mod unread_tests {
         assert_eq!(unread_in_title("WhatsApp"), 0);
         assert_eq!(unread_in_title("(beta) Notes"), 0);
     }
+}
+
+#[cfg(test)]
+mod corner_tests {
+    use super::{Corners, Metrics, Settings};
+
+    #[test]
+    fn the_window_follows_the_pages() {
+        // On by default: the window's corners are the pages' radius plus the margin.
+        let s = Settings::default();
+        assert!(s.concentric);
+        let m = Metrics::new(&s);
+        assert_eq!((m.radius, m.window_corner(&s)), (20.0, Some(28.0)));
+        let round = Settings { corners: Corners::Round, ..Settings::default() };
+        let m = Metrics::new(&round);
+        assert_eq!((m.radius, m.window_corner(&round)), (13.0, Some(21.0)));
+        // Off: the system's.
+        let off = Settings { concentric: false, ..round };
+        assert_eq!(Metrics::new(&off).window_corner(&off), None);
+    }
+
 }

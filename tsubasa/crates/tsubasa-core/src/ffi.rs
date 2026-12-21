@@ -59,6 +59,12 @@ pub struct TsubasaLook {
     pub tab_titles: u32,
     /// Long titles in the tab bar get short names from Apple Intelligence.
     pub ai_tab_titles: u32,
+    /// The window's corners are concentric with the pages' (`window_corner`).
+    pub concentric: u32,
+    /// The window's corner radius (as the host measured it, else the usual one).
+    pub window_radius: f32,
+    /// The radius the window's own corners take, concentric with the pages' (0: the system's).
+    pub window_corner: f32,
 }
 
 #[repr(C)]
@@ -248,6 +254,18 @@ pub extern "C" fn tsubasa_core_resize(p: *mut TsubasaCore, width: f32, height: f
     }
 }
 
+/// The window's corner radius in points (0 in full screen, where its corners are square).
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_window_radius(p: *mut TsubasaCore, radius: f32) {
+    if let Some(c) = core(p) {
+        let r = radius.max(0.0);
+        if c.r.m.window_radius != Some(r) {
+            c.r.m.window_radius = Some(r);
+            c.r.changed = true;
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_core_tick(p: *mut TsubasaCore, dt: f32) -> u32 {
     let Some(c) = core(p) else { return 0 };
@@ -290,6 +308,9 @@ pub extern "C" fn tsubasa_core_look(p: *mut TsubasaCore, out: *mut TsubasaLook) 
         window_buttons: u32::from(s.window_buttons),
         tab_titles: u32::from(s.tab_titles),
         ai_tab_titles: u32::from(s.ai_tab_titles),
+        concentric: u32::from(s.concentric),
+        window_radius: c.r.m.window_radius(),
+        window_corner: m.window_corner(s).unwrap_or(0.0),
     };
     // SAFETY: a valid pointer from the caller.
     unsafe { out.write(look) };
@@ -533,7 +554,9 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_core_tab_add(p: *mut TsubasaCore, id: Id, append: u32, active: u32) {
     if let Some(c) = core(p) {
-        c.r.add_tab(blank_page(id), append != 0, active != 0);
+        let mut page = blank_page(id);
+        page.width = c.r.m.settings.new_tab_width;
+        c.r.add_tab(page, append != 0, active != 0);
     }
 }
 
@@ -577,6 +600,7 @@ pub extern "C" fn tsubasa_core_tab_update(p: *mut TsubasaCore, id: Id, title: *c
         crate::syncops::after_adopt(&mut c.r, id, c.store.as_deref());
     }
     c.r.route_new_page(id, &url_now);
+    c.r.fit_known(id);
     // In its space now (restored, routed): its storage may need to follow.
     c.r.reconcile();
 }
@@ -671,7 +695,15 @@ pub extern "C" fn tsubasa_core_set(p: *mut TsubasaCore, which: u32, value: u32) 
     let v = value as usize;
     c.r.set_settings(|s| match which {
         0 => s.spacing = Spacing::ALL[v.min(3)],
-        1 => s.corners = if v == 0 { Corners::Squircle } else { Corners::Round },
+        // 2: the one build's "Concentric" shape, now squircles that follow the window.
+        1 => {
+            if v == 2 {
+                s.corners = Corners::Squircle;
+                s.concentric = true;
+            } else {
+                s.corners = Corners::ALL[v.min(1)];
+            }
+        }
         2 => s.ring = [RingStyle::Glow, RingStyle::Hairline, RingStyle::Gradient, RingStyle::LiftOnly][v.min(3)],
         3 => s.folders = if v == 0 { FolderStyle::Spine } else { FolderStyle::Outline },
         4 => s.bar = if v == 0 { BarPos::Bottom } else { BarPos::Top },
@@ -689,6 +721,8 @@ pub extern "C" fn tsubasa_core_set(p: *mut TsubasaCore, which: u32, value: u32) 
         16 => s.agent_pages = v.min(2) as u8,
         17 => s.tab_titles = v != 0,
         18 => s.ai_tab_titles = v != 0,
+        19 => s.new_tab_width = if v >= 4 { Width::Fit(0) } else { Width::ALL[v] },
+        20 => s.concentric = v != 0,
         _ => {}
     });
 }
@@ -1259,6 +1293,8 @@ pub struct TsubasaSettings {
     pub shield_off: u32,
     pub agent_reach: u32,
     pub agent_pages: u32,
+    /// How wide new tabs open: 0 ⅓, 1 ½, 2 ⅔, 3 full, 4 fitted to the site.
+    pub new_tab_width: u32,
 }
 
 #[unsafe(no_mangle)]
@@ -1283,6 +1319,7 @@ pub extern "C" fn tsubasa_core_settings(p: *mut TsubasaCore, out: *mut TsubasaSe
         shield_off: s.shield_off.len() as u32,
         agent_reach: u32::from(s.agent_reach),
         agent_pages: u32::from(s.agent_pages),
+        new_tab_width: if matches!(s.new_tab_width, Width::Fit(_)) { 4 } else { s.new_tab_width.code().min(3) },
     };
     // SAFETY: a valid pointer from the caller.
     unsafe { out.write(v) };
@@ -1585,12 +1622,23 @@ pub extern "C" fn tsubasa_core_page_place(p: *mut TsubasaCore, id: Id, before: I
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_core_page_width(p: *mut TsubasaCore, id: Id, width: u32) {
     let Some(c) = core(p) else { return };
-    if let Some(pg) = c.r.m.spaces.iter_mut().find_map(|s| s.page_mut(id)) {
-        pg.width = Width::from_code(width);
-    }
-    c.r.dirty = true;
-    c.r.changed = true;
+    c.r.set_width(id, Width::from_code(width));
+    c.r.fit_known(id);
     c.r.reveal_focus(false);
+}
+
+/// 1 if the view layer should measure page `id` for its site's width (it's fitted, awake, and on
+/// a site it isn't fitted to yet); it answers with tsubasa_core_page_fit.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_page_fit_wanted(p: *mut TsubasaCore, id: Id) -> u32 { core(p).map_or(0, |c| u32::from(c.r.fit_wanted(id))) }
+
+/// Page `id`'s site is built `points` wide (more than the strip: it fills any width): the page
+/// fits it from now on, and the site is remembered.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_page_fit(p: *mut TsubasaCore, id: Id, points: f32) {
+    if let Some(c) = core(p) {
+        c.r.fit_page(id, points);
+    }
 }
 
 /// Drags a page's edge: its width becomes `points` wide (no narrower than MIN_CUSTOM_WIDTH, no

@@ -4,6 +4,7 @@
 //! AppKit, through `ffi`).
 
 pub mod anim;
+pub mod applepw;
 pub mod cleanlink;
 pub mod import;
 pub mod keymap;

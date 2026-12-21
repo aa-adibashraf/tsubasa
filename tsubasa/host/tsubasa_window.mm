@@ -135,6 +135,27 @@ API_AVAILABLE(macos(14.0))
 - (void)modifiersChanged:(NSEvent*)event;
 @end
 
+// Reads the window's corner radius (macOS 27's corner configurations): a view filling the root,
+// concentric with its container, whose effective radius is the window's own. It draws nothing and
+// takes no clicks, and tells the controller when the radius changes (full screen, a new window).
+API_AVAILABLE(macos(14.0))
+@interface TsubasaCornerProbe : NSView
+@property(weak) TsubasaWindowController* controller;
+@end
+
+@implementation TsubasaCornerProbe
+- (NSView*)hitTest:(NSPoint)point {
+  return nil;
+}
+- (NSViewCornerConfiguration*)cornerConfiguration API_AVAILABLE(macos(27.0)) {
+  return [NSViewCornerConfiguration configurationWithRadius:NSViewCornerRadius.containerConcentricRadius];
+}
+- (void)viewDidChangeEffectiveCornerRadii API_AVAILABLE(macos(27.0)) {
+  [super viewDidChangeEffectiveCornerRadii];
+  [self.controller layoutChanged];
+}
+@end
+
 // Tsubasa's own window (the test host): takes Tsubasa's keys before the page or the
 // main menu sees them, and focuses a page clicked on.
 API_AVAILABLE(macos(14.0))
@@ -203,6 +224,11 @@ BOOL TsubasaCanNameDownloads(void) {
   BOOL _anywhereFromMini;  // the panel's window is ⌘L's over the mini window
   id _eventMonitor;  // inside a host window: its events come through this
   TsubasaRootView* _root;
+  TsubasaCornerProbe* _cornerProbe;
+  // Concentric window corners: the radius Tsubasa gave the window (0: the system's), and the
+  // system's own, to go back to.
+  CGFloat _windowCorner;
+  CGFloat _systemCorner;
   TsubasaStrip* _strip;
   TsubasaAppleVeil* _appleVeil;  // over a page while Sign in with Apple's sheet is up
   TsubasaBar* _bar;
@@ -225,6 +251,9 @@ BOOL TsubasaCanNameDownloads(void) {
   NSMutableSet<NSNumber*>* _pipLeaving;  // pages just gone off screen, floating in a moment
   NSMutableSet<NSNumber*>* _pipWatched;  // pages seen on screen playing video (only those float)
   NSMutableSet<NSNumber*>* _translated;                         // pages shown translated
+  NSMutableSet<NSNumber*>* _fitting;                            // pages waiting to be measured (Fit)
+  id _logins;                                                   // Apple Passwords at login fields
+  NSMutableDictionary<NSNumber*, NSString*>* _fitGaveUp;        // pages that couldn't be, at that address
   NSDictionary* _agentState;                                    // the agent at work (the bar shows it)
   NSMutableSet<NSNumber*>* _agentShared;                        // the person's pages agents may use
   NSMutableSet<NSNumber*>* _agentTaskTabs;                      // the person's pages the agent chat runs on
@@ -346,6 +375,9 @@ static void TsubasaSilenceChromeTooltips(NSWindow* host) {
   _pipLeaving = [NSMutableSet set];
   _pipWatched = [NSMutableSet set];
   _translated = [NSMutableSet set];
+  _fitting = [NSMutableSet set];
+  _logins = TsubasaMakeLoginAssist(self);
+  _fitGaveUp = [NSMutableDictionary dictionary];
   _mediaOrder = [NSMutableArray array];
   _mediaLeaving = [NSMutableDictionary dictionary];
   _hovered = @[];
@@ -486,6 +518,10 @@ static void TsubasaSilenceChromeTooltips(NSWindow* host) {
                                                                      [weakSelf saveNow];
                                                                    }];
   _root.controller = self;
+  _cornerProbe = [[TsubasaCornerProbe alloc] initWithFrame:_root.bounds];
+  _cornerProbe.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  _cornerProbe.controller = self;
+  [_root addSubview:_cornerProbe positioned:NSWindowBelow relativeTo:nil];
   _link = [_root displayLinkWithTarget:self selector:@selector(tick:)];
   [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
   // Search from anywhere: the browser's window only (not test hosts or off-screen test runs, which
@@ -1000,6 +1036,15 @@ static NSString* TsubasaFavSite(NSString* url) {
   if ([d respondsToSelector:@selector(tsubasaApplePasswords:)]) [d tsubasaApplePasswords:action];
 }
 
+// The login assistant's view of the window (tsubasa_passwords.mm).
+- (TsubasaTab)focusedTab {
+  return _focused;
+}
+
+- (NSView*)pageViewOfTab:(TsubasaTab)tab {
+  return TsubasaKeyViewIn([_strip columnOf:tab]);
+}
+
 // ⌘T › Fill Password: the page had no login field to go to.
 - (void)applePasswordsFocusedField:(BOOL)found {
   if (!found) NSBeep();
@@ -1291,6 +1336,11 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   [_bar beginRenameTab:tab];
 }
 
+- (void)duplicateTab:(TsubasaTab)tab {
+  // Chrome copies it (history and its space's logins too); it opens beside the original.
+  [self.delegate tsubasaNavigateTab:tab action:3];
+}
+
 - (void)tsubasaTab:(TsubasaTab)tab protocolEvent:(NSString*)method params:(NSDictionary*)params {
   TsubasaAgentProtocolEvent(tab, method, params);
 }
@@ -1318,6 +1368,8 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
     if (p.id == tab) to = &p;
   }
   if (!from || !to) return;
+  // Opened without being shown (a ⌘-click): it stays beside its page, never in Peek.
+  if (!(to->flags & kTsubasaPageFocused)) return;
   const BOOL pinned = settings.peek_pinned && (from->flags & kTsubasaPagePinned);
   const BOOL cross = settings.peek_cross_site && to->domain && from->domain && *to->domain && strcmp(to->domain, from->domain) != 0;
   if (pinned || cross) {
@@ -2057,6 +2109,9 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
     [_fullscreenView removeFromSuperview];
   }
   TsubasaBoostsTabClosed(tab);
+  [_fitting removeObject:@(tab)];
+  [_fitGaveUp removeObjectForKey:@(tab)];
+  TsubasaLoginAssistTabClosed(_logins, tab);
   [_devtools removeObjectForKey:@(tab)];
   [_developer removeObjectForKey:@(tab)];
   [_strip removeTab:tab];
@@ -2077,7 +2132,82 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
 - (void)updateTab:(TsubasaTab)tab title:(NSString*)title url:(NSString*)url loading:(float)loading audio:(uint32_t)audio {
   tsubasa_core_tab_update(_core, tab, title.UTF8String, url.UTF8String, loading, audio);
   TsubasaBoostsTab(tab, url, loading);
+  TsubasaLoginAssistTab(_logins, tab, url, loading);
+  if (loading < 0 && tsubasa_core_page_fit_wanted(_core, tab) && ![_fitGaveUp[@(tab)] isEqualToString:url]) {
+    [self fitWhenSettled:tab tries:2];
+  }
   [self wake];
+}
+
+// A fitted page on a site it isn't fitted to yet has loaded: measured once it has settled a moment
+// (pages still draw after their load), again a little later if there was nothing to measure yet.
+- (void)fitWhenSettled:(TsubasaTab)tab tries:(int)tries {
+  if ([_fitting containsObject:@(tab)]) return;
+  [_fitting addObject:@(tab)];
+  __weak TsubasaWindowController* weak = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((tries == 2 ? 0.6 : 1.5) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    TsubasaWindowController* me = weak;
+    if (!me) return;
+    if (!tsubasa_core_page_fit_wanted(me->_core, tab)) {
+      [me->_fitting removeObject:@(tab)];
+      return;
+    }
+    [me measureFit:tab
+              last:NO
+              done:^(BOOL fitted) {
+                TsubasaWindowController* me2 = weak;
+                if (!me2) return;
+                [me2->_fitting removeObject:@(tab)];
+                if (!fitted && tries > 1) {
+                  [me2 fitWhenSettled:tab tries:tries - 1];
+                } else if (!fitted) {
+                  me2->_fitGaveUp[@(tab)] = [me2 addressOfTab:tab] ?: @"";
+                }
+              }];
+  });
+}
+
+- (void)fitTab:(TsubasaTab)tab done:(void (^)(BOOL fitted))done {
+  [self measureFit:tab last:NO done:done];
+}
+
+// Whether a page is as wide as the strip (it can't be shown wider).
+- (BOOL)tabIsStripWide:(TsubasaTab)tab {
+  TsubasaLook look;
+  tsubasa_core_look(_core, &look);
+  NSView* column = [_strip columnOf:tab];
+  return column && column.frame.size.width >= _root.bounds.size.width - 2 * look.pad - 2;
+}
+
+// Measures a page and fits it to its site. A page whose content fills it may be built wider: it
+// goes as wide as the strip, and is measured again there (`last`).
+- (void)measureFit:(TsubasaTab)tab last:(BOOL)last done:(void (^)(BOOL fitted))done {
+  void (^reply)(BOOL) = [done copy];
+  __weak TsubasaWindowController* weak = self;
+  TsubasaMeasureSite(self.delegate, tab, _window.backingScaleFactor ?: 2, last || [self tabIsStripWide:tab], ^(CGFloat points) {
+    TsubasaWindowController* me = weak;
+    if (getenv("TSUBASA_TEST_FIT")) fprintf(stderr, "tsubasa: fit %llu measured %.0f%s\n", (unsigned long long)tab, points, last ? " (wide)" : "");
+    if (!me || points < 0) {
+      if (reply) reply(NO);
+      return;
+    }
+    if (points == kTsubasaFitWider) {
+      tsubasa_core_page_width(me->_core, tab, 20000);  // fitted, not measured yet: the whole strip
+      [me wake];
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        TsubasaWindowController* me2 = weak;
+        if (me2) {
+          [me2 measureFit:tab last:YES done:reply];
+        } else if (reply) {
+          reply(NO);
+        }
+      });
+      return;
+    }
+    tsubasa_core_page_fit(me->_core, tab, static_cast<float>(points));
+    [me wake];
+    if (reply) reply(YES);
+  });
 }
 
 - (void)setFavicon:(NSImage*)image forTab:(TsubasaTab)tab {
@@ -2372,10 +2502,12 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
 
 - (void)layoutChanged {
   if (!_core) return;
+  [self applyWindowCorners];
   TsubasaAgentChatResized();
   const NSSize size = _root.bounds.size;
   tsubasa_core_resize(_core, static_cast<float>(size.width), static_cast<float>(size.height),
                    static_cast<float>(_window.backingScaleFactor));
+  tsubasa_core_window_radius(_core, static_cast<float>([self windowCornerRadius]));
   [_bar layoutIn:_root.bounds look:_look];
   [_overlays layoutIn:_root.bounds];
   [_strip layoutGrain];
@@ -2383,6 +2515,45 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
   if (_files.shown) [_files layoutIn:_root.bounds];
   [self updateWallpaper:YES];
   [self wake];
+}
+
+// The window's corner radius: what macOS 27 says, else the system's usual one (macOS 26's windows
+// are rounder than earlier ones'). Full screen has square corners.
+// Concentric window corners (Settings › Layout): the window's own corners take the pages' radius
+// plus the margin around them, so the window curves around the pages. AppKit has no public way to
+// round a window more than the system does; its own setter (on NSWindow since macOS 11) rounds the
+// window's shape, its edge and its shadow. In full screen there are no corners. YES if it changed.
+- (BOOL)applyWindowCorners {
+  static const SEL get = NSSelectorFromString(@"_cornerRadius");
+  static const SEL set = NSSelectorFromString(@"_setCornerRadius:");
+  if (![_window respondsToSelector:get] || ![_window respondsToSelector:set]) return NO;
+  const BOOL full = (_window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+  const CGFloat want = full ? 0 : std::round(_look.window_corner);
+  const CGFloat now = reinterpret_cast<CGFloat (*)(id, SEL)>(objc_msgSend)(_window, get);
+  if (want > 0) {
+    if (_windowCorner == 0) _systemCorner = now;
+    _windowCorner = want;
+    if (std::abs(now - want) < 0.5) return NO;
+    reinterpret_cast<void (*)(id, SEL, CGFloat)>(objc_msgSend)(_window, set, want);
+    return YES;
+  }
+  if (_windowCorner == 0) return NO;
+  // Back to the system's (not in full screen: AppKit sets its own there).
+  _windowCorner = 0;
+  if (!full && _systemCorner > 0) reinterpret_cast<void (*)(id, SEL, CGFloat)>(objc_msgSend)(_window, set, _systemCorner);
+  return YES;
+}
+
+- (CGFloat)windowCornerRadius {
+  if (_window.styleMask & NSWindowStyleMaskFullScreen) return 0;
+  // Rounded by Tsubasa: the probe doesn't see it.
+  if (_windowCorner > 0) return _windowCorner;
+  if (@available(macOS 27.0, *)) {
+    NSViewCornerRadii* r = _cornerProbe.effectiveCornerRadii;
+    if (r) return std::max(r.bottomLeft, r.bottomRight);
+  }
+  if (@available(macOS 26.0, *)) return 16;
+  return 10;
 }
 
 - (void)tick:(CADisplayLink*)link {
@@ -2495,8 +2666,13 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
 - (void)show:(int)what {
   switch (what) {
     case 13: {
-      // Fill a password: iCloud Passwords offers them in the page's login field. Not set up yet
-      // (or it can't reach the Passwords app): Settings › Passwords says what to do.
+      // Fill a password: macOS's own AutoFill at the page's password field (tsubasa_passwords.mm);
+      // turned off, iCloud Passwords offers them in the page's login field. Neither (not set up,
+      // or it can't reach the Passwords app): Settings › Passwords says what to do.
+      if (TsubasaMacAutoFillOnThisLaunch()) {
+        TsubasaLoginAssistFill(_logins);
+        return;
+      }
       NSDictionary* st = _applePasswords;
       if ([st[@"enabled"] boolValue] && [st[@"host"] isEqual:@"apple"]) {
         [self applePasswords:2];
@@ -2641,6 +2817,7 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
   lists.spaces.resize(tsubasa_core_spaces(_core, lists.spaces.data(), 32));
   lists.memoryMb = tsubasa_core_memory_mb(_core);
   _look = lists.look;
+  if ([self applyWindowCorners]) [self layoutChanged];
   const TsubasaTab was = _focused;
   const TsubasaTab focusedBefore = _focused;
   _focused = 0;
@@ -3318,6 +3495,23 @@ static NSString* TsubasaClipboardText(void) {
 }
 - (NSRect)tsubasaTestDockItem:(TsubasaTab)tab {
   return [_bar windowFrameOfDockItem:tab];
+}
+// The site card of a page, as its grip's button opens it (anchored on the page's top).
+- (void)tsubasaTestSiteCard:(TsubasaTab)tab {
+  NSView* column = [_strip columnOf:tab];
+  if (column) TsubasaShowSiteCard(self, tab, column);
+}
+- (NSRect)tsubasaTestLens {
+  return [_bar windowFrameOfLens];
+}
+// The corners as the look has them: "page 8 window 16 concentric 1".
+- (NSString*)tsubasaTestCorners {
+  TsubasaLook look;
+  tsubasa_core_look(_core, &look);
+  static const SEL get = NSSelectorFromString(@"_cornerRadius");
+  const CGFloat actual = [_window respondsToSelector:get] ? reinterpret_cast<CGFloat (*)(id, SEL)>(objc_msgSend)(_window, get) : -1;
+  return [NSString stringWithFormat:@"page %.1f window %.1f (actual %.1f) concentric %u continuous %u", look.radius, look.window_radius, actual,
+                                    look.concentric, look.continuous];
 }
 - (uint32_t)tsubasaTestLinkRule:(NSString*)site space:(uint32_t)space {
   const uint32_t i = tsubasa_core_link_rule_add(_core, site.UTF8String, space);

@@ -49,6 +49,11 @@ typedef struct {
   uint32_t window_buttons;  // the window's buttons show in the bar (Settings › General)
   uint32_t tab_titles;  // every tab in the bar shows its title, not only the focused one's
   uint32_t ai_tab_titles;  // long titles in the bar get short names from Apple Intelligence
+  // Concentric window corners (Settings › Layout), in either shape: the window's own corners take
+  // `window_corner` (the pages' radius plus `pad`), and the bar's groups nest inside them.
+  uint32_t concentric;
+  float window_radius;  // the window's corners (tsubasa_core_window_radius; else 16)
+  float window_corner;  // the radius the window's corners should take (0: the system's)
 } TsubasaLook;
 
 enum {
@@ -73,7 +78,7 @@ typedef struct {
   float content_w;    // the page's own width (it keeps it while its column animates)
   float alpha;        // fades a little under the command panel
   uint32_t width;     // as it shows: 0 ⅓, 1 ½, 2 ⅔, 3 full, 1000 + thousandths: dragged to its own,
-                      // 10000 + points: dragged narrow
+                      // 10000 + points: dragged narrow, 20000 + points: fitted to its site
   uint32_t audio;     // 0 silent, 1 playing, 2 muted
   float loading;      // 0–1, or < 0
   uint32_t mem_mb;
@@ -219,6 +224,8 @@ typedef struct {
 TsubasaCore* tsubasa_core_new(float width, float height, float scale);
 void tsubasa_core_free(TsubasaCore*);
 void tsubasa_core_resize(TsubasaCore*, float width, float height, float scale);
+// The window's corner radius in points (0 in full screen): concentric corners nest inside it.
+void tsubasa_core_window_radius(TsubasaCore*, float radius);
 // One display frame. Bit 0: something moved; bit 1: the lists changed (tabs,
 // titles, spaces, the panel); bit 2: the panel is open.
 uint32_t tsubasa_core_tick(TsubasaCore*, float dt);
@@ -285,7 +292,9 @@ uint32_t tsubasa_core_key(TsubasaCore*, uint32_t key, uint32_t mods, const char*
 // agent started from Tsubasa may do (0 the browser, 1 + reading files, 2 everything), 16 which of
 // the person's pages agents may use (0 shared ones, 1 any after asking, 2 all), 17 every tab in
 // the bar shows its title (0: only the focused one; the others are icons), 18 long titles in the
-// bar get short names from Apple Intelligence.
+// bar get short names from Apple Intelligence, 19 how wide new tabs open (0 ⅓, 1 ½, 2 ⅔, 3 full,
+// 4 fitted to the site), 20 concentric window corners (the window's corners follow the pages', in
+// either shape).
 void tsubasa_core_set(TsubasaCore*, uint32_t which, uint32_t value);
 // The space agents work in ("Agents"; made the first time); its index.
 uint32_t tsubasa_core_agent_space(TsubasaCore*);
@@ -322,6 +331,7 @@ typedef struct {
   uint32_t shield_off;     // how many sites it's off for
   uint32_t agent_reach;    // 0 browser only, 1 + reading files, 2 everything
   uint32_t agent_pages;    // 0 pages they share, 1 any after asking, 2 all
+  uint32_t new_tab_width;  // how wide new tabs open: 0 ⅓, 1 ½, 2 ⅔, 3 full, 4 fitted to the site
 } TsubasaSettings;
 
 // The shield (Tsubasa's ad and tracker blocker, and dangerous-site warnings): a global, safe to
@@ -400,8 +410,15 @@ uint32_t tsubasa_core_page_shift(TsubasaCore*, TsubasaId id, int32_t by);
 // Puts a page before `before` in its space (0: at the end), as a drop in the tab bar does.
 uint32_t tsubasa_core_page_place(TsubasaCore*, TsubasaId id, TsubasaId before);
 // 0 ⅓ … 3 full; 1000 + thousandths of the strip: a width of its own (dragged); 10000 + points: dragged
-// narrower than 600 pt, kept in points on every screen.
+// narrower than 600 pt, kept in points on every screen; 20000 + points: fitted to its site (20000:
+// not measured yet, as wide as the strip).
 void tsubasa_core_page_width(TsubasaCore*, TsubasaId id, uint32_t width);
+// 1 if the view layer should measure the page for its site's width (fitted, awake, on a site it
+// isn't fitted to yet); it answers with tsubasa_core_page_fit.
+uint32_t tsubasa_core_page_fit_wanted(TsubasaCore*, TsubasaId id);
+// The page's site is built `points` wide (more than the strip: it fills any width): the page fits
+// it from now on, and the site is remembered.
+void tsubasa_core_page_fit(TsubasaCore*, TsubasaId id, float points);
 // Dragging a page's edge: it becomes `points` wide (at least 320, at most the strip), as a share of
 // the strip (narrower than 600 pt: in points).
 void tsubasa_core_page_drag_width(TsubasaCore*, TsubasaId id, float points);
@@ -578,6 +595,31 @@ char* tsubasa_core_sync_message(TsubasaCore*, const char* code, const char* sinc
 char* tsubasa_core_sync_receive(TsubasaCore*, const char* code, const char* blob);
 // This device's id in sync.
 char* tsubasa_core_sync_device(TsubasaCore*);
+
+// Apple Passwords, through the Passwords app's browser helper (applepw.rs): the view layer runs the
+// helper and carries its messages (native messaging). Each call answers with JSON, valid until the
+// next call on it: {"send": [messages for the helper], "events": [{"kind": "ready" | "need-pin" |
+// "paired" | "pin-rejected" (why) | "codes" | "failed" (cmd, status) | "logins" (host, never, auth: fills ask for Touch ID, logins: [{user, site, title}]) | "password"
+// (host, user, password) | "saved" (host, user) | "unavailable" (why)}]}. Requests made before
+// pairing wait for it (pairing asks for the code macOS shows: need-pin, then _pin).
+typedef struct TsubasaApplePasswords TsubasaApplePasswords;
+TsubasaApplePasswords* tsubasa_applepw_new(void);
+void tsubasa_applepw_free(TsubasaApplePasswords*);
+const char* tsubasa_applepw_start(TsubasaApplePasswords*);
+const char* tsubasa_applepw_receive(TsubasaApplePasswords*, const char* message);
+const char* tsubasa_applepw_pin(TsubasaApplePasswords*, const char* pin);
+// Starts pairing now (macOS shows its code), unless paired or pairing already.
+const char* tsubasa_applepw_pair(TsubasaApplePasswords*);
+const char* tsubasa_applepw_cancel_pin(TsubasaApplePasswords*);
+// One-time codes for a page (Passwords' verification codes, Messages, Mail): event "codes" (codes:
+// [{code, source, domain, user}]).
+const char* tsubasa_applepw_codes(TsubasaApplePasswords*, const char* url);
+// Opens the Passwords app at a site's logins (new: at a new password for the site); no pairing.
+const char* tsubasa_applepw_open(TsubasaApplePasswords*, const char* host, uint32_t new_password);
+const char* tsubasa_applepw_logins(TsubasaApplePasswords*, const char* host);
+const char* tsubasa_applepw_password(TsubasaApplePasswords*, const char* site, const char* user);
+const char* tsubasa_applepw_save(TsubasaApplePasswords*, const char* host, const char* user, const char* password);
+uint32_t tsubasa_applepw_paired(TsubasaApplePasswords*);
 
 #ifdef __cplusplus
 }

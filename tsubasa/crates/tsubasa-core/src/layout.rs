@@ -67,6 +67,8 @@ pub fn col_width(w: Width, avail: f32, gap: f32) -> f32 {
     match w {
         Width::Custom(p) => (avail * f32::from(p) / 1000.0).clamp(floor, avail).round(),
         Width::Points(p) => f32::from(p).min(avail).round(),
+        Width::Fit(0) => avail,
+        Width::Fit(p) => f32::from(p).clamp(floor, avail).round(),
         w => {
             let at = Width::ALL.iter().position(|x| *x == w).unwrap_or(3);
             let v = Width::ALL[at..].iter().map(|w| preset(*w)).find(|v| *v >= floor - 0.5).unwrap_or(avail);

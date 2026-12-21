@@ -32,7 +32,7 @@ typedef uint64_t TsubasaTab;
 // Make the tab active (Chrome's active tab) and give its page keyboard focus.
 - (void)tsubasaActivateTab:(TsubasaTab)tab;
 - (void)tsubasaCloseTab:(TsubasaTab)tab;
-// 0 back, 1 forward, 2 reload.
+// 0 back, 1 forward, 2 reload, 3 duplicate (a copy beside it, with its history).
 - (void)tsubasaNavigateTab:(TsubasaTab)tab action:(uint32_t)action;
 // Text from the command panel: an address or a search (the browser decides).
 // `tab` 0: a new tab right of the focused page; otherwise load it there.

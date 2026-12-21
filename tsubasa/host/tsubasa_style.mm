@@ -54,9 +54,9 @@ void TsubasaSetAppearance(NSView* view, const TsubasaLook& look) {
 }
 
 NSString* TsubasaLookKey(const TsubasaLook& look) {
-  return [NSString stringWithFormat:@"%u|%.3f|%.3f,%.3f,%.3f|%.3f,%.3f,%.3f|%u|%u|%u", look.dark, look.ui, look.fg.r, look.fg.g,
+  return [NSString stringWithFormat:@"%u|%.3f|%.3f,%.3f,%.3f|%.3f,%.3f,%.3f|%u|%u|%u|%u,%.1f", look.dark, look.ui, look.fg.r, look.fg.g,
                                     look.fg.b, look.accent.r, look.accent.g, look.accent.b, look.bar_top, look.window_buttons,
-                                    look.tab_titles * 2 + look.ai_tab_titles];
+                                    look.tab_titles * 2 + look.ai_tab_titles, look.concentric, look.radius];
 }
 
 NSAppearance* TsubasaAppearance(const TsubasaLook& look) {
@@ -71,15 +71,21 @@ TsubasaLook TsubasaGlassLook(TsubasaLook look) {
   return look;
 }
 
+CGFloat TsubasaGlassBleed(void) {
+  if (@available(macOS 27.0, *)) return 3;
+  return 0;
+}
+
 void TsubasaShadeGlass(NSView* glass, CGFloat radius) {
   NSView* content = TsubasaGlassContent(glass);
   content.wantsLayer = YES;
   CALayer* shade = [CALayer layer];
   shade.name = @"tsubasa-shade";
   shade.backgroundColor = TsubasaGlassTint().CGColor;
-  shade.cornerRadius = radius;
+  const CGFloat bleed = TsubasaGlassBleed();
+  shade.cornerRadius = radius + bleed;
   shade.cornerCurve = kCACornerCurveContinuous;
-  shade.frame = content.layer.bounds;
+  shade.frame = CGRectInset(content.layer.bounds, -bleed, -bleed);
   shade.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
   shade.actions = @{@"bounds" : NSNull.null, @"position" : NSNull.null, @"cornerRadius" : NSNull.null};
   [content.layer insertSublayer:shade atIndex:0];
@@ -128,7 +134,8 @@ NSView* TsubasaGlassContent(NSView* glass) {
 
 void TsubasaSetGlassRadius(NSView* glass, CGFloat radius) {
   for (CALayer* l in TsubasaGlassContent(glass).layer.sublayers) {
-    if ([l.name isEqualToString:@"tsubasa-shade"] && l.cornerRadius != radius) l.cornerRadius = radius;
+    const CGFloat r = radius + TsubasaGlassBleed();
+    if ([l.name isEqualToString:@"tsubasa-shade"] && l.cornerRadius != r) l.cornerRadius = r;
   }
   if (@available(macOS 26, *)) {
     if ([glass isKindOfClass:NSGlassEffectView.class]) {
