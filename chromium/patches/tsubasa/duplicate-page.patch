@@ -1,0 +1,38 @@
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -32,7 +32,7 @@ typedef uint64_t TsubasaTab;
+ // Make the tab active (Chrome's active tab) and give its page keyboard focus.
+ - (void)tsubasaActivateTab:(TsubasaTab)tab;
+ - (void)tsubasaCloseTab:(TsubasaTab)tab;
+-// 0 back, 1 forward, 2 reload.
++// 0 back, 1 forward, 2 reload, 3 duplicate (a copy beside it, with its history).
+ - (void)tsubasaNavigateTab:(TsubasaTab)tab action:(uint32_t)action;
+ // Text from the command panel: an address or a search (the browser decides).
+ // `tab` 0: a new tab right of the focused page; otherwise load it there.
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -22,6 +22,7 @@
+ #include "base/strings/string_split.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+ #include "third_party/blink/public/mojom/window_features/window_features.mojom.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -2652,6 +2653,12 @@ void PageHost::StartBrowserStrip() {
+         nav.GoForward();
+       } else if (action == 2) {
+         nav.Reload(content::ReloadType::NORMAL, /*check_for_repost=*/true);
++      } else if (action == 3) {
++        // A copy of the page with its history (Chrome's Duplicate Tab); Tsubasa puts it beside it.
++        const int index = strip->model_->GetIndexOfWebContents(contents);
++        if (index != TabStripModel::kNoTab && chrome::CanDuplicateTabAt(strip->browser_, index)) {
++          chrome::DuplicateTabAt(strip->browser_, index);
++        }
+       }
+     };
+     Profile* profile = profile_.get();

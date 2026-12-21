@@ -30,3 +30,6 @@ tsubasa/passkeys.patch
 tsubasa/apple-signin.patch
 tsubasa/search-engines.patch
 tsubasa/auth-session.patch
+tsubasa/link-menu.patch
+tsubasa/pip-place.patch
+tsubasa/duplicate-page.patch
