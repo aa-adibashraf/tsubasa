@@ -20,6 +20,7 @@ NSString* Str(const char* s) {
 }
 
 NSString* WidthLabel(uint32_t w) {
+  if (w >= 20000) return @"Fit";  // fitted to its site
   if (w >= 10000) return [NSString stringWithFormat:@"%u pt", w - 10000];  // dragged narrow: points
   if (w >= 1000) return [NSString stringWithFormat:@"%u%%", (w - 1000 + 5) / 10];  // dragged to its own
   switch (w) {
@@ -1015,15 +1016,22 @@ NSColor* AuroraColour(int i) {
     return;
   }
   if (event.clickCount == 2) {
-    // Back to the nearest preset width.
+    // As wide as its site is built for; a page with nothing to measure (asleep, a new tab page)
+    // goes back to the nearest preset width.
     const CGFloat f = _stripWidth > 0 ? _pageWidth / _stripWidth : 0.5;
-    const CGFloat presets[] = {1.0 / 3, 0.5, 2.0 / 3, 1.0};
-    uint32_t best = 1;
-    for (uint32_t i = 0; i < 4; ++i) {
-      if (std::abs(presets[i] - f) < std::abs(presets[best] - f)) best = i;
-    }
-    tsubasa_core_page_width(_host.core, _tab, best);
-    [_host wake];
+    const TsubasaTab tab = _tab;
+    __weak id<TsubasaViewsHost> host = _host;
+    [_host fitTab:tab
+             done:^(BOOL fitted) {
+               if (fitted || !host) return;
+               const CGFloat presets[] = {1.0 / 3, 0.5, 2.0 / 3, 1.0};
+               uint32_t best = 1;
+               for (uint32_t i = 0; i < 4; ++i) {
+                 if (std::abs(presets[i] - f) < std::abs(presets[best] - f)) best = i;
+               }
+               tsubasa_core_page_width(host.core, tab, best);
+               [host wake];
+             }];
     return;
   }
   _downX = [self.superview convertPoint:event.locationInWindow fromView:nil].x;
@@ -1491,6 +1499,7 @@ static const CGFloat kDevRing = 6;
   TsubasaPassView* _controls;
   TsubasaFavicon* _fav;
   TsubasaControl* _address;
+  TsubasaControl* _site;  // the site card: pop out, copy link, zoom, notifications and the rest
   NSTextField* _domain;
   TsubasaControl* _back;
   TsubasaControl* _forward;
@@ -1566,6 +1575,12 @@ static const CGFloat kDevRing = 6;
     _domain = TsubasaLabel(@"", TsubasaFont(11.5, NSFontWeightMedium), NSColor.labelColor);
     [_address addSubview:_fav];
     [_address addSubview:_domain];
+    _site = [self control:^(TsubasaGrip* g) {
+      tsubasa_core_focus(g.host.core, g.tab);
+      [g.host wake];
+      TsubasaShowSiteCard(g.host, g.tab, g->_site);
+    }];
+    _site.toolTip = @"Site: pop out, copy link, zoom, notifications and more";
     _back = [self control:^(TsubasaGrip* g) { [g page:0]; }];
     _forward = [self control:^(TsubasaGrip* g) { [g page:1]; }];
     _reload = [self control:^(TsubasaGrip* g) { [g page:2]; }];
@@ -1899,8 +1914,21 @@ static const CGFloat kDevRing = 6;
     [self setOpen:YES];
     return;
   }
+  [self closeAfterHover:token];
+}
+
+// The pointer left: the grip closes a moment later, unless it came back, or the site card is up
+// from it (it stays open under the card, and closes once the card goes).
+- (void)closeAfterHover:(NSUInteger)token {
+  __weak TsubasaGrip* weak = self;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-    if (token == self->_hoverToken && !self->_finding) [self setOpen:NO];
+    TsubasaGrip* me = weak;
+    if (!me || token != me->_hoverToken || me->_finding) return;
+    if (TsubasaSiteCardShownFor(me.tab)) {
+      [me closeAfterHover:token];
+      return;
+    }
+    [me setOpen:NO];
   });
 }
 
@@ -1953,7 +1981,8 @@ static const CGFloat kDevRing = 6;
                  {_pip, _pipState == 2 ? @"pip.remove" : @"pip.enter"},
                  {_boost, _boostPeek ? @"eye" : _boostBroken ? @"wand.and.rays" : @"wand.and.stars"},
                  {_pinButton, _pinnedNow ? @"pin.slash" : @"pin"},
-                 {_devButton, @"chevron.left.forwardslash.chevron.right"}, {_close, @"xmark"}};
+                 {_devButton, @"chevron.left.forwardslash.chevron.right"}, {_close, @"xmark"},
+                 {_site, @"slider.horizontal.3"}};
   for (auto& b : buttons) {
     NSImageView* iv = b.c.subviews.firstObject;
     if (iv && rescaled) {
@@ -1966,7 +1995,7 @@ static const CGFloat kDevRing = 6;
     }
     iv.contentTintColor = b.c == _devButton && _developer ? TsubasaDeveloperColor() : b.c == _boost && _boostBroken ? NSColor.systemRedColor : ink;
   }
-  for (TsubasaControl* c in @[ _address, _back, _forward, _reload, _shield, _pip, _boost, _pinButton, _width, _devButton, _close ]) {
+  for (TsubasaControl* c in @[ _address, _site, _back, _forward, _reload, _shield, _pip, _boost, _pinButton, _width, _devButton, _close ]) {
     c.hoverFill = TsubasaFg(look, 0.10);
   }
   _shieldCount.font = TsubasaMono(9.5 * ui, NSFontWeightSemibold);
@@ -1979,7 +2008,10 @@ static const CGFloat kDevRing = 6;
   _fav.frame = NSMakeRect(8, (h - fs) / 2, fs, fs);
   const CGFloat lh = _domain.intrinsicContentSize.height;
   _domain.frame = NSMakeRect(14 + fs, (h - lh) / 2, dw, lh);
-  x = NSMaxX(_address.frame) + 2;
+  x = NSMaxX(_address.frame);
+  // The site card's button, right by the site's name.
+  _site.frame = NSMakeRect(x, 3, h, h);
+  x += h + 2;
   for (TsubasaControl* c in @[ _back, _forward, _reload ]) {
     c.frame = NSMakeRect(x, 3, h, h);
     x += h;
@@ -2012,7 +2044,7 @@ static const CGFloat kDevRing = 6;
   x += h;
   _close.frame = NSMakeRect(x, 3, h, h);
   x += h + pad;
-  for (TsubasaControl* c in @[ _back, _forward, _reload, _shield, _pip, _boost, _pinButton, _devButton, _close ]) {
+  for (TsubasaControl* c in @[ _site, _back, _forward, _reload, _shield, _pip, _boost, _pinButton, _devButton, _close ]) {
     NSImageView* iv = c.subviews.firstObject;
     iv.frame = NSMakeRect(0, 0, h, h);
   }

@@ -171,7 +171,10 @@ pub fn save(r: &Tsubasa, path: &str) -> rusqlite::Result<()> {
     let st = &r.m.settings;
     // ⌘T's pinned sites: a line each, name and address split by a tab.
     let pins: String = st.pins.iter().map(|p| format!("{}\t{}", p.name.replace(['\t', '\n'], " "), p.url.replace(['\t', '\n'], ""))).collect::<Vec<_>>().join("\n");
-    let meta: [(&str, String); 24] = [
+    let fits: String = st.fit_sites.iter().map(|(h, w)| format!("{}\t{w}", h.replace(['\t', '\n'], ""))).collect::<Vec<_>>().join("\n");
+    let meta: [(&str, String); 27] = [
+        ("new_tab_width", st.new_tab_width.code().to_string()),
+        ("fit_sites", fits),
         ("pins", pins),
         ("shield", u8::from(st.shield).to_string()),
         ("agent_reach", st.agent_reach.to_string()),
@@ -181,7 +184,8 @@ pub fn save(r: &Tsubasa, path: &str) -> rusqlite::Result<()> {
         ("version", "2".into()),
         ("current", r.m.current.to_string()),
         ("spacing", idx(&Spacing::ALL, st.spacing).to_string()),
-        ("corners", u8::from(st.corners == Corners::Round).to_string()),
+        ("corners", idx(&Corners::ALL, st.corners).to_string()),
+        ("concentric", u8::from(st.concentric).to_string()),
         ("ring", idx(&RINGS, st.ring).to_string()),
         ("folders", u8::from(st.folders == FolderStyle::Outline).to_string()),
         ("bar", u8::from(st.bar == BarPos::Top).to_string()),
@@ -367,7 +371,8 @@ pub fn load(path: &str) -> rusqlite::Result<Option<Saved>> {
         }
     }
     if let Some(v) = num("corners") {
-        settings.corners = if v == 1 { Corners::Round } else { Corners::Squircle };
+        // 2 was "Concentric" as a third shape (one build, 2026-12-21): squircles that follow the window.
+        settings.corners = if v == 2 { Corners::Squircle } else { at(&Corners::ALL, v) };
     }
     if let Some(v) = num("ring") {
         settings.ring = at(&RINGS, v);
@@ -385,6 +390,7 @@ pub fn load(path: &str) -> rusqlite::Result<Option<Saved>> {
         settings.sweep_hours = v.clamp(1, 24 * 30) as u32;
     }
     let flag = |k: &str, d: bool| num(k).map_or(d, |v| v != 0);
+    settings.concentric = flag("concentric", settings.concentric);
     settings.peek_pinned = flag("peek_pinned", settings.peek_pinned);
     settings.peek_shift = flag("peek_shift", settings.peek_shift);
     settings.peek_cross_site = flag("peek_cross_site", settings.peek_cross_site);
@@ -399,6 +405,22 @@ pub fn load(path: &str) -> rusqlite::Result<Option<Saved>> {
     settings.agent_pages = num("agent_pages").map_or(0, |v| v.clamp(0, 2) as u8);
     if let Some(v) = meta.get("shield_off") {
         settings.shield_off = v.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+    }
+    if let Some(v) = num("new_tab_width") {
+        // A preset or fitted; never a dragged width.
+        settings.new_tab_width = match Width::from_code(v.max(0) as u32) {
+            Width::Fit(_) => Width::Fit(0),
+            w @ (Width::Third | Width::Half | Width::TwoThirds | Width::Full) => w,
+            _ => Width::Half,
+        };
+    }
+    if let Some(v) = meta.get("fit_sites") {
+        settings.fit_sites = v
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .filter_map(|(h, w)| Some((h.to_string(), w.parse::<u16>().ok()?)))
+            .filter(|(h, w)| !h.is_empty() && *w > 0)
+            .collect();
     }
     if let Some(v) = meta.get("pip_off") {
         settings.pip_off = v.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
@@ -704,6 +726,23 @@ mod tests {
         assert_eq!(back.m.spaces[1].pages[0].id, 12);
         // Every page came back through a tab already open: nothing left to ask for.
         assert!(!back.commands.iter().any(|c| matches!(c, Command::Restore(_))));
+    }
+
+    #[test]
+    fn new_tab_width_and_fitted_sites_come_back() {
+        let path = tmp("fits");
+        let mut r = Tsubasa::browser((1440.0, 900.0), 2.0);
+        r.add_tab(blank_page(1), true, true);
+        r.page_mut(1).unwrap().url = "https://a.example/".into();
+        r.m.settings.new_tab_width = Width::Fit(0);
+        r.fit_page(1, 1100.0);
+        r.m.settings.remember_fit("wide.example", 60_000);
+        save(&r, &path).unwrap();
+        let saved = load(&path).unwrap().unwrap();
+        assert_eq!(saved.settings.new_tab_width, Width::Fit(0));
+        assert_eq!(saved.settings.fit_for("a.example"), Some(1100));
+        assert_eq!(saved.settings.fit_for("wide.example"), Some(60_000));
+        assert_eq!(saved.pages[0].width, Width::Fit(1100));
     }
 
     #[test]

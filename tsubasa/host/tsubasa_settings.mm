@@ -336,9 +336,9 @@ static NSString* HostOrURL(NSString* url) {
   NSDictionary<NSString*, NSString*>* details = @{
     @"General" : @"How Tsubasa starts, and how you move between pages.",
     @"Spaces" : @"This space's name, icon and wallpaper. Its colours live with the space, in its button.",
-    @"Layout" : @"Spacing, corners, the focus ring, folders and the tab bar.",
+    @"Layout" : @"Spacing, how wide new tabs open, corners, the focus ring, folders and the tab bar.",
     @"Links & Peek" : @"Which links open in Peek, a page floating over the strip.",
-    @"Passwords" : @"Your passwords from Apple's Passwords app, through iCloud Passwords.",
+    @"Passwords" : @"Your passwords from Apple's Passwords app: macOS's own AutoFill, and iCloud Passwords.",
     @"Boosts" : @"Your own changes to sites, seen only in your Tsubasa. Each keeps what it's for, so an agent can repair it when the site changes.",
     @"Agents" : @"Your coding agents can use Tsubasa: they work in their own space, in the background, signed in as you.",
     @"About" : @"Pages side by side on a strip. Built on ungoogled-chromium.",
@@ -602,9 +602,35 @@ static NSString* HostOrURL(NSString* url) {
                                   [me set:0 to:static_cast<uint32_t>(i)];
                                 }];
                    }],
-               [me row:@"Corners" detail:nil words:@"corners radius squircle round" control:^NSView* {
-                 return [me choice:@[ @"Squircle", @"Round" ] selected:look.continuous ? 0 : 1 change:^(NSInteger i) {
+               [me row:@"New tabs open"
+                    detail:@"Fit: as wide as each site is built for, up to the window, so there's little empty space beside it. "
+                           @"Double-click a page's edge to fit it."
+                     words:@"new tab width default size third half full fit site wide narrow"
+                   control:^NSView* {
+                     TsubasaSettings st;
+                     tsubasa_core_settings(me->_host.core, &st);
+                     return [me choice:@[ @"⅓", @"½", @"⅔", @"Full", @"Fit" ]
+                              selected:st.new_tab_width
+                                change:^(NSInteger i) {
+                                  [me set:19 to:static_cast<uint32_t>(i)];
+                                }];
+                   }],
+               [me row:@"Corners"
+                    detail:nil
+                     words:@"corners radius squircle round shape"
+                   control:^NSView* {
+                 return [me choice:@[ @"Squircle", @"Round" ]
+                          selected:look.continuous ? 0 : 1
+                            change:^(NSInteger i) {
                    [me set:1 to:static_cast<uint32_t>(i)];
+                 }];
+               }],
+               [me row:@"Concentric window"
+                    detail:@"The window's own corners round to match the pages inside it, in either shape."
+                     words:@"corners concentric nested window edge radius follow frame"
+                   control:^NSView* {
+                 return [me toggle:look.concentric != 0 change:^(BOOL on) {
+                   [me set:20 to:on ? 1 : 0];
                  }];
                }],
                [me row:@"Focus" detail:@"How the focused page stands out." words:@"focus ring glow hairline lift" control:^NSView* {
@@ -685,20 +711,45 @@ static NSString* HostOrURL(NSString* url) {
                    ]] ];
   });
 
-  // Apple Passwords: iCloud Passwords (Apple's extension) set up, in the bar, and able to reach
-  // the Passwords app; or what's missing, with the one thing to do about it.
+  // Apple Passwords: macOS's own AutoFill in the page (tsubasa_passwords.mm), on or off; and
+  // iCloud Passwords (Apple's extension, which can also save new ones) set up, in the bar, and
+  // able to reach the Passwords app; or what's missing, with the one thing to do about it.
   TsubasaSettingSection* passwords = section(@"Passwords", @"key.fill", NSColor.systemBlueColor, ^NSArray* {
     TsubasaSettingsWindow* me = weak;
     id<TsubasaViewsHost> host = me->_host;
     NSDictionary* st = host.applePasswords;
     __weak id<TsubasaViewsHost> weakHost = host;
+    NSMutableArray* macRows = [NSMutableArray array];
+    if (TsubasaMacAutoFillAvailable()) {
+      const BOOL on = TsubasaMacAutoFillOn();
+      NSString* why = TsubasaPasswordsUnavailable();
+      NSString* detail = why ?: @"Your logins from the Passwords app under a site's login fields, only that site's, and new ones saved "
+                                @"to Passwords as you sign in. macOS asks for a code once each time Tsubasa opens.";
+      [macRows addObject:[me row:@"AutoFill from Passwords"
+                          detail:detail
+                           words:@"passwords autofill keychain icloud touch id fill login sign in codes one-time macos native safari"
+                         control:^NSView* {
+                           return [me toggle:on change:^(BOOL want) {
+                             TsubasaSetMacAutoFillOn(want);
+                           }];
+                         }]];
+      [macRows addObject:[me row:@"Passwords app"
+                          detail:nil
+                           words:@"passwords app open keychain"
+                         control:^NSView* {
+                           return [me button:@"Open Passwords" press:^(NSButton*) {
+                             TsubasaOpenPasswordsApp();
+                           }];
+                         }]];
+    }
+    NSArray* mac = macRows.count ? @[ [me group:@"On this Mac" rows:macRows] ] : @[];
     NSMutableArray* rows = [NSMutableArray array];
     if (!st) {
       [rows addObject:[me row:@"iCloud Passwords"
                        detail:@"This build of the browser can't set it up yet."
                         words:@"passwords icloud apple keychain extension"
                       control:nil]];
-      return @[ [me group:@"Apple Passwords" rows:rows] ];
+      return [mac arrayByAddingObject:[me group:@"iCloud Passwords" rows:rows]];
     }
     const BOOL installed = [st[@"installed"] boolValue], enabled = [st[@"enabled"] boolValue];
     NSString* hostState = [st[@"host"] isKindOfClass:NSString.class] ? st[@"host"] : @"missing";
@@ -759,11 +810,13 @@ static NSString* HostOrURL(NSString* url) {
                         words:@"passwords icloud helper native messaging missing"
                       control:nil]];
     }
-    [rows addObject:[me row:@"Fill on a page"
-                     detail:@"⌘T › Fill Password goes to the page’s login field."
-                      words:@"passwords fill autofill login sign in"
-                    control:nil]];
-    return @[ [me group:@"Apple Passwords" rows:rows] ];
+    if (!TsubasaMacAutoFillOnThisLaunch()) {
+      [rows addObject:[me row:@"Fill on a page"
+                       detail:@"⌘T › Fill Password goes to the page’s login field."
+                        words:@"passwords fill autofill login sign in"
+                      control:nil]];
+    }
+    return [mac arrayByAddingObject:[me group:@"iCloud Passwords" rows:rows]];
   });
 
   TsubasaSettingSection* boosts = section(@"Boosts", @"wand.and.stars", NSColor.systemPinkColor, ^NSArray* {
@@ -1769,9 +1822,10 @@ static NSString* HostOrURL(NSString* url) {
   const uint32_t nr = tsubasa_core_link_rules(host.core, lr, 64);
   for (uint32_t i = 0; i < nr; ++i) [rules appendFormat:@"%s>%u,", lr[i].pattern, lr[i].space];
   for (uint32_t i = 0; i < n; ++i) [rules appendFormat:@"%@;", Str(list[i].name)];
-  [rules appendFormat:@"ai%u wk%u", s.ai_names, s.wake_on_focus];
+  [rules appendFormat:@"ai%u wk%u nt%u", s.ai_names, s.wake_on_focus, s.new_tab_width];
   // Apple Passwords' state comes from the browser, not the core.
   NSDictionary* pw = host.applePasswords;
+  [rules appendFormat:@"maf%d%@", TsubasaMacAutoFillOn(), TsubasaPasswordsUnavailable() ?: @""];
   [rules appendFormat:@"pw%@%@%@%@%@", pw[@"installed"], pw[@"enabled"], pw[@"host"], pw[@"manifest"], pw[@"program"]];
   for (uint32_t i = 0; i < n; ++i) [rules appendFormat:@"iso%u", list[i].isolated];
   for (NSDictionary* b in TsubasaBoostRows()) {

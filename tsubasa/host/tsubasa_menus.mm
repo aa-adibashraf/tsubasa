@@ -319,6 +319,9 @@ NSMenu* TsubasaPageMenu(id<TsubasaViewsHost> host, TsubasaTab tab) {
           tsubasa_core_page(weak.core, tab, 2);
           wake();
         })];
+  [menu addItem:Item(@"Duplicate page", @"plus.square.on.square", ^{
+          [weak duplicateTab:tab];
+        })];
   [menu addItem:Item(@"Rename page…", @"character.cursor.ibeam", ^{
           [weak renameTab:tab];
         })];
@@ -398,6 +401,13 @@ NSMenu* TsubasaPageMenu(id<TsubasaViewsHost> host, TsubasaTab tab) {
     it.state = w == width ? NSControlStateValueOn : NSControlStateValueOff;
     [widths addItem:it];
   }
+  [widths addItem:NSMenuItem.separatorItem];
+  NSMenuItem* fit = Item(@"Fit the site", nil, ^{
+    [weak fitTab:tab done:nil];
+  });
+  fit.state = width >= 20000 ? NSControlStateValueOn : NSControlStateValueOff;
+  fit.toolTip = @"As wide as the site is built for. Double-click the page's edge to do the same.";
+  [widths addItem:fit];
   widthItem.submenu = widths;
   [menu addItem:widthItem];
 

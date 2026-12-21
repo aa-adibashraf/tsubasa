@@ -186,6 +186,12 @@ pub struct Tsubasa {
     /// Something of the view layer's is up (a popover, a new space's theme): an empty space's ⌘T
     /// waits until it's gone, so it never pushes it away.
     pub hold_panel: bool,
+    /// The site each fitted page was last fitted to (`Width::Fit`): a page going to another site
+    /// is fitted again.
+    fitted: std::collections::HashMap<PageId, String>,
+    /// Pages opened beside the focused one without focus (⌘-clicks), in a row: the page they were
+    /// opened from and the last one. The next goes after it, so they keep their order.
+    beside: Option<(PageId, PageId)>,
 }
 
 /// A page for a new tab, before the browser has told us its title and address.
@@ -253,6 +259,8 @@ impl Tsubasa {
             restored_ord: std::collections::HashMap::new(),
             empty_opened: None,
             hold_panel: false,
+            fitted: std::collections::HashMap::new(),
+            beside: None,
         };
         r.reveal_focus(true);
         r
@@ -665,6 +673,21 @@ impl Tsubasa {
             self.m.open(p, now);
             if !active {
                 self.m.space_mut().focus = prev;
+                // After the ones opened from the same page just before (⌘-clicks in a row).
+                if let (Some(from), Some((was_from, last))) = (prev, self.beside)
+                    && from == was_from
+                {
+                    let s = self.m.space_mut();
+                    if let (Some(at), Some(after)) = (s.index_of(id), s.index_of(last)) {
+                        let page = s.pages.remove(at);
+                        let after = if after > at { after - 1 } else { after };
+                        s.pages.insert(after + 1, page);
+                        s.normalise();
+                    }
+                }
+                self.beside = prev.map(|f| (f, id));
+            } else {
+                self.beside = None;
             }
         }
         // A floating page never takes the strip's focus.
@@ -796,12 +819,87 @@ impl Tsubasa {
         let Some(si) = self.m.space_of(id) else { return };
         let Some(pg) = self.m.spaces[si].page_mut(id) else { return };
         pg.width = width;
+        self.fitted.remove(&id);
         self.dirty = true;
         self.changed = true;
         if si == self.m.current {
             let l = self.layout();
             self.scroll = self.scroll.clamp(0.0, l.max_scroll(self.m.size.0));
             self.anim.retarget(&l, self.m.space().focus, self.scroll, true);
+        }
+    }
+
+    /// The site a fitted page is on, if it isn't fitted to it yet (a web page).
+    fn fit_site(&self, id: PageId) -> Option<String> {
+        let p = self.m.spaces.iter().find_map(|s| s.page(id))?;
+        if !matches!(p.width, Width::Fit(_)) || !(p.url.starts_with("https://") || p.url.starts_with("http://")) {
+            return None;
+        }
+        let host = crate::shield::host_of(&p.url)?;
+        (self.fitted.get(&id) != Some(&host)).then_some(host)
+    }
+
+    /// A fitted page has an address: if its site's width is remembered it takes it at once, and
+    /// needs no measuring.
+    pub fn fit_known(&mut self, id: PageId) {
+        let Some(host) = self.fit_site(id) else { return };
+        if let Some(w) = self.m.settings.fit_for(&host) {
+            self.set_fit(id, host, w);
+        }
+    }
+
+    /// The view layer should measure the page: fitted, awake, and on a site it isn't fitted to yet.
+    pub fn fit_wanted(&self, id: PageId) -> bool {
+        self.m.spaces.iter().find_map(|s| s.page(id)).is_some_and(|p| p.state == PageState::Awake) && self.fit_site(id).is_some()
+    }
+
+    /// The page measured `points` wide (its site's width; at least `COMFORT_WIDTH`, more than the
+    /// strip for a site that fills any width): it fits it. A page that wasn't fitted becomes
+    /// fitted (a double-click on its edge). The site is remembered only when it came out narrower
+    /// than the strip: filling this strip says nothing about a wider window (and a page that
+    /// fills opens as wide as the strip anyway, so there's nothing to save it from).
+    pub fn fit_page(&mut self, id: PageId, points: f32) {
+        let Some(url) = self.m.spaces.iter().find_map(|s| s.page(id)).map(|p| p.url.clone()) else { return };
+        let w = points.round().clamp(1.0, f32::from(u16::MAX)) as u16;
+        let Some(host) = crate::shield::host_of(&url).filter(|_| url.starts_with("http")) else {
+            self.set_width(id, Width::Fit(w));
+            return;
+        };
+        let avail = self.m.size.0 - 2.0 * self.m.metrics().pad;
+        if f32::from(w) < avail - 1.0 {
+            self.m.settings.remember_fit(&host, w);
+            self.dirty = true;
+        }
+        self.set_fit(id, host, w);
+    }
+
+    fn set_fit(&mut self, id: PageId, host: String, w: u16) {
+        self.set_width(id, Width::Fit(w));
+        self.fitted.insert(id, host);
+    }
+
+    /// A page's width, the strip easing to it (a focused page kept in view). A width that isn't
+    /// fitted stops it following its sites.
+    pub fn set_width(&mut self, id: PageId, width: Width) {
+        if !matches!(width, Width::Fit(_)) {
+            self.fitted.remove(&id);
+        }
+        let Some(si) = self.m.space_of(id) else { return };
+        let Some(pg) = self.m.spaces[si].page_mut(id) else { return };
+        if pg.width == width {
+            return;
+        }
+        pg.width = width;
+        self.dirty = true;
+        self.changed = true;
+        if si == self.m.current {
+            if self.m.space().focus == Some(id) {
+                self.reveal_focus(false);
+            } else {
+                let l = self.layout();
+                self.scroll = self.scroll.clamp(0.0, l.max_scroll(self.m.size.0));
+                self.anim.retarget(&l, self.m.space().focus, self.scroll, false);
+            }
         }
     }
 
@@ -1101,6 +1199,7 @@ impl Tsubasa {
     pub fn remove_tab(&mut self, id: PageId) {
         self.dirty = true;
         self.fresh.remove(&id);
+        self.fitted.remove(&id);
         self.reopening.remove(&id);
         self.agent_pages.remove(&id);
         if self.pending_move.is_some_and(|m| m.id == id) {
@@ -2192,6 +2291,86 @@ mod tests {
         assert_eq!(r.m.space().page(1).unwrap().width, Width::Points(320));
         r.drag_width(1, 700.0);
         assert!(matches!(r.m.space().page(1).unwrap().width, Width::Custom(_)));
+    }
+
+    #[test]
+    fn a_fitted_page_takes_its_sites_width_and_follows_it_to_other_sites() {
+        let mut r = tsubasa_with_tabs(2);
+        let avail = 1440.0 - 2.0 * r.m.metrics().pad;
+        let w = |r: &Tsubasa| r.layout().col(1).unwrap().rect.w;
+        r.set_width(1, Width::Fit(0));
+        // Not measured yet: as wide as the strip; a new tab page isn't measured.
+        assert_eq!(w(&r), avail.round());
+        r.page_mut(1).unwrap().url = "chrome://newtab/".into();
+        assert!(!r.fit_wanted(1));
+        r.page_mut(1).unwrap().url = "https://www.example.com/a".into();
+        r.fit_known(1);
+        assert!(r.fit_wanted(1));
+        r.fit_page(1, 1012.4);
+        assert_eq!(r.m.space().page(1).unwrap().width, Width::Fit(1012));
+        assert_eq!(w(&r), 1012.0);
+        assert_eq!(r.m.settings.fit_for("example.com"), Some(1012));
+        // Same site: nothing to measure. Another: measured again; back: remembered, at once.
+        r.page_mut(1).unwrap().url = "https://example.com/b".into();
+        r.fit_known(1);
+        assert!(!r.fit_wanted(1));
+        r.page_mut(1).unwrap().url = "https://news.test/".into();
+        r.fit_known(1);
+        assert!(r.fit_wanted(1));
+        // A site that fills any width: the whole strip, not remembered (a wider window may show
+        // where it ends). Never narrower than a comfortable width.
+        r.fit_page(1, 60_000.0);
+        assert_eq!(w(&r), avail.round());
+        assert_eq!(r.m.settings.fit_for("news.test"), None);
+        r.page_mut(1).unwrap().url = "https://example.com/c".into();
+        r.fit_known(1);
+        assert!(!r.fit_wanted(1));
+        assert_eq!(w(&r), 1012.0);
+        r.fit_page(1, 300.0);
+        assert_eq!(w(&r), crate::model::COMFORT_WIDTH);
+        // Dragged or set to a preset, it stops following sites.
+        r.drag_width(1, 800.0);
+        r.page_mut(1).unwrap().url = "https://other.test/".into();
+        r.fit_known(1);
+        assert!(!r.fit_wanted(1));
+        // A double-click on the edge fits it again; an asleep page isn't measured.
+        r.fit_page(1, 900.0);
+        assert_eq!(r.m.space().page(1).unwrap().width, Width::Fit(900));
+        r.page_mut(1).unwrap().url = "https://asleep.test/".into();
+        r.page_mut(1).unwrap().state = PageState::Asleep;
+        assert!(!r.fit_wanted(1));
+        assert_eq!(Width::from_code(Width::Fit(900).code()), Width::Fit(900));
+        assert_eq!(Width::from_code(Width::Fit(0).code()), Width::Fit(0));
+    }
+
+    #[test]
+    fn command_clicked_links_open_beside_in_order_without_focus() {
+        let mut r = tsubasa_with_tabs(3);
+        r.focus(1);
+        for id in [10, 11, 12] {
+            r.add_tab(blank_page(id), false, false);
+        }
+        let order: Vec<PageId> = r.m.space().pages.iter().map(|p| p.id).collect();
+        assert_eq!(order, vec![1, 10, 11, 12, 2, 3]);
+        assert_eq!(r.m.space().focus, Some(1));
+        // From another page: a new row beside it.
+        r.focus(2);
+        r.add_tab(blank_page(20), false, false);
+        let order: Vec<PageId> = r.m.space().pages.iter().map(|p| p.id).collect();
+        assert_eq!(order, vec![1, 10, 11, 12, 2, 20, 3]);
+    }
+
+    #[test]
+    fn remembered_fits_keep_the_newest_sites() {
+        let mut s = Settings::default();
+        for i in 0..crate::model::MAX_FIT_SITES + 5 {
+            s.remember_fit(&format!("s{i}.test"), 700);
+        }
+        s.remember_fit("s3.test", 800);
+        assert_eq!(s.fit_sites.len(), crate::model::MAX_FIT_SITES);
+        assert_eq!(s.fit_for("s0.test"), None);
+        assert_eq!(s.fit_for("s3.test"), Some(800));
+        assert_eq!(s.fit_sites.last().unwrap().0, "s3.test");
     }
 
     #[test]

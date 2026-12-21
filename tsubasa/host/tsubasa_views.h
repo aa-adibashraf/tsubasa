@@ -24,6 +24,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)focusPageBeforeKey;
 // The person names a page (its menu's Rename, a double-click in the tab bar): edited in place.
 - (void)renameTab:(TsubasaTab)tab;
+// A copy of a page beside it, its back and forward history too (its menu's Duplicate page).
+- (void)duplicateTab:(TsubasaTab)tab;
 // Opens text (an address) in an existing page.
 - (void)openText:(NSString*)text inTab:(TsubasaTab)tab;
 // Find in page (the grip's find bar): a search (`next`: the next or previous match of the same
@@ -135,6 +137,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)devToolsOpenForTab:(TsubasaTab)tab;
 // The drawer's width was dragged (points) or reset (-1): the next DevTools opens at it.
 - (void)devToolsWidthChosen:(CGFloat)width;
+// Fits a page to its site's width (a double-click on its edge, its menu's Width › Fit); `done`
+// gets NO when the page couldn't be measured (asleep, a new tab page) and nothing changed.
+- (void)fitTab:(TsubasaTab)tab done:(nullable void (^)(BOOL fitted))done;
 - (void)setSearchEngine:(NSUInteger)index;
 // Views owned by the controller that parts open.
 - (void)showSettings:(int)tab;  // 0 this space, 1 layout, 2 behaviour, 3 passwords, 4 boosts
@@ -180,6 +185,22 @@ NSMenu* TsubasaFolderMenu(id<TsubasaViewsHost> host, TsubasaId folder, NSView* _
 void TsubasaRenameFolder(id<TsubasaViewsHost> host, TsubasaId folder, NSView* _Nullable anchor);
 // Apple's Passwords app, opened (or brought forward).
 void TsubasaOpenPasswordsApp(void);
+// Apple Passwords in the page (tsubasa_passwords.mm), through the Passwords app's helper: the
+// helper is on this Mac; on (Settings › Passwords); why it can't be used now (nil: it can). A
+// login assistant per window lists a site's logins under its login fields, fills them, and offers
+// to save new ones: made with the window, told of its tabs, and ⌘T › Fill Password.
+// kTsubasaFocusPasswordField: a page script focusing its sign-in field.
+BOOL TsubasaMacAutoFillAvailable(void);
+BOOL TsubasaMacAutoFillOn(void);
+BOOL TsubasaMacAutoFillOnThisLaunch(void);
+void TsubasaSetMacAutoFillOn(BOOL on);
+NSString* _Nullable TsubasaPasswordsUnavailable(void);
+@class TsubasaWindowController;
+id TsubasaMakeLoginAssist(TsubasaWindowController* controller);
+void TsubasaLoginAssistTab(id assist, TsubasaTab tab, NSString* url, float loading);
+void TsubasaLoginAssistTabClosed(id assist, TsubasaTab tab);
+void TsubasaLoginAssistFill(id assist);
+extern NSString* const kTsubasaFocusPasswordField;
 // The tab bar's own (bar position, layout, settings).
 NSMenu* TsubasaBandMenu(id<TsubasaViewsHost> host);
 // Apple Intelligence can name downloads on this Mac (macOS 26+, on, the model there).
@@ -189,6 +210,12 @@ BOOL TsubasaCanNameDownloads(void);
 void TsubasaDeleteSpace(id<TsubasaViewsHost> host, uint32_t space);
 // The spaces to move a page to (the current one ticked), and a new one.
 NSMenu* TsubasaMoveMenu(id<TsubasaViewsHost> host, TsubasaTab tab, uint32_t space);
+// A page's site card (tsubasa_sitecard.mm), from its grip's button under `anchor`: pop out, copy
+// link, translate, watch, picture in picture, the shield; zoom; and what the site may use
+// (notifications, location, camera, microphone). Again for the same page: it closes.
+void TsubasaShowSiteCard(id<TsubasaViewsHost> host, TsubasaTab tab, NSView* anchor);
+BOOL TsubasaSiteCardShownFor(TsubasaTab tab);
+void TsubasaCloseSiteCard(void);
 // A page's Developer menu (the grip's </> button, the page menu's Developer submenu).
 NSMenu* TsubasaDeveloperMenu(id<TsubasaViewsHost> host, TsubasaTab tab);
 // A page's Boosts menu (the grip's wand, the page menu's Boosts submenu): tsubasa_boosts.mm.
@@ -300,6 +327,8 @@ NSMenu* TsubasaBarItemsMenu(void);
 // Where a page's dock item and the space button are, in window coordinates (tests).
 - (NSRect)windowFrameOfFolderLabel:(TsubasaId)folder;
 - (NSRect)windowFrameOfDockItem:(TsubasaTab)tab;
+// The lens under the page in front's tab (NSZeroRect when it isn't showing).
+- (NSRect)windowFrameOfLens;
 - (NSRect)windowFrameOfSpaceButton;
 // The player's pill (NSZeroRect when nothing plays).
 - (NSRect)windowFrameOfPlayer;
@@ -604,6 +633,14 @@ BOOL TsubasaConnectAgentApp(NSString* name, NSString* _Nullable* _Nullable error
 NSString* _Nullable TsubasaAgentCommandPath(void);
 
 BOOL TsubasaCanTranslate(void);
+// Fit (tsubasa_fit.mm): measures how wide a page's site is built for, in points (`backing`: the
+// window's backing scale, to take the page's zoom out). `done` gets the width, kTsubasaFitFill
+// for a site that fills any width, kTsubasaFitWider when the page should be measured again as wide
+// as the strip (its content fills it, so it may be built wider; never when `final`: the page is as
+// wide as the strip already), or < 0 when there's nothing to measure (yet).
+static const CGFloat kTsubasaFitFill = 100000;
+static const CGFloat kTsubasaFitWider = 99999;
+void TsubasaMeasureSite(id<TsubasaWindowDelegate> delegate, TsubasaTab tab, CGFloat backing, BOOL final, void (^done)(CGFloat points));
 void TsubasaTranslatePage(id<TsubasaWindowDelegate> delegate,
                           TsubasaTab tab,
                           BOOL original,

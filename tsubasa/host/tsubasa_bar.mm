@@ -102,6 +102,8 @@ typedef void (^TsubasaDockDrag)(id item, int phase, NSPoint at);
 @property(copy) NSString* key;  // what it last showed
 @property CGFloat width;
 @property(nonatomic) CGFloat ui;
+// Its corners (the bar's kItemR: a concentric window makes them follow the window's).
+@property(nonatomic) CGFloat radius;
 @property(readonly) TsubasaFavicon* favicon;
 @property(readonly) NSTextField* title;
 @property(readonly) NSView* audio;
@@ -121,6 +123,12 @@ typedef void (^TsubasaDockDrag)(id item, int phase, NSPoint at);
 @property(nonatomic) BOOL picked;
 // The page in front (its title shows whatever Settings › Layout › Tab titles says).
 @property BOOL focused;
+// Closes its page: a close button shows while the pointer is on the tab (at the title's end, or
+// as a badge on the icon's corner when the tab is its icon alone).
+@property(copy) void (^onClose)(void);
+// The bar's colours for the close button: its glyph, its fill under the pointer, and the badge's
+// solid fill (it sits over the icon).
+- (void)setCloseGlyph:(NSColor*)glyph hover:(NSColor*)hover badge:(NSColor*)badge;
 - (CGFloat)slashWidth;
 @end
 
@@ -131,6 +139,77 @@ typedef void (^TsubasaDockDrag)(id item, int phase, NSPoint at);
   NSPoint _downAt;
   BOOL _dragging;
   NSView* _watchDot;
+  TsubasaControl* _close;
+  NSImageView* _closeGlyph;
+  NSColor* _closeHover;
+  NSColor* _closeBadge;
+  BOOL _closeShown;
+}
+- (BOOL)iconOnly {
+  return self.frame.size.width <= round(28 * (_ui > 0 ? _ui : 1)) + 1;
+}
+- (void)setCloseGlyph:(NSColor*)glyph hover:(NSColor*)hover badge:(NSColor*)badge {
+  _closeHover = hover;
+  _closeBadge = badge;
+  if (!_close) {
+    _close = [[TsubasaControl alloc] initWithFrame:NSZeroRect];
+    _close.pressScale = 0.85;
+    _close.toolTip = @"Close page";
+    _close.alphaValue = 0;
+    _close.hidden = YES;
+    __weak TsubasaDockItem* weak = self;
+    _close.action = ^(TsubasaControl*) {
+      TsubasaDockItem* me = weak;
+      if (me.onClose) me.onClose();
+    };
+    _closeGlyph = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    _closeGlyph.imageScaling = NSImageScaleNone;
+    [_close addSubview:_closeGlyph];
+    [self addSubview:_close];
+  }
+  _closeGlyph.contentTintColor = glyph;
+  [self restyleClose];
+}
+- (void)restyleClose {
+  if (!_close) return;
+  const BOOL badge = [self iconOnly];
+  const CGFloat ui = _ui > 0 ? _ui : 1;
+  _close.fill = badge ? _closeBadge : nil;
+  _close.hoverFill = _closeHover;
+  _close.layer.borderWidth = badge ? 0.5 : 0;
+  _close.layer.borderColor = [NSColor colorWithWhite:0 alpha:0.25].CGColor;
+  _closeGlyph.image = TsubasaSymbol(@"xmark", round((badge ? 6.5 : 8.5) * ui), NSFontWeightBold);
+}
+- (void)setTsubasaHovered:(BOOL)hovered {
+  [super setTsubasaHovered:hovered];
+  [self showClose:hovered && !_dragging];
+}
+- (void)showClose:(BOOL)show {
+  if (!_close || !self.onClose || show == _closeShown) return;
+  _closeShown = show;
+  [self setFrameSize:self.frame.size];  // the title makes room
+  TsubasaControl* close = _close;
+  if (show) {
+    [self restyleClose];
+    close.hidden = NO;
+  }
+  // Pops in (a little small to full), fades out.
+  CABasicAnimation* scale = [CABasicAnimation animationWithKeyPath:@"transform"];
+  scale.fromValue = [NSValue valueWithCATransform3D:TsubasaScaleAboutCentre(close.bounds.size, show ? 0.6 : 1, 0)];
+  scale.toValue = [NSValue valueWithCATransform3D:TsubasaScaleAboutCentre(close.bounds.size, show ? 1 : 0.8, 0)];
+  scale.duration = show ? 0.16 : 0.1;
+  scale.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.25 :1.4 :0.5 :1];
+  [close.layer addAnimation:scale forKey:@"pop"];
+  __weak TsubasaDockItem* weak = self;
+  [NSAnimationContext
+      runAnimationGroup:^(NSAnimationContext* ctx) {
+        ctx.duration = show ? 0.12 : 0.1;
+        close.animator.alphaValue = show ? 1 : 0;
+      }
+      completionHandler:^{
+        TsubasaDockItem* me = weak;
+        if (me && !me->_closeShown) close.hidden = YES;
+      }];
 }
 - (void)mouseDown:(NSEvent*)event {
   _downAt = event.locationInWindow;
@@ -148,6 +227,7 @@ typedef void (^TsubasaDockDrag)(id item, int phase, NSPoint at);
       (std::abs(p.x - _downAt.x) > 4 || std::abs(p.y - _downAt.y) > 6)) {
     _dragging = YES;
     [self setPressed:NO];
+    [self showClose:NO];
     self.onDrag(self, 0, _downAt);
   }
   if (_dragging) {
@@ -235,6 +315,11 @@ typedef void (^TsubasaDockDrag)(id item, int phase, NSPoint at);
   _watchDot.hidden = !watch;
   [self setFrameSize:self.frame.size];
 }
+- (void)setRadius:(CGFloat)radius {
+  if (radius == _radius) return;
+  _radius = radius;
+  [self setFrameSize:self.frame.size];
+}
 - (void)setUi:(CGFloat)ui {
   if (ui == _ui) return;
   _ui = ui;
@@ -289,18 +374,51 @@ typedef void (^TsubasaDockDrag)(id item, int phase, NSPoint at);
     _devBadge.frame = NSMakeRect(NSMaxX(_favicon.frame) - b / 2 - 1, NSMinY(_favicon.frame) - 3, b, b);
     _devBadge.layer.cornerRadius = b / 2;
   }
-  self.cornerRadius = round(9 * ui);
+  self.cornerRadius = _radius > 0 ? _radius : round(9 * ui);
   const CGFloat lh = _title.intrinsicContentSize.height;
   CGFloat tx = item;
   if (_pinAway) {
     const CGFloat sw = [self slashWidth];
     _pinBack.frame = NSMakeRect(2, 2, item - 4 + sw, size.height - 4);
-    _pinBack.cornerRadius = round(7 * ui);
+    _pinBack.cornerRadius = std::max<CGFloat>(3, self.cornerRadius - 2);
     const CGFloat sh = _slash.intrinsicContentSize.height;
     _slash.frame = NSMakeRect(item - 4, (size.height - sh) / 2, sw, sh);
     tx += sw;
   }
-  _title.frame = NSMakeRect(tx, (size.height - lh) / 2, std::max<CGFloat>(0, size.width - tx - 8), lh);
+  CGFloat room = 0;  // the close button's, at the title's end
+  if (_close) {
+    // The icon-only tab's badge sits on its corner, whole (the tab's rounding would cut it).
+    self.layer.masksToBounds = ![self iconOnly];
+    if ([self iconOnly]) {
+      const CGFloat b = round(13 * ui);
+      _close.frame = NSMakeRect(size.width - b, 0, b, b);
+    } else {
+      const CGFloat b = round(18 * ui);
+      _close.frame = NSMakeRect(size.width - b - round(5 * ui), (size.height - b) / 2, b, b);
+      if (_closeShown) room = b + round(2 * ui);
+    }
+    _close.cornerRadius = _close.frame.size.width / 2;
+    _closeGlyph.frame = _close.bounds;
+  }
+  _title.frame = NSMakeRect(tx, (size.height - lh) / 2, std::max<CGFloat>(0, size.width - tx - 8 - room), lh);
+}
+@end
+
+// The page in front's mark in the dock: one lit lens under its tab that glides to the next tab
+// when the focus moves (TsubasaBar's lensTick:). A gradient layer, so its fill, rim and corners
+// redraw at every size it passes through; it never takes the pointer.
+@interface TsubasaDockLens : NSView
+@end
+
+@implementation TsubasaDockLens
+- (BOOL)isFlipped {
+  return YES;
+}
+- (CALayer*)makeBackingLayer {
+  return [CAGradientLayer layer];
+}
+- (NSView*)hitTest:(NSPoint)point {
+  return nil;
 }
 @end
 
@@ -493,9 +611,10 @@ typedef void (^TsubasaDockDrag)(id item, int phase, NSPoint at);
 
 #define kGroupH round(32 * _ui)
 #define kItem round(28 * _ui)
-// Squircles, not pills: the groups' corners, and their controls' (concentric: 2 pt inside).
-#define kGroupR round(11 * _ui)
-#define kItemR round(9 * _ui)
+// Squircles, not pills: the groups' corners, and their controls' (concentric: 2 pt inside). With
+// a concentric window (Settings › Layout) the groups follow the window's corners too.
+#define kGroupR _groupR
+#define kItemR _itemR
 
 @interface TsubasaSettingsBlockItem : NSMenuItem
 @property(copy) void (^block)(void);
@@ -564,6 +683,7 @@ NSMenu* TsubasaBarItemsMenu(void) {
   TsubasaTab _renameTab;
   BOOL _renameCancelled;
   CGFloat _ui;
+  CGFloat _groupR, _itemR;  // kGroupR, kItemR
   __weak NSView* _root;
   __weak id<TsubasaViewsHost> _host;
   TsubasaBandView* _band;
@@ -606,6 +726,15 @@ NSMenu* TsubasaBarItemsMenu(void) {
   NSMutableArray<TsubasaBlockTarget*>* _mediaTargets;
   TsubasaPassView* _dockClip;
   TsubasaPassView* _dockContent;
+  // The lens under the page in front's tab: its edges (in _dockContent) each on a spring, the one
+  // ahead quicker than the one behind, so it stretches toward the next tab and settles into it.
+  TsubasaDockLens* _lens;
+  CADisplayLink* _lensLink;
+  TsubasaTab _lensTab;
+  CGFloat _lensL, _lensR, _lensVL, _lensVR;
+  int _lensDir;  // which way it's going: 1 right, -1 left, 0 settling in place
+  BOOL _lensPlaced;
+  CFTimeInterval _lensLast;
   TsubasaControl* _spaceButton;
   NSMutableDictionary<NSNumber*, TsubasaDockItem*>* _items;
   NSMutableArray<NSView*>* _dockDecor;  // separators and folder capsules
@@ -671,6 +800,8 @@ NSMenu* TsubasaBarItemsMenu(void) {
   _tints = [NSMutableArray array];
   _right = [NSMutableArray array];
   _ui = 1;
+  _groupR = 11;
+  _itemR = 9;
   _targets = [NSMutableArray array];
   _band = [[TsubasaBandView alloc] initWithFrame:NSZeroRect];
   _band.wantsLayer = YES;
@@ -722,6 +853,12 @@ NSMenu* TsubasaBarItemsMenu(void) {
   _dockClip.layer.masksToBounds = YES;
   _dockContent = [[TsubasaPassView alloc] initWithFrame:NSZeroRect];
   [_dockClip addSubview:_dockContent];
+  // First in the dock, so the folders' capsules (put at the bottom as they're made) stay under it
+  // and the tabs over it.
+  _lens = [[TsubasaDockLens alloc] initWithFrame:NSZeroRect];
+  _lens.wantsLayer = YES;
+  _lens.alphaValue = 0;
+  [_dockContent addSubview:_lens];
   [TsubasaGlassContent(_dockGlass) addSubview:_dockClip];
   return self;
 }
@@ -1229,9 +1366,20 @@ NSMenu* TsubasaBarItemsMenu(void) {
   lists.look.fg = TsubasaRgb{1, 1, 1};
   _look = lists.look;
   const CGFloat ui = lists.look.ui > 0 ? lists.look.ui : 1;
-  if (ui != _ui) {
+  // The groups' corners: squircles at the chrome's scale, or (concentric window) the window's radius
+  // less the margin to its edge, up to where they'd turn into pills; their controls 2 pt further in.
+  const CGFloat groupR = lists.look.concentric ? std::clamp<CGFloat>(round(lists.look.window_radius - lists.look.pad), 6, round(13 * ui))
+                                               : round(11 * ui);
+  const CGFloat itemR = lists.look.concentric ? std::max<CGFloat>(4, groupR - 2) : round(9 * ui);
+  if (ui != _ui || groupR != _groupR || itemR != _itemR) {
     // A new scale: the right cluster is made again at it.
     _ui = ui;
+    _groupR = groupR;
+    _itemR = itemR;
+    _spaceButton.cornerRadius = itemR;
+    _plusButton.cornerRadius = itemR;
+    for (TsubasaControl* c in _extPins) c.cornerRadius = itemR;
+    _extSignature = nil;
     for (TsubasaControl* c in _right) [c removeFromSuperview];
     [_right removeAllObjects];
     _built = NO;
@@ -2157,6 +2305,12 @@ NSMenu* TsubasaBarItemsMenu(void) {
       item.onDouble = ^{
         [weakHost renameTab:tab];
       };
+      item.onClose = ^{
+        id<TsubasaViewsHost> h = weakHost;
+        if (!h) return;
+        tsubasa_core_page(h.core, tab, 3);
+        [h wake];
+      };
       item.menuProvider = ^NSMenu* {
         id<TsubasaViewsHost> h = weakHost;
         TsubasaBar* bar = weakBar;
@@ -2213,7 +2367,9 @@ NSMenu* TsubasaBarItemsMenu(void) {
     NSString* itemKey = [NSString stringWithFormat:@"%@|%@|%.0f|%d|%d|%d|%p|%s|%.3f,%.3f,%.3f|%@", title, text, focused ? 0 : cap, focused, pinAway,
                                                (p.flags & kTsubasaPageAsleep) != 0, fav, p.fav_letter ?: "", p.fav_rgb.r,
                                                p.fav_rgb.g, p.fav_rgb.b, TsubasaLookKey(look)];
+    item.radius = kItemR;
     if (![itemKey isEqualToString:item.key]) {
+      const BOOL cameToFront = focused && !item.focused && item.key && item.title.hidden;
       item.key = itemKey;
       item.ui = _ui;
       item.title.stringValue = text;
@@ -2223,8 +2379,24 @@ NSMenu* TsubasaBarItemsMenu(void) {
       item.toolTip = title;
       [item.favicon setImage:fav letter:Str(p.fav_letter) rgb:p.fav_rgb];
       item.alphaValue = (p.flags & kTsubasaPageAsleep) ? 0.5 : 1;
-      item.fill = focused ? TsubasaFg(look, 0.13) : nil;
-      item.hoverFill = TsubasaFg(look, focused ? 0.16 : 0.10);
+      // The page in front is marked by the lens under it (aimLens), not a fill of its own.
+      item.fill = nil;
+      item.hoverFill = TsubasaFg(look, focused ? 0.06 : 0.10);
+      if (cameToFront) {
+        // Its title shows as the lens arrives and the tab opens to it.
+        NSTextField* t = item.title;
+        t.alphaValue = 0;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
+          ctx.duration = 0.22;
+          ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+          t.animator.alphaValue = 1;
+        }];
+      } else if (titled) {
+        item.title.alphaValue = 1;
+      }
+      [item setCloseGlyph:TsubasaFg(look, 0.8)
+                    hover:TsubasaFg(look, 0.18)
+                    badge:look.dark ? [NSColor colorWithWhite:0.22 alpha:1] : [NSColor colorWithWhite:0.98 alpha:1]];
       item.pinAway = pinAway;
       if (pinAway) {
         for (NSView* v in item.subviews) {
@@ -2318,6 +2490,138 @@ NSMenu* TsubasaBarItemsMenu(void) {
       item.animator.alphaValue = a;
     }];
   }
+  [self aimLens];
+}
+
+// --- The lens under the page in front ---
+
+// Points the lens at the page in front's tab (or fades it when that page has none: it's in Peek,
+// the mini window or a closed folder) and lets it glide there.
+- (void)aimLens {
+  TsubasaTab front = 0;
+  for (NSNumber* key in _items) {
+    if (_items[key].focused) front = key.unsignedLongLongValue;
+  }
+  // Lit from above: brighter at its top, a hairline rim, a little shadow under it.
+  CAGradientLayer* g = static_cast<CAGradientLayer*>(_lens.layer);
+  if (![g isKindOfClass:CAGradientLayer.class]) return;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  g.colors = @[ (id)[NSColor colorWithWhite:1 alpha:0.25].CGColor, (id)[NSColor colorWithWhite:1 alpha:0.14].CGColor ];
+  // The view is flipped: its layer's unit square runs top to bottom.
+  g.startPoint = CGPointMake(0.5, g.geometryFlipped ? 1 : 0);
+  g.endPoint = CGPointMake(0.5, g.geometryFlipped ? 0 : 1);
+  g.cornerRadius = kItemR;
+  g.cornerCurve = kCACornerCurveContinuous;
+  g.borderWidth = 0.5;
+  g.borderColor = [NSColor colorWithWhite:1 alpha:0.22].CGColor;
+  g.shadowColor = NSColor.blackColor.CGColor;
+  g.shadowOpacity = 0.3;
+  g.shadowRadius = 1.5;
+  g.shadowOffset = CGSizeMake(0, -0.5);
+  [CATransaction commit];
+  TsubasaDockItem* item = front ? _items[@(front)] : nil;
+  if (!item) {
+    if (_lensTab) {
+      _lensTab = 0;
+      [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
+        ctx.duration = 0.15;
+        self->_lens.animator.alphaValue = 0;
+      }];
+    }
+    _lensPlaced = NO;
+    return;
+  }
+  const NSRect to = [_homes[@(front)] rectValue];
+  if (!_lensPlaced || NSIsEmptyRect(_lens.frame)) {
+    // Nothing to glide from: it shows where the tab is.
+    _lensPlaced = YES;
+    _lensTab = front;
+    const NSRect at = NSIsEmptyRect(item.frame) ? to : item.frame;
+    _lensL = NSMinX(at);
+    _lensR = NSMaxX(at);
+    _lensVL = _lensVR = 0;
+    _lensDir = 0;
+    _lens.frame = at;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
+      ctx.duration = 0.18;
+      self->_lens.animator.alphaValue = 1;
+    }];
+  } else if (front != _lensTab) {
+    _lensTab = front;
+    const CGFloat from = (_lensL + _lensR) / 2, mid = NSMidX(to);
+    _lensDir = std::abs(mid - from) < 1 ? 0 : (mid > from ? 1 : -1);
+    if (_lens.alphaValue < 1) _lens.animator.alphaValue = 1;
+  }
+  [self kickLens];
+}
+
+// Runs the lens's frames until it settles (the link holds the bar meanwhile, and goes after).
+- (void)kickLens {
+  if (!_lensTab || _lensLink) return;
+  _lensLast = 0;
+  _lensLink = [_dockContent displayLinkWithTarget:self selector:@selector(lensTick:)];
+  [_lensLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+
+- (void)stopLens {
+  [_lensLink invalidate];
+  _lensLink = nil;
+}
+
+// One frame of the lens: each edge springs toward its tab's edge as the tab is on screen now (it
+// may be growing to show its title, or dragged). The edge ahead is quicker and a little bouncy,
+// the one behind slower, so the lens stretches toward the next tab, then gathers itself into it,
+// flattening a touch while it's stretched.
+- (void)lensTick:(CADisplayLink*)link {
+  TsubasaDockItem* item = _lensTab ? _items[@(_lensTab)] : nil;
+  if (!item || item.superview != _dockContent) {
+    [self stopLens];
+    return;
+  }
+  const CFTimeInterval now = link.targetTimestamp;
+  const CGFloat dt = _lensLast > 0 ? std::clamp<CGFloat>(now - _lensLast, 0, 1.0 / 30) : 1.0 / 60;
+  _lensLast = now;
+  CALayer* shown = item.layer.presentationLayer ?: item.layer;
+  const NSRect f = _dragTab == _lensTab ? item.frame : NSMakeRect(shown.frame.origin.x, item.frame.origin.y, shown.frame.size.width, item.frame.size.height);
+  const CGFloat tl = NSMinX(f), tr = NSMaxX(f);
+  // Response (seconds) and damping ratio: ahead 0.26 s / 0.72, behind 0.4 s / 0.9.
+  auto spring = [](CGFloat& x, CGFloat& v, CGFloat target, CGFloat response, CGFloat zeta, CGFloat dt) {
+    const CGFloat k = std::pow(2 * M_PI / response, 2), c = 4 * M_PI * zeta / response;
+    const int steps = 4;
+    for (int i = 0; i < steps; ++i) {
+      const CGFloat h = dt / steps;
+      v += (k * (target - x) - c * v) * h;
+      x += v * h;
+    }
+  };
+  const BOOL leftLeads = _lensDir < 0, rightLeads = _lensDir > 0;
+  spring(_lensL, _lensVL, tl, leftLeads || !_lensDir ? 0.26 : 0.4, leftLeads || !_lensDir ? 0.72 : 0.9, dt);
+  spring(_lensR, _lensVR, tr, rightLeads || !_lensDir ? 0.26 : 0.4, rightLeads || !_lensDir ? 0.72 : 0.9, dt);
+  if (_lensR - _lensL < 4) _lensR = _lensL + 4;
+  const CGFloat stretch = std::max<CGFloat>(0, (_lensR - _lensL) - (tr - tl));
+  const CGFloat squash = std::min<CGFloat>(2.5, stretch * 0.025);
+  const NSRect at = NSMakeRect(_lensL, NSMinY(f) + squash, _lensR - _lensL, f.size.height - 2 * squash);
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  if (!NSEqualRects(_lens.frame, at)) _lens.frame = at;
+  [CATransaction commit];
+  const BOOL still = std::abs(_lensL - tl) < 0.25 && std::abs(_lensR - tr) < 0.25 && std::abs(_lensVL) < 2 && std::abs(_lensVR) < 2;
+  const BOOL itemMoving = item.layer.animationKeys.count > 0 || _dragTab != 0;
+  if (still && !itemMoving) {
+    _lensL = tl;
+    _lensR = tr;
+    _lensVL = _lensVR = 0;
+    _lensDir = 0;
+    _lens.frame = f;
+    [self stopLens];
+  }
+}
+
+// Where the lens is (window coordinates; tests). NSZeroRect when it isn't showing.
+- (NSRect)windowFrameOfLens {
+  if (!_lensTab || _lens.alphaValue <= 0) return NSZeroRect;
+  return [_lens convertRect:_lens.bounds toView:nil];
 }
 
 // --- Picking several pages (⌘/⇧-click) ---
@@ -2584,6 +2888,7 @@ NSMenu* TsubasaBarItemsMenu(void) {
     item.layer.shadowOffset = CGSizeMake(0, -2);
     item.layer.masksToBounds = NO;
     _dropFolder = 0;
+    [self kickLens];  // it follows the page in front's tab while tabs move
     [self hideDecorForDrag];
     TsubasaPageInfo pages[256];
     const uint32_t n = tsubasa_core_pages(host.core, 1, pages, 256);
@@ -3126,10 +3431,12 @@ static void TsubasaSpringScale(NSView* v, CGFloat scale, CGFloat stiffness, CGFl
   _dockContent.frame = NSMakeRect(-_dockOffset, 0, std::max(_tabsWidth, clipW + _dockOffset), kGroupH);
   _plusButton.frameOrigin = NSMakePoint(clipW + 2, 2);
   NSArray<NSView*>* glasses = @[ _spaceGlass, _dockGlass, _rightGlass, _mediaGlass, _agentGlass ];
+  // The tints run past the groups' edges: the glass shapes them (TsubasaGlassBleed).
+  const CGFloat bleed = TsubasaGlassBleed();
   for (NSUInteger i = 0; i < glasses.count && i < _tints.count; ++i) {
-    const CGRect r = CGRectMake(0, 0, glasses[i].frame.size.width, kGroupH);
+    const CGRect r = CGRectInset(CGRectMake(0, 0, glasses[i].frame.size.width, kGroupH), -bleed, -bleed);
     if (!CGRectEqualToRect(_tints[i].frame, r)) _tints[i].frame = r;
-    if (_tints[i].cornerRadius != kGroupR) _tints[i].cornerRadius = kGroupR;
+    if (_tints[i].cornerRadius != kGroupR + bleed) _tints[i].cornerRadius = kGroupR + bleed;
   }
 }
 
@@ -3770,6 +4077,8 @@ static void TsubasaSpringScale(NSView* v, CGFloat scale, CGFloat stiffness, CGFl
   const Row rows[] = {
       {@"Spacing", @[ @"Tight", @"Compact", @"Relaxed", @"Airy" ], 0, static_cast<NSInteger>(look.spacing)},
       {@"Corners", @[ @"Squircle", @"Round" ], 1, look.continuous ? 0 : 1},
+      // Concentric window corners: the window's corners follow the pages' (on, off).
+      {@"Window", @[ @"Concentric", @"System" ], 20, look.concentric ? 0 : 1},
       {@"Focus", @[ @"Glow", @"Hairline", @"Lift only" ], 2, ring},
       {@"Folders", @[ @"Spine", @"Outline" ], 3, static_cast<NSInteger>(look.folders)},
       {@"Tab bar", @[ @"Bottom", @"Top" ], 4, static_cast<NSInteger>(look.bar_top)},
@@ -3787,6 +4096,7 @@ static void TsubasaSpringScale(NSView* v, CGFloat scale, CGFloat stiffness, CGFl
       if (!me) return;
       uint32_t v = static_cast<uint32_t>(i);
       if (which == 2 && v == 2) v = 3;
+      if (which == 20) v = i == 0 ? 1 : 0;
       tsubasa_core_set(me->_host.core, which, v);
       [me->_host wake];
     };
