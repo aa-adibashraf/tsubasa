@@ -544,6 +544,11 @@ void TsubasaCuttingsRebuild(id<TsubasaViewsHost> host);             // the lists
 BOOL TsubasaCanCut(id<TsubasaViewsHost> host, NSString* url);
 void TsubasaCutOut(TsubasaTab tab, NSString* _Nullable css);  // `css`: tests pick with it
 void TsubasaCuttingsSpaceGone(uint64_t space);
+// `tsubasa cut | cuttings | uncut` (the agent socket). `element`: a page script's expression for the
+// piece (from a ref), or nil to look for `what`. `all`: agents may use all the person's pages.
+void TsubasaAgentCut(NSString* agent, TsubasaTab tab, NSString* _Nullable element, NSString* _Nullable what, NSString* _Nullable title, NSString* _Nullable space, void (^ok)(NSString* out), void (^fail)(NSString* error));
+void TsubasaAgentUncut(NSString* name, void (^ok)(NSString* out), void (^fail)(NSString* error));
+NSString* TsubasaAgentCuttings(BOOL all);
 void TsubasaCuttingsSave(void);
 NSString* TsubasaCuttingsTest(NSString* act);
 NSMenuItem* TsubasaMenuItem(NSString* title, NSString* _Nullable symbol, void (^block)(void));

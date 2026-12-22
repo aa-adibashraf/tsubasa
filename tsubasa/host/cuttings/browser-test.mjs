@@ -26,7 +26,9 @@ const server = http.createServer((q, s) => {
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${server.address().port}`;
 
+// Until it has said how its cuttings are as often as it's asked to (timers' slack: seconds, late in a run).
 async function run(acts, seconds, env, at = []) {
+  const asks = acts.match(/:cuttings(?=,|$)/g).length;
   const p = spawn(app, [`--user-data-dir=${dir}`, '--use-mock-keychain', '--no-first-run', '--enable-logging=stderr', '--tsubasa-browser',
     `--tsubasa-pages=${base}/other,${base}/buses`, `--tsubasa-ui=${lib}`],
     { env: { ...process.env, TSUBASA_TEST_OFFSCREEN: '1', TSUBASA_MEMORY: '0', TSUBASA_CUTTINGS: '1', TSUBASA_TEST_ACTS: acts, ...env } });
@@ -35,6 +37,7 @@ async function run(acts, seconds, env, at = []) {
   p.on('exit', (code, signal) => (died = `${code}/${signal}`));
   const start = Date.now();
   for (const [t, f] of [...at, [seconds, () => {}]]) { await sleep(Math.max(0, t * 1000 - (Date.now() - start))); f(); }
+  for (let i = 0; i < 75 && !died && (err.match(/act cuttings: /g) || []).length < asks; i++) await sleep(200);
   const early = died;
   if (!died) p.kill();
   for (let i = 0; i < 25 && !died; i++) await sleep(200);
@@ -46,7 +49,7 @@ let failed = 0;
 const check = (name, ok, more) => { if (!ok) failed++; console.log(`${ok ? '  ok ' : 'FAIL '} ${name}${ok ? '' : `: ${more}`}`); };
 const last = (r, what) => r.said.filter((l) => l.includes(`act ${what}`)).at(-1) || '(nothing)';
 
-const a = await run('3:isolate=1,5:go=/buses,7.5:cut=#dep,10:cuttings,10.5:drag=438 200 538 230,11:cuttings,13:cuttings=update,18:isolate=0,20:cuttings=update,24:cuttings=update,36:cuttings', 39, {},
+const a = await run('3:isolate=1,5:go=/buses,7.5:cut=#dep,10:cuttings,10.5:drag=438 200 538 230,11:cuttings,13:cuttings=update,18:isolate=0,20:cuttings=update,24:cuttings=update,36:cuttings', 37, {},
   [[12, () => (phase = 'own')], [18.5, () => (phase = 'between')], [20.5, () => (phase = 'everyone')], [23.5, () => { gone = true; phase = 'gone'; }]]);
 check('ran to the end', !a.early, `died ${a.early}`);
 const cards = a.said.filter((l) => /act cuttings: /.test(l));
@@ -56,7 +59,7 @@ const who = (p) => asked.find(([when, path, cookie]) => when === p && path === '
 check('brought up to date with the space’s logins', !!who('own'), 'never asked for');
 check('and with everyone’s once those are off', !!who('everyone') && who('everyone') !== who('own'), `${who('own')} then ${who('everyone')}`);
 check('says when it’s not on the page any more', / lost/.test(last(a, 'cuttings: ')), last(a, 'cuttings: '));
-const b = await run('4:board,5:cuttings', 9, { TSUBASA_CUTTINGS: '0' });
+const b = await run('4:board,5:cuttings', 6, { TSUBASA_CUTTINGS: '0' });
 check('turned off: no board, and it’s kept', /board: 0/.test(last(b, 'board')) && /1: Next departures.*no card/.test(last(b, 'cuttings: ')), b.said.join(' / '));
 rmSync(dir, { recursive: true, force: true });
 console.log(failed ? 'cuttings in a browser: FAILED' : 'cuttings in a browser: passed');

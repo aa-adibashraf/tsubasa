@@ -136,6 +136,48 @@
 
   // --- Picking ---
 
+  // Something worth keeping: not a word or an icon, but what it's in.
+  const worth = (el) => {
+    for (; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+      const q = el.getBoundingClientRect();
+      if (q.width >= 60 && q.height >= 24 && !/^inline$/.test(getComputedStyle(el).display) && !/^(path|g|tbody|thead)$/.test(el.localName)) return el;
+    }
+    return null;
+  };
+
+  // An agent's piece: an element it has a ref for (`el`), or by `what`: a selector, else words on the
+  // page. What it is and how to find it again, or {error}.
+  const TITLES = 'h1,h2,h3,h4,h5,h6,[role=heading],caption,legend';
+  C.of = (el, what) => {
+    let many = 0;
+    if (!el) {
+      const hits = all(what).filter(shown);
+      if (hits.length) { el = hits[0]; many = hits.length; }
+    }
+    const exact = el && many;
+    if (!el) {
+      const want = plain(what).toLowerCase(), says = (e) => plain(e.textContent).toLowerCase();
+      const has = all('body *').filter((e) => !/^(script|style|noscript|template)$/.test(e.localName) && shown(e) && says(e).includes(want));
+      const deep = has.filter((e) => ![...e.children].some((c) => has.includes(c)));
+      el = deep.find((e) => says(e) === want) || deep[0];
+      if (!el) return { error: 'nothing on the page matches that: a ref, a CSS selector, or words it shows' };
+      many = deep.length;
+    }
+    // A title is asked for with what's under it.
+    const title = !exact && el.closest(TITLES);
+    if (title) {
+      let e = title;
+      while (e.parentElement && e.parentElement !== document.body && plain(e.textContent) === plain(title.textContent)) e = e.parentElement;
+      const alone = e.getBoundingClientRect().height > innerHeight * 1.2 || e.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]').length > 1 || plain(e.textContent) === plain(title.textContent);
+      el = alone && title.nextElementSibling && shown(title.nextElementSibling) ? title.nextElementSibling : e;
+    } else if (!exact) el = worth(el);
+    if (!el || el === document.body || el === document.documentElement) return { error: 'that is the whole page: name a part of it' };
+    const q = el.getBoundingClientRect();
+    if (q.height > 2400) return { error: `that is ${Math.round(q.height)} px tall: name a smaller part of it` };
+    const find = describe(el);
+    return { find, title: plain(heading(el)?.text) || document.title, url: location.href, wide: innerWidth, tall: innerHeight, dpr: devicePixelRatio, w: q.width, h: q.height, many, says: plain(el.innerText).slice(0, 240) };
+  };
+
   C.pick = () => {
     if (C.state && !C.state.done) return 'already';
     const S = (C.state = { done: false });
@@ -158,14 +200,6 @@
       if (!el) return void (box.style.opacity = 0);
       const q = el.getBoundingClientRect();
       Object.assign(box.style, { opacity: 1, left: `${q.left}px`, top: `${q.top}px`, width: `${q.width}px`, height: `${q.height}px` });
-    };
-    // Something worth keeping: not a word or an icon, but what it's in.
-    const worth = (el) => {
-      for (; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
-        const q = el.getBoundingClientRect();
-        if (q.width >= 60 && q.height >= 24 && !/^inline$/.test(getComputedStyle(el).display) && !/^(path|g|tbody|thead)$/.test(el.localName)) return el;
-      }
-      return null;
     };
     const stop = (e) => (e.preventDefault(), e.stopPropagation(), e.stopImmediatePropagation());
     const move = (e) => { down = []; const el = worth(document.elementFromPoint(e.clientX, e.clientY)); if (el && el !== at) show(el); };

@@ -154,6 +154,10 @@ it. Pages are loaded for it only while the board is looked at, two at a time. `n
 tsubasa/host/cuttings/test.mjs` checks the page's side; `node tsubasa/host/cuttings/browser-test.mjs APP LIB`
 checks it in a browser (off-screen, with the bench display up).
 
+Agents put pieces there too: `tsubasa cut <ref | selector | words>` from a page they may use, kept only if
+it's found again on a fresh load; `cuttings` lists theirs and `uncut` takes one off (never the person's).
+`node tsubasa/host/cuttings/agent-test.mjs APP LIB CLI` checks it.
+
 ## Checks off-screen
 
 `tsubasa/scripts/checks.sh OUT_DIR sidetest griptest axtest …` runs the test host's checks five at a

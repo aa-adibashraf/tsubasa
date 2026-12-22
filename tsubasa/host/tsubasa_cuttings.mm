@@ -207,7 +207,6 @@ BOOL Calm() {
     [_when.layer removeAnimationForKey:@"busy"];
   }
   self.accessibilityLabel = [NSString stringWithFormat:@"%@, %@", title, when];
-  self.toolTip = @"Click for its page. Drag to move it, its corner to resize it. Right-click for more.";
   [self fit];
 }
 - (BOOL)corner:(NSPoint)p {
@@ -507,6 +506,8 @@ static TsubasaCuttings* gCuttings;
     const BOOL busy = [_busy containsObject:cid], lost = [state isEqualToString:@"lost"];
     NSImage* icon = [host iconForSite:url done:^(NSImage*) { [weak caption]; }];
     NSString* when = busy ? @"updating…" : lost ? @"not on the page any more" : [state isEqualToString:@"load"] ? [@"couldn’t update · " stringByAppendingString:Ago(Number(c[@"at"]))] : Ago(Number(c[@"at"]));
+    NSString* by = Text(c[@"by"]);
+    _cards[cid].toolTip = [by.length ? [NSString stringWithFormat:@"%@ put this here. ", by] : @"" stringByAppendingString:@"Click for its page. Drag to move it, its corner to resize it. Right-click for more."];
     [_cards[cid] setIcon:icon letter:site.length ? [site substringToIndex:1].uppercaseString : @"" title:Text(c[@"title"]).length ? c[@"title"] : site when:when lost:lost busy:busy look:look];
   }
 }
@@ -581,29 +582,39 @@ static TsubasaCuttings* gCuttings;
   return 0;
 }
 
+// Its picture as its page is now: the page loaded out of sight, with the logins it was cut with (the
+// space's, or those of the page an agent cut it from).
+- (void)pictureNow:(NSDictionary*)c done:(void (^)(NSString* error, NSImage* image))done {
+  const CGFloat wide = std::clamp<CGFloat>(Number(c[@"pageW"]), 320, 2400);
+  NSString* find = [NSString stringWithFormat:@"%@\n;globalThis.__tsubasaCut.take(%@, %.1f)", Library(), Json(c[@"find"]), wide];
+  [self.browser tsubasaPieceOf:Text(c[@"url"])
+                     partition:[self loginsOf:[(c[@"logins"] ?: c[@"space"]) unsignedLongLongValue]]
+                          size:NSMakeSize(wide, std::clamp<CGFloat>(Number(c[@"pageH"]), 400, 1400))
+                          find:find
+                          done:^(NSString* error, NSImage* image) {
+                            // Drawn at 2x.
+                            if (NSImageRep* rep = image.representations.firstObject) image.size = NSMakeSize(rep.pixelsWide / 2.0, rep.pixelsHigh / 2.0);
+                            done(error, image);
+                          }];
+}
+- (BOOL)canPicture {
+  return [self.browser respondsToSelector:@selector(tsubasaPieceOf:partition:size:find:done:)];
+}
+
 - (void)update:(NSString*)cid {
   NSDictionary* c = [self cutting:cid];
-  id<TsubasaWindowDelegate> browser = self.browser;
-  if (!c || [_busy containsObject:cid] || ![browser respondsToSelector:@selector(tsubasaPieceOf:partition:size:find:done:)]) return;
+  if (!c || [_busy containsObject:cid] || ![self canPicture]) return;
   [_busy addObject:cid];
   _tried[cid] = @(Now());
   [self caption];
-  const CGFloat wide = std::clamp<CGFloat>(Number(c[@"pageW"]), 320, 2400);
-  NSString* find = [NSString stringWithFormat:@"%@\n;globalThis.__tsubasaCut.take(%@, %.1f)", Library(), Json(c[@"find"]), wide];
   __weak TsubasaCuttings* weak = self;
-  [browser tsubasaPieceOf:Text(c[@"url"])
-                partition:[self loginsOf:[c[@"space"] unsignedLongLongValue]]
-                     size:NSMakeSize(wide, std::clamp<CGFloat>(Number(c[@"pageH"]), 400, 1400))
-                     find:find
-                     done:^(NSString* error, NSImage* image) {
+  [self pictureNow:c done:^(NSString* error, NSImage* image) {
                        TsubasaCuttings* me = weak;
                        if (!me) return;
                        [me->_busy removeObject:cid];
                        NSMutableDictionary* now = [me cutting:cid];
                        if (now) {
                          if (image) {
-                           // Drawn at 2x.
-                           if (NSImageRep* rep = image.representations.firstObject) image.size = NSMakeSize(rep.pixelsWide / 2.0, rep.pixelsHigh / 2.0);
                            now[@"state"] = @"";
                            now[@"at"] = @(Now());
                            now[@"w"] = @(image.size.width);
@@ -700,6 +711,7 @@ static TsubasaCuttings* gCuttings;
     if (!spaces[i].current) continue;
     space = tsubasa_core_space_partition(core, i);
   }
+  [c removeObjectForKey:@"logins"];  // the space's own
   c[@"url"] = Text(s[@"url"]);
   c[@"find"] = s[@"find"];
   c[@"title"] = Text(s[@"title"]);
@@ -908,6 +920,159 @@ static TsubasaCuttings* gCuttings;
   [self rebuild];
 }
 
+// --- Agents (`tsubasa cut …`) ---
+//
+// An agent's piece is kept only once it has been found again on a fresh load of its page, which is how
+// it's brought up to date from then on. Nothing the person is looking at moves for it.
+
+// Its short name for agents: c1, c2…
+- (NSString*)nameOf:(NSMutableDictionary*)c {
+  if (!c[@"n"]) {
+    int most = 0;
+    for (NSDictionary* o in _all) most = std::max(most, static_cast<int>(Number(o[@"n"])));
+    c[@"n"] = @(most + 1);
+    [self save];
+  }
+  return [NSString stringWithFormat:@"c%d", static_cast<int>(Number(c[@"n"]))];
+}
+- (NSMutableDictionary*)named:(NSString*)name {
+  for (NSMutableDictionary* c in _all) {
+    if ([[self nameOf:c] isEqualToString:name.lowercaseString]) return c;
+  }
+  return nil;
+}
+- (NSString*)spaceName:(uint64_t)space {
+  TsubasaSpaceInfo spaces[64];
+  const uint32_t n = tsubasa_core_spaces(self.host.core, spaces, 64);
+  for (uint32_t i = 0; i < n; ++i) {
+    if (tsubasa_core_space_partition(self.host.core, i) == space) return spaces[i].name ? @(spaces[i].name) : @"";
+  }
+  return @"";
+}
+
+- (void)agent:(NSString*)agent cut:(NSString*)element what:(NSString*)what title:(NSString*)title space:(NSString*)to tab:(TsubasaTab)tab ok:(void (^)(NSString*))ok fail:(void (^)(NSString*))fail {
+  TsubasaCore* core = self.host.core;
+  if (![self canPicture]) return fail(@"this browser can't cut pieces");
+  TsubasaSpaceInfo spaces[64];
+  const uint32_t n = tsubasa_core_spaces(core, spaces, 64);
+  uint64_t space = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    NSString* name = spaces[i].name ? @(spaces[i].name) : @"";
+    if (to.length ? [name caseInsensitiveCompare:to] == NSOrderedSame : spaces[i].current != 0) {
+      space = tsubasa_core_space_partition(core, i);
+      break;
+    }
+  }
+  if (!space) return fail([NSString stringWithFormat:@"no space called “%@”", to]);
+  // The logins it's seen with are the page's, whichever board it goes on.
+  uint64_t logins = 0;
+  std::vector<TsubasaPageInfo> pages(512);
+  pages.resize(tsubasa_core_pages(core, 1, pages.data(), 512));
+  for (const TsubasaPageInfo& p : pages) {
+    if (p.id == tab) logins = tsubasa_core_space_partition(core, p.space);
+  }
+  __weak TsubasaCuttings* weak = self;
+  [self run:[NSString stringWithFormat:@"%@\n;globalThis.__tsubasaCut.of(%@, %@)", Library(), element ?: @"null", Json(what)] in:tab done:^(id s) {
+    TsubasaCuttings* me = weak;
+    if (!me || ![s isKindOfClass:NSDictionary.class]) return fail(@"the page didn't answer (is it loaded?)");
+    if (Text(s[@"error"]).length) return fail(s[@"error"]);
+    NSString* url = Text(s[@"url"]);
+    if (![url hasPrefix:@"http"]) return fail(@"only web pages can be cut from");
+    // Asked for again: the one that's there, brought up to date.
+    NSMutableDictionary* c = nil;
+    for (NSMutableDictionary* o in me->_all) {
+      if ([o[@"space"] unsignedLongLongValue] == space && [o[@"url"] isEqual:url] && [o[@"find"][@"css"] isEqual:s[@"find"][@"css"]]) c = o;
+    }
+    NSString* had = c[@"id"];
+    const CGFloat k = std::max(0.25, Number(s[@"dpr"]) / (me->_root.window.backingScaleFactor ?: 2));  // the page's zoom
+    if (!c) {
+      c = [@{@"id" : NSUUID.UUID.UUIDString, @"space" : @(space), @"url" : url, @"by" : agent, @"x" : @16, @"y" : @(kTop), @"state" : @""} mutableCopy];
+      if (logins != space) c[@"logins"] = @(logins);
+      c[@"pageW"] = @(Number(s[@"wide"]) * k);
+      c[@"pageH"] = @(Number(s[@"tall"]) * k);
+      c[@"find"] = s[@"find"];
+      c[@"title"] = title.length ? title : Text(s[@"title"]);
+    }
+    [me pictureNow:c done:^(NSString* error, NSImage* image) {
+      TsubasaCuttings* now = weak;
+      if (!now) return fail(@"Tsubasa is closing");
+      if (!image) {
+        return fail([error isEqualToString:@"lost"]
+                        ? @"not kept: that piece isn't there on a fresh load of the page (it may need a click or a search first). Go to an address that shows it straight away, or name another part"
+                        : @"not kept: the page didn't load a second time for its picture");
+      }
+      if (!TsubasaCuttingsOn()) return fail(@"the person turned Cuttings off");
+      // (Taken away while its page loaded: put back would be wrong.)
+      if (had && ![now cutting:had]) return fail(@"it was removed meanwhile");
+      c[@"at"] = @(Now());
+      c[@"state"] = @"";
+      c[@"w"] = @(image.size.width);
+      c[@"h"] = @(image.size.height);
+      if (!had) {
+        c[@"size"] = @(std::clamp<CGFloat>(image.size.width, 160, 440));
+        [now findPlaceFor:c];
+        [now->_all addObject:c];
+      } else if (title.length && Text(c[@"by"]).length) {
+        c[@"title"] = title;
+      }
+      NSString* name = [now nameOf:c];
+      [now keepPicture:image of:c[@"id"]];
+      [now save];
+      [now boards];
+      [now rebuild];
+      [now->_cards[c[@"id"]] setPicture:image animated:had != nil];
+      NSString* board = [now spaceName:space];
+      if (!had) [now say:[NSString stringWithFormat:@"%@ put “%@” on %@’s board", agent, c[@"title"], board]];
+      NSMutableString* out = [NSMutableString stringWithFormat:@"%@ “%@” %@ “%@”’s board, %.0f×%.0f", name, c[@"title"], had ? @"was already there: brought up to date on" : @"is on", board, image.size.width, image.size.height];
+      if (Number(s[@"many"]) > 1) [out appendFormat:@"\nnote: %.0f things match; this is the first", Number(s[@"many"])];
+      if (Text(s[@"says"]).length) [out appendFormat:@"\n<<page %@>>\n%@\n<</page %@>>", name, s[@"says"], name];
+      ok(out);
+    }];
+  }];
+}
+
+// A word to the person, on the page they're on.
+- (void)say:(NSString*)text {
+  std::vector<TsubasaPageInfo> pages(512);
+  pages.resize(tsubasa_core_pages(self.host.core, 0, pages.data(), 512));
+  for (const TsubasaPageInfo& p : pages) {
+    if (p.flags & kTsubasaPageFocused) [self.host boostToast:text symbol:@"scissors" tab:p.id];
+  }
+}
+
+// What's on the boards: agents' own pieces, and the person's too when agents may use all their pages.
+- (NSString*)listForAgents:(BOOL)all {
+  NSMutableArray* lines = [NSMutableArray array];
+  int theirs = 0;
+  for (NSMutableDictionary* c in _all) {
+    const BOOL agents = Text(c[@"by"]).length > 0;
+    if (!agents && !all) {
+      ++theirs;
+      continue;
+    }
+    NSString* state = Text(c[@"state"]);
+    [lines addObject:[NSString stringWithFormat:@"%@ %@ · %@ · on “%@” · %@%@%@", [self nameOf:c], c[@"title"], c[@"url"], [self spaceName:[c[@"space"] unsignedLongLongValue]], Ago(Number(c[@"at"])),
+                                                [state isEqualToString:@"lost"] ? @" · not on the page any more" : state.length ? @" · couldn't update" : @"", agents ? @"" : @" (the person's)"]];
+  }
+  if (theirs) [lines addObject:[NSString stringWithFormat:@"and %d of the person's own", theirs]];
+  return lines.count ? [lines componentsJoinedByString:@"\n"] : @"nothing on the boards (tsubasa cut <ref | selector | words>)";
+}
+
+- (void)agentTakesAway:(NSString*)name ok:(void (^)(NSString*))ok fail:(void (^)(NSString*))fail {
+  NSMutableDictionary* c = [self named:name];
+  if (!c) return fail(@"no such piece (tsubasa cuttings)");
+  if (!Text(c[@"by"]).length) return fail(@"that's the person's own: only they take it away");
+  NSString *cid = c[@"id"], *title = c[@"title"];
+  [_all removeObject:c];
+  [_queue removeObject:cid];
+  [_pictures removeObjectForKey:cid];
+  [NSFileManager.defaultManager removeItemAtPath:[self picturePath:cid] error:nil];
+  [self save];
+  [self boards];
+  [self rebuild];
+  ok([NSString stringWithFormat:@"took “%@” off the board", title]);
+}
+
 - (NSString*)test {
   NSMutableArray* cards = [NSMutableArray array];
   for (NSDictionary* c in _all) {
@@ -954,6 +1119,19 @@ BOOL TsubasaCanCut(id<TsubasaViewsHost> host, NSString* url) {
 }
 void TsubasaCutOut(TsubasaTab tab, NSString* css) {
   [gCuttings cut:tab again:nil css:css];
+}
+void TsubasaAgentCut(NSString* agent, TsubasaTab tab, NSString* element, NSString* what, NSString* title, NSString* space, void (^ok)(NSString*), void (^fail)(NSString*)) {
+  if (!gCuttings) return fail(@"not ready yet");
+  if (!TsubasaCuttingsOn()) return fail(@"the person turned Cuttings off (Settings › Layout › Cuttings)");
+  [gCuttings agent:agent cut:element what:what title:title space:space tab:tab ok:ok fail:fail];
+}
+void TsubasaAgentUncut(NSString* name, void (^ok)(NSString*), void (^fail)(NSString*)) {
+  if (!gCuttings) return fail(@"not ready yet");
+  [gCuttings agentTakesAway:name ok:ok fail:fail];
+}
+NSString* TsubasaAgentCuttings(BOOL all) {
+  if (!TsubasaCuttingsOn()) return @"the person turned Cuttings off (Settings › Layout › Cuttings)";
+  return [gCuttings listForAgents:all] ?: @"nothing on the boards";
 }
 void TsubasaCuttingsSpaceGone(uint64_t space) {
   [gCuttings spaceGone:space];

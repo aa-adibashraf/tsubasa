@@ -64,6 +64,14 @@ try {
   for (const type of ['mousePressed', 'mouseReleased']) await call('Input.dispatchMouseEvent', { type, x: at[0], y: at[1], button: 'left', clickCount: 1 });
   const s = await run(`${C}.state`);
   check(s.done && s.find.css[0] === '#out' && !(await run(`!!document.querySelector('tsubasa-cut')`)), `a word pointed at, ↑, a click: what's around it (${s.find?.css[0]})`);
+  // An agent's: a selector exactly, words with what they're the title of, a control with what it's in.
+  await page(`<main><h1>Town</h1><p style="height:900px">Intro</p><h2>Next departures</h2><table id=dep style="width:400px;height:90px"><tr><td>Airport<td>3 min</table>
+    <section id=wx style="width:300px;height:120px"><h3>Weather</h3><p>Rain, 24</p></section><div id=box style="width:320px;height:60px"><a href="#" style="font-size:9px">x</a></div><p style="height:1900px">End</p></main>`);
+  const of = (what, el = 'null') => run(`(() => { const r = ${C}.of(${el}, ${JSON.stringify(what)}); return r.error ? 'error: ' + r.error : ${C}.look(r.find)?.id || r.find.css[0]; })()`);
+  for (const [what, el, want] of [['#dep', , /^dep$/], ['next departures', , /^dep$/], ['Weather', , /^wx$/], ['3 min', , /^(dep|td|tr|#dep)/], ['', "document.querySelector('a')", /^box$/], ['no such words', , /^error: nothing/], ['body', , /^error: that is the whole/], ['main', , /^error: .*tall/]]) {
+    const got = await of(what, el);
+    check(want.test(got), `an agent asks for “${what || el}”: ${got}`);
+  }
   await run(`${C}.pick()`);
   await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape' });
   const e = await run(`${C}.state`);
