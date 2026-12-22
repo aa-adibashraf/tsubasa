@@ -536,6 +536,10 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
                 Show::AgentChats => 21,
                 Show::PictureInPicture => 22,
                 Show::OpenClipboard => 18,
+                Show::Bookmark => 23,
+                Show::Reader => 24,
+                Show::Print => 25,
+                Show::PrivateWindow => 26,
             },
             std::ptr::null(),
         ),
@@ -544,6 +548,8 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
         Command::History { query, before } => (12, (before.max(0.0) * 1000.0) as u64, c.cmd.put(&query)),
         Command::DeleteHistory(url) => (13, 0, c.cmd.put(&url)),
         Command::Reopen { id, .. } => (14, id, std::ptr::null()),
+        Command::Bookmarks(query) => (15, 0, c.cmd.put(&query)),
+        Command::RemoveBookmark(url) => (16, 0, c.cmd.put(&url)),
         Command::FloatNext(_) => unreachable!("take_command applies it"),
     };
     // SAFETY: a valid pointer from the caller.
@@ -1200,6 +1206,16 @@ pub unsafe extern "C" fn tsubasa_core_panel_history(p: *mut TsubasaCore, query: 
     // SAFETY: as documented.
     let list = unsafe { suggestions(items, count) };
     c.r.history(cstr(query).unwrap_or(""), list, append != 0, more != 0);
+}
+
+/// # Safety
+/// `items` holds `count` suggestions (or is null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_core_panel_bookmarks(p: *mut TsubasaCore, query: *const c_char, items: *const TsubasaSuggestion, count: u32) {
+    let Some(c) = core(p) else { return };
+    // SAFETY: as documented.
+    let list = unsafe { suggestions(items, count) };
+    c.r.bookmarks(cstr(query).unwrap_or(""), list);
 }
 
 #[unsafe(no_mangle)]
@@ -1876,6 +1892,16 @@ pub unsafe extern "C" fn tsubasa_core_set_space_theme(p: *mut TsubasaCore, index
     };
     c.r.dirty = true;
     c.r.changed = true;
+}
+
+/// Makes `p` a private window's core, set up as `from` is (null: as new). Call before adding tabs,
+/// and don't open a store in it.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_private(p: *mut TsubasaCore, from: *mut TsubasaCore) {
+    let settings = core(from).map(|c| c.r.m.settings.clone()).unwrap_or_default();
+    if let Some(c) = core(p) {
+        c.r.make_private(&settings);
+    }
 }
 
 // --- Saving ---

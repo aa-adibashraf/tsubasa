@@ -115,6 +115,10 @@ pub const KEYMAP: &[Binding] = &[
     // Chrome's Show History opens a page; Tsubasa's opens ⌘T on History.
     b(K::Text("y"), true, false, Action::Cmd(Cmd::History), R),
     Binding { key: K::Text("c"), cmd: true, alt: false, ctrl: false, shift: true, action: Action::Cmd(Cmd::CopyCleanLink), owner: R, shown: true },
+    // Chrome's bookmark bubble would hang from its hidden toolbar.
+    b(K::Text("d"), true, false, Action::Cmd(Cmd::Bookmark), R),
+    b(K::Text("b"), true, true, Action::Cmd(Cmd::Bookmarks), R),
+    b(K::Text("r"), true, true, Action::Cmd(Cmd::Reader), R),
     ctrl(K::Tab, Action::Switcher(1)),
     Binding { key: K::Tab, cmd: false, alt: false, ctrl: true, shift: true, action: Action::Switcher(-1), owner: R, shown: false },
     ctrl(K::Text("1"), Action::Space(0)),
@@ -130,6 +134,8 @@ pub const KEYMAP: &[Binding] = &[
     b(K::Text("["), true, false, Action::Cmd(Cmd::Back), Chrome),
     b(K::Text("]"), true, false, Action::Cmd(Cmd::Forward), Chrome),
     b(K::Text("r"), true, false, Action::Cmd(Cmd::Reload), Chrome),
+    b(K::Text("p"), true, false, Action::Cmd(Cmd::Print), Chrome),
+    Binding { key: K::Text("n"), cmd: true, alt: false, ctrl: false, shift: true, action: Action::Cmd(Cmd::PrivateWindow), owner: Chrome, shown: true },
     // The panel's, while it's open (its field keeps ⌘A, ⌘C, ⌘V, ⌘X, ⌘Z; ⌘1–9 are the pins).
     panel(K::Text("p"), Action::PreviewPin),
     panel(K::Text("s"), Action::PreviewSleep),

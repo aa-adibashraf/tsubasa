@@ -137,7 +137,9 @@ enum {
                          // 18 read the clipboard's link and open it (tsubasa_core_open_text)
                          // 19 Ask an agent (the agent chat), 20 the same from ⌘L (the
                          // focused page already in its field), 21 the agent chats' list,
-                         // 22 picture in picture on/off for the focused page
+                         // 22 picture in picture on/off for the focused page,
+                         // 23 bookmark the focused page (or take it away), 24 Reader
+                         // on/off for it, 25 print it, 26 a new private window
   kTsubasaCmdOpenMini = 11, // text (may be empty): a new tab for the mini window
   // The History scope: pages from history matching text (empty: all), newest first, visited
   // before id (milliseconds since the Unix epoch; 0: now). Answer with tsubasa_core_panel_history
@@ -147,6 +149,10 @@ enum {
   // Separate logins: load the tab's page again with `partition`'s cookies and logins (same tab,
   // a fresh page at its address); answer with tsubasa_core_tab_partition once it has them.
   kTsubasaCmdReopen = 14,
+  // The Bookmarks scope: bookmarks matching text (empty: all). Answer with
+  // tsubasa_core_panel_bookmarks.
+  kTsubasaCmdBookmarks = 15,
+  kTsubasaCmdRemoveBookmark = 16,  // text: the address
 };
 
 typedef struct {
@@ -463,6 +469,10 @@ typedef struct {
 void tsubasa_core_space_theme(TsubasaCore*, uint32_t index, TsubasaTheme* out);
 void tsubasa_core_set_space_theme(TsubasaCore*, uint32_t index, const TsubasaTheme* theme);
 
+// Makes a core a private window's, set up as `from` is (null: as new): one dark space, nothing
+// saved. Call before adding tabs; it opens no store.
+void tsubasa_core_private(TsubasaCore*, TsubasaCore* from);
+
 // Saving: an SQLite file. Open it before adding tabs (it restores spaces,
 // folders, settings and the Archive, and asks for saved pages back with
 // kTsubasaCmdRestore by the launch setting). 1 when there was something.
@@ -518,6 +528,9 @@ void tsubasa_core_panel_suggest(TsubasaCore*, const char* query, const TsubasaSu
 // older ones after them; `more`: there are older ones still.
 void tsubasa_core_panel_history(TsubasaCore*, const char* query, const TsubasaSuggestion* items, uint32_t count,
                              uint32_t append, uint32_t more);
+// The Bookmarks scope's (kTsubasaCmdBookmarks' answer): each one's `day` is its folder, those of a
+// folder next to each other.
+void tsubasa_core_panel_bookmarks(TsubasaCore*, const char* query, const TsubasaSuggestion* items, uint32_t count);
 // The History scope's list nears its end: asks for older pages if there are any (1 if asked).
 uint32_t tsubasa_core_panel_more(TsubasaCore*);
 // Opens the row's link or page from history in Peek (and closes the panel); 0 if it can't.

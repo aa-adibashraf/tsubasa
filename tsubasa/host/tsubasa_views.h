@@ -18,6 +18,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+@protocol TsubasaWindowDelegate;
+
 // What the parts need from the controller.
 @protocol TsubasaViewsHost <NSObject>
 // Gives the keyboard back to the focused page (after a popover or panel had it).
@@ -117,6 +119,15 @@ NS_ASSUME_NONNULL_BEGIN
 // Translates a page into the person's language (or shows its original); whether it's translated.
 - (void)translateTab:(TsubasaTab)tab original:(BOOL)original;
 - (BOOL)tabTranslated:(TsubasaTab)tab;
+// Reader on or off for a page (its grip says when there's nothing to read), whether it's on, and
+// how it looks there (TsubasaReaderLook's keys).
+- (void)toggleReaderForTab:(TsubasaTab)tab;
+- (void)readerOnForTab:(TsubasaTab)tab done:(void (^)(BOOL on))done;
+- (void)setReaderLook:(NSDictionary<NSString*, id>*)look forTab:(TsubasaTab)tab;
+// The page's bookmark: -1 it can't have one, 0 none, 1 bookmarked; and adding or removing it.
+- (int)bookmarkStateForTab:(TsubasaTab)tab;
+- (void)toggleBookmarkForTab:(TsubasaTab)tab;
+- (void)printTab:(TsubasaTab)tab;
 - (void)importFrom:(NSDictionary<NSString*, id>*)source
          bookmarks:(BOOL)bookmarks
            history:(BOOL)history
@@ -216,6 +227,13 @@ NSMenu* TsubasaMoveMenu(id<TsubasaViewsHost> host, TsubasaTab tab, uint32_t spac
 // A page's site card (tsubasa_sitecard.mm), from its grip's button under `anchor`: pop out, copy
 // link, translate, watch, picture in picture, the shield; zoom; and what the site may use
 // (notifications, location, camera, microphone). Again for the same page: it closes.
+// Reader (tsubasa_reader.mm). Its look: @"theme" (auto, light, sepia, dark), @"size" (points), @"serif".
+typedef NS_ENUM(int, TsubasaReaderResult) { TsubasaReaderNothing, TsubasaReaderOn, TsubasaReaderOff };
+void TsubasaToggleReader(id<TsubasaWindowDelegate> d, TsubasaTab tab, void (^done)(TsubasaReaderResult result));
+void TsubasaReaderIsOpen(id<TsubasaWindowDelegate> d, TsubasaTab tab, void (^done)(BOOL open));
+NSDictionary<NSString*, id>* TsubasaReaderLook(void);
+void TsubasaSetReaderLook(NSDictionary<NSString*, id>* look, id<TsubasaWindowDelegate> d, TsubasaTab tab);
+
 void TsubasaShowSiteCard(id<TsubasaViewsHost> host, TsubasaTab tab, NSView* anchor);
 BOOL TsubasaSiteCardShownFor(TsubasaTab tab);
 void TsubasaCloseSiteCard(void);

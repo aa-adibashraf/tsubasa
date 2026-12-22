@@ -346,6 +346,20 @@ NSMenu* TsubasaPageMenu(id<TsubasaViewsHost> host, TsubasaTab tab) {
             })];
     }
   }
+  // The page: its bookmark, Reader, printing.
+  if (const int marked = [host bookmarkStateForTab:tab]; marked >= 0) {
+    [menu addItem:Item(marked ? @"Remove bookmark" : @"Bookmark", marked ? @"bookmark.slash" : @"bookmark", ^{
+            [weak toggleBookmarkForTab:tab];
+          })];
+  }
+  if ([url hasPrefix:@"http"]) {
+    [menu addItem:Item(@"Reader", @"doc.plaintext", ^{
+            [weak toggleReaderForTab:tab];
+          })];
+    [menu addItem:Item(@"Print…", @"printer", ^{
+            [weak printTab:tab];
+          })];
+  }
   // Agents: share this page with them (or stop), unless they may use every page anyway.
   {
     TsubasaSettings st;

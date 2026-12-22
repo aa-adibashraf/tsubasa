@@ -38,6 +38,10 @@ pub enum Command {
     History { query: String, before: f64 },
     /// Delete every visit to this address from the browser's history.
     DeleteHistory(String),
+    /// The Bookmarks scope: the bookmarks matching the text (empty: all). Answered with `bookmarks`.
+    Bookmarks(String),
+    /// Remove this address's bookmarks.
+    RemoveBookmark(String),
     /// Load the page again with other cookies and logins (`partition`: 0 the shared ones, or a
     /// space's id): its space's storage changed. Same tab, a fresh page at its address.
     Reopen { id: PageId, partition: u64 },
@@ -93,6 +97,14 @@ pub enum Show {
     AgentChats,
     /// Picture in picture on or off for the focused page (the view layer keeps which pages).
     PictureInPicture,
+    /// Bookmark the focused page, or take its bookmark away.
+    Bookmark,
+    /// Reader on or off for the focused page.
+    Reader,
+    /// Print the focused page.
+    Print,
+    /// A new private window.
+    PrivateWindow,
 }
 
 /// Seconds since the Unix epoch.
@@ -303,6 +315,30 @@ impl Tsubasa {
         r.wall = true;
         r.now = wall_clock();
         r
+    }
+
+    /// Makes this a private window's: one space, dark, set up as `from` is. Nothing here is saved
+    /// (it has no store), and what stays off keeps nothing about its pages elsewhere either.
+    pub fn make_private(&mut self, from: &Settings) {
+        self.m.settings = from.clone();
+        // Short titles are kept on disk; links and pages stay in this window.
+        self.m.settings.ai_tab_titles = false;
+        self.m.settings.link_rules.clear();
+        self.m.spaces.truncate(1);
+        self.m.current = 0;
+        let s = &mut self.m.spaces[0];
+        s.name = "Private".into();
+        s.isolated = false;
+        s.theme = crate::model::Theme {
+            source: crate::model::Source::Gradient,
+            dots: vec![crate::model::Dot { h: 262.0, s: 0.45 }, crate::model::Dot { h: 235.0, s: 0.35 }],
+            light: 0.16,
+            mode: crate::model::Mode::Dark,
+            darkness: 0.45,
+            ..s.theme.clone()
+        };
+        s.theme.dither.on = false;
+        self.changed = true;
     }
 
     pub fn strip_top(&self) -> f32 { if self.m.settings.bar == crate::model::BarPos::Top { self.m.metrics().band } else { 0.0 } }
@@ -1294,14 +1330,17 @@ impl Tsubasa {
     pub fn ask_suggestions(&mut self) {
         let q = self.panel.query.trim().to_string();
         let history = self.panel.addr.is_none() && self.panel.scope() == panel::Scope::History;
+        let bookmarks = self.panel.addr.is_none() && self.panel.scope() == panel::Scope::Bookmarks;
         if self.panel.addr.is_some_and(|a| self.m.spaces.iter().any(|s| s.page(a).is_some_and(|pg| pg.url == q))) {
             return;
         }
-        if q.is_empty() && !history {
+        if q.is_empty() && !history && !bookmarks {
             return;
         }
-        self.commands.retain(|c| !matches!(c, Command::Suggest { .. } | Command::History { .. }));
-        if history {
+        self.commands.retain(|c| !matches!(c, Command::Suggest { .. } | Command::History { .. } | Command::Bookmarks(_)));
+        if bookmarks {
+            self.commands.push(Command::Bookmarks(q));
+        } else if history {
             // The History scope lists the history itself, by day, and loads more as it scrolls.
             self.panel.history_more = false;
             self.panel.history_loading = true;
@@ -1329,6 +1368,16 @@ impl Tsubasa {
         self.changed = true;
     }
 
+    /// The browser's bookmarks for the Bookmarks scope (each one's `day` is its folder).
+    pub fn bookmarks(&mut self, query: &str, items: Vec<panel::Suggestion>) {
+        if query != self.panel.query.trim() || self.panel.scope() != panel::Scope::Bookmarks {
+            return;
+        }
+        self.panel.suggest_for = Some(query.to_string());
+        self.panel.suggestions = items;
+        self.changed = true;
+    }
+
     /// Asks for older history when the History scope's list nears its end (from the view layer as
     /// it scrolls, and as the selection moves down). False if there's nothing to load.
     pub fn more_history(&mut self) -> bool {
@@ -1344,6 +1393,7 @@ impl Tsubasa {
     }
 
     /// Deletes a page from the browser's history (a history row's ⌘⌫): every visit to its address.
+    /// In the Bookmarks scope: its bookmark.
     pub fn delete_history(&mut self, i: usize) {
         let Some(sg) = self.panel.suggestions.get(i).filter(|s| !s.search) else { return };
         let url = sg.url.clone();
@@ -1353,7 +1403,7 @@ impl Tsubasa {
         if n < n_before && self.panel.sel >= n {
             self.panel.sel = n.saturating_sub(1);
         }
-        self.commands.push(Command::DeleteHistory(url));
+        self.commands.push(if self.panel.scope() == panel::Scope::Bookmarks { Command::RemoveBookmark(url) } else { Command::DeleteHistory(url) });
         self.changed = true;
     }
 
@@ -1594,10 +1644,15 @@ impl Tsubasa {
         if let Some(b) = keymap::panel_binding(key, m) {
             return self.preview_key(b.action, key);
         }
-        // ⌘Y with the panel open: its History.
-        if keymap::tsubasa_binding(key, m).is_some_and(|b| b.action == Action::Cmd(Cmd::History)) {
-            if self.panel.addr.is_none() && self.panel.scope() != panel::Scope::History {
-                self.panel.scope = Some(panel::Scope::History);
+        // ⌘Y with the panel open: its History; ⌥⌘B: its Bookmarks.
+        let to = keymap::tsubasa_binding(key, m).and_then(|b| match b.action {
+            Action::Cmd(Cmd::History) => Some(panel::Scope::History),
+            Action::Cmd(Cmd::Bookmarks) => Some(panel::Scope::Bookmarks),
+            _ => None,
+        });
+        if let Some(to) = to {
+            if self.panel.addr.is_none() && self.panel.scope() != to {
+                self.panel.scope = Some(to);
                 self.panel.sel = 0;
                 self.ask_suggestions();
                 self.changed = true;
@@ -1822,9 +1877,20 @@ impl Tsubasa {
                 None => return false,
             },
             Cmd::RecentPages => self.commands.push(Command::Show(Show::Switcher(1))),
-            Cmd::Archive | Cmd::History => {
+            Cmd::PrivateWindow => self.commands.push(Command::Show(Show::PrivateWindow)),
+            Cmd::Bookmark | Cmd::Reader | Cmd::Print => {
+                if focus.is_none() {
+                    return false;
+                }
+                self.commands.push(Command::Show(match c {
+                    Cmd::Bookmark => Show::Bookmark,
+                    Cmd::Reader => Show::Reader,
+                    _ => Show::Print,
+                }));
+            }
+            Cmd::Archive | Cmd::History | Cmd::Bookmarks => {
                 self.open_panel(false);
-                self.panel.scope = Some(panel::Scope::History);
+                self.panel.scope = Some(if c == Cmd::Bookmarks { panel::Scope::Bookmarks } else { panel::Scope::History });
                 self.ask_suggestions();
                 return true;
             }
@@ -2444,6 +2510,48 @@ mod tests {
         assert!(r.m.space().page(3).unwrap().closing);
         // Plain ⌫ stays the field's.
         assert!(!r.key(&Key::Backspace, Mods::default()));
+    }
+
+    #[test]
+    fn a_private_window_takes_the_settings_and_leaves_the_rest() {
+        let mut main = tsubasa_with_tabs(2);
+        main.m.settings.ai_tab_titles = true;
+        main.m.settings.tab_titles = true;
+        main.m.settings.link_rules.push(crate::model::LinkRule { pattern: "a.test".into(), space: main.m.space().id });
+        main.m.new_space("Work");
+        let mut r = tsubasa_with_tabs(0);
+        r.make_private(&main.m.settings);
+        assert_eq!((r.m.spaces.len(), r.m.space().name.as_str(), r.m.space().pages.len()), (1, "Private", 0));
+        assert!(r.m.settings.tab_titles && !r.m.settings.ai_tab_titles && r.m.settings.link_rules.is_empty());
+    }
+
+    #[test]
+    fn bookmarks_list_by_folder_search_and_delete() {
+        let mut r = tsubasa_with_tabs(1);
+        r.commands.clear();
+        let cmd_alt = Mods { cmd: true, alt: true, ..Mods::default() };
+        assert!(r.key(&Key::Text("b".into()), cmd_alt));
+        assert_eq!(r.panel.scope(), panel::Scope::Bookmarks);
+        assert_eq!(r.commands.last(), Some(&Command::Bookmarks(String::new())));
+        let mark = |url: &str, folder: &str| panel::Suggestion { day: folder.into(), ..panel::Suggestion::page(url, url) };
+        r.bookmarks("", vec![mark("https://a.test/", "Work"), mark("https://b.test/", "Work"), mark("https://c.test/", "")]);
+        let g = r.panel_results();
+        assert_eq!(g.iter().map(|g| (g.label.as_str(), g.items.len())).collect::<Vec<_>>(), [("Work", 2), ("Bookmarks", 1)]);
+        // ⌘⌫ takes the bookmark away, not the history.
+        r.commands.clear();
+        assert!(r.key(&Key::Backspace, Mods { cmd: true, ..Mods::default() }));
+        assert_eq!(r.commands, vec![Command::RemoveBookmark("https://a.test/".into())]);
+        // Typing asks again; an answer for something else doesn't land.
+        r.commands.clear();
+        r.set_query("rust");
+        assert_eq!(r.commands, vec![Command::Bookmarks("rust".into())]);
+        r.bookmarks("", vec![mark("https://stale.test/", "")]);
+        assert!(r.panel_results().is_empty());
+        // ⌘D is for the page, with the panel closed.
+        r.close_panel();
+        r.commands.clear();
+        assert!(r.key(&Key::Text("d".into()), Mods { cmd: true, ..Mods::default() }));
+        assert!(r.commands.contains(&Command::Show(Show::Bookmark)));
     }
 
     #[test]

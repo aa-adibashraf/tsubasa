@@ -282,6 +282,8 @@ BOOL TsubasaCanNameDownloads(void) {
   // Favicons kept across launches, by site (a page asleep since the last run shows its own icon,
   // not a letter, before it loads): a small PNG each in the profile.
   NSString* _favDir;
+  BOOL _private;  // a private window: nothing of its pages is kept
+  __weak TsubasaWindowController* _mainController;  // for it: the window whose settings it follows
   NSMutableDictionary<NSString*, id>* _favKept;  // site → NSImage, or NSNull (none kept)
   NSMutableSet<NSString*>* _favSaved;            // sites written this run
   TsubasaTab _focused;
@@ -1168,6 +1170,12 @@ static NSString* TsubasaFavSite(NSString* url) {
 }
 
 - (void)showSettings:(int)tab {
+  if (_private) {
+    // Settings are the main window's; this one follows them as it opens.
+    [_mainController.window makeKeyAndOrderFront:nil];
+    [_mainController showSettings:tab];
+    return;
+  }
   [_bar closePopover];
   [_settings show:tab];
 }
@@ -1427,6 +1435,49 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   return [_translated containsObject:@(tab)];
 }
 
+- (void)toggleReaderForTab:(TsubasaTab)tab {
+  __weak TsubasaWindowController* weak = self;
+  TsubasaToggleReader(self.delegate, tab, ^(TsubasaReaderResult result) {
+    TsubasaWindowController* me = weak;
+    if (!me || result != TsubasaReaderNothing) return;
+    [me->_strip toastIn:tab text:@"No article on this page" symbol:@"doc.plaintext"];
+    [me wake];
+  });
+}
+
+- (void)readerOnForTab:(TsubasaTab)tab done:(void (^)(BOOL on))done {
+  TsubasaReaderIsOpen(self.delegate, tab, done);
+}
+
+- (void)setReaderLook:(NSDictionary<NSString*, id>*)look forTab:(TsubasaTab)tab {
+  TsubasaSetReaderLook(look, self.delegate, tab);
+}
+
+- (int)bookmarkStateForTab:(TsubasaTab)tab {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  return [d respondsToSelector:@selector(tsubasaBookmarkStateForTab:)] ? [d tsubasaBookmarkStateForTab:tab] : -1;
+}
+
+- (void)toggleBookmarkForTab:(TsubasaTab)tab {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  const int now = [d respondsToSelector:@selector(tsubasaToggleBookmarkForTab:)] ? [d tsubasaToggleBookmarkForTab:tab] : -1;
+  if (now < 0) {
+    NSBeep();
+    return;
+  }
+  [_strip toastIn:tab text:now ? @"Bookmarked" : @"Bookmark removed" symbol:now ? @"bookmark.fill" : @"bookmark.slash"];
+  [self wake];
+}
+
+- (void)printTab:(TsubasaTab)tab {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  if ([d respondsToSelector:@selector(tsubasaPrintTab:)]) {
+    [d tsubasaPrintTab:tab];
+  } else {
+    NSBeep();
+  }
+}
+
 - (NSDictionary*)agentState {
   return _agentState;
 }
@@ -1513,6 +1564,11 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
 
 // ⌘T's Ask an agent: the chat, in ⌘T's place. From ⌘L the page in front is already in its field.
 - (void)openAgentChat:(BOOL)withPage {
+  // A private window's pages stay out of agents' chats, which are kept.
+  if (_private) {
+    [self privateBeep];
+    return;
+  }
   TsubasaTab page = 0;
   if (withPage) {
     std::vector<TsubasaPageInfo> pages(256);
@@ -1546,6 +1602,11 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
 // "Boost this page…" (typed for the person to finish) and Repair (asked at once): the agent chat
 // with the page in it.
 - (void)boostWithAgent:(TsubasaTab)tab text:(NSString*)text send:(BOOL)send {
+  // A private window's pages stay out of agents' chats, which are kept.
+  if (_private) {
+    [self privateBeep];
+    return;
+  }
   __weak TsubasaWindowController* weak = self;
   dispatch_async(dispatch_get_main_queue(), ^{
     TsubasaWindowController* me = weak;
@@ -1560,6 +1621,11 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
 }
 
 - (void)watchTab:(TsubasaTab)tab {
+  // A private window's pages stay out of agents' chats, which are kept.
+  if (_private) {
+    [self privateBeep];
+    return;
+  }
   __weak TsubasaWindowController* weak = self;
   dispatch_async(dispatch_get_main_queue(), ^{
     TsubasaWindowController* me = weak;
@@ -1916,6 +1982,120 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   return settings.peek_shift != 0;
 }
 
+- (void)startPrivateFrom:(TsubasaWindowController*)main {
+  _private = YES;
+  _mainController = main;
+  // The last password used on a site is remembered: not from here.
+  _logins = nil;
+  tsubasa_core_private(_core, main ? main.core : nullptr);
+  _needsLists = YES;
+  [self wake];
+  // Opened without a page: ⌘T's up, ready to type.
+  __weak TsubasaWindowController* weak = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    TsubasaWindowController* me = weak;
+    if (!me || !me->_link || me->_focused || me->_panel.shown) return;
+    tsubasa_core_panel_open(me->_core, 0);
+    [me wake];
+  });
+  [self runTestActs:getenv("TSUBASA_TEST_PRIVATE_ACTS")];
+}
+
+- (void)endPrivate {
+  self.delegate = nil;
+  TsubasaCloseSiteCard();
+  // The display link holds this controller.
+  [_link invalidate];
+  _link = nil;
+  [_root removeFromSuperview];
+  [_favicons removeAllObjects];
+  [_favKept removeAllObjects];
+  [_snapshots removeAllObjects];
+  [_sleepPictures removeAllObjects];
+}
+
+// Debugging: TSUBASA_TEST_ACTS (TSUBASA_TEST_PRIVATE_ACTS: in a private window) = "8:bookmark,9:marks":
+// what to do to the focused page, and how many seconds in. snap=<path.png> pictures the window.
+- (void)runTestActs:(const char*)acts {
+  if (!acts) return;
+  __weak TsubasaWindowController* weak = self;
+  for (NSString* act in [@(acts) componentsSeparatedByString:@","]) {
+    NSRange colon = [act rangeOfString:@":"];
+    if (colon.location == NSNotFound) continue;
+    const double at = [act substringToIndex:colon.location].doubleValue;
+    NSString* what = [act substringFromIndex:NSMaxRange(colon)];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(at * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      TsubasaWindowController* me = weak;
+      if (!me) return;
+      const TsubasaTab tab = me->_focused;
+      NSString* said = @"";
+      if ([what isEqualToString:@"bookmark"]) {
+        [me toggleBookmarkForTab:tab];
+        said = @([me bookmarkStateForTab:tab]).stringValue;
+      } else if ([what isEqualToString:@"marks"]) {
+        if ([me.delegate respondsToSelector:@selector(tsubasaBookmarksMatching:)]) {
+          for (NSDictionary* mark in [me.delegate tsubasaBookmarksMatching:@""]) {
+            said = [said stringByAppendingFormat:@"[%@ | %@ | %@]", mark[@"folder"], mark[@"title"], mark[@"url"]];
+          }
+        }
+      } else if ([what isEqualToString:@"reader"]) {
+        [me toggleReaderForTab:tab];
+      } else if ([what isEqualToString:@"readeron"]) {
+        [me readerOnForTab:tab done:^(BOOL on) { fprintf(stderr, "tsubasa: act readeron: %d\n", on); }];
+      } else if ([what isEqualToString:@"print"]) {
+        // Unseen: macOS puts its panel on the person's screen.
+        NSTimer* hide = [NSTimer timerWithTimeInterval:0.002 repeats:YES block:^(NSTimer*) {
+          if (NSWindow* panel = NSApp.modalWindow) panel.alphaValue = 0;
+        }];
+        [NSRunLoop.mainRunLoop addTimer:hide forMode:NSRunLoopCommonModes];
+        [me printTab:tab];
+      } else if ([what isEqualToString:@"modal"]) {
+        NSWindow* panel = NSApp.modalWindow;
+        said = panel ? [NSString stringWithFormat:@"%@ \"%@\"", panel.class, panel.title] : @"none";
+      } else if ([what isEqualToString:@"endmodal"]) {
+        if (NSApp.modalWindow) [NSApp stopModalWithCode:NSModalResponseCancel];
+      } else if ([what hasPrefix:@"key="]) {
+        // ⌘ and a letter, sent to the window.
+        NSString* letter = [what substringFromIndex:4];
+        [NSApp sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand
+                                         timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:me->_window.windowNumber context:nil
+                                        characters:letter charactersIgnoringModifiers:letter isARepeat:NO keyCode:[letter isEqualToString:@"d"] ? 2 : 35]];
+      } else if ([what hasPrefix:@"menu="]) {
+        // A menu bar item by its title's start, as clicked.
+        said = @"no such item";
+        for (NSMenuItem* top in NSApp.mainMenu.itemArray) {
+          for (NSMenuItem* item in top.submenu.itemArray) {
+            if (![item.title hasPrefix:[what substringFromIndex:5]]) continue;
+            [top.submenu update];
+            if (!item.enabled) {
+              // Only the window in front has these on.
+              said = [NSString stringWithFormat:@"%@ is off (active %d, key %@, main %@)", item.title, NSApp.isActive, NSApp.keyWindow.class, NSApp.mainWindow.class];
+              goto done;
+            }
+            said = [NSString stringWithFormat:@"%@ (%@, %s)", item.title, item.keyEquivalent, item.enabled ? "on" : "off"];
+            [NSApp sendAction:item.action to:item.target from:item];
+            goto done;
+          }
+        }
+      done:;
+      } else if ([what isEqualToString:@"close"]) {
+        [me->_window performClose:nil];
+      } else if ([what hasPrefix:@"snap="]) {
+        said = @([me snapshotTo:[what substringFromIndex:5]]).stringValue;
+      }
+      fprintf(stderr, "tsubasa: act %s%s: %s (tab %llu, %lu windows)\n", me->_private ? "private " : "", what.UTF8String, said.UTF8String,
+              (unsigned long long)tab, (unsigned long)[NSApp.windows filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"visible == YES"]].count);
+    });
+  }
+}
+
+// Something a private window leaves to the main one.
+- (void)privateBeep {
+  NSBeep();
+  if (_focused) [_strip toastIn:_focused text:@"Not in a private window" symbol:@"hand.raised.fill"];
+  [self wake];
+}
+
 - (void)openStore:(NSString*)path {
   if (tsubasa_core_open_store(_core, path.fileSystemRepresentation)) {
     _needsLists = YES;
@@ -2048,6 +2228,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
       fprintf(stderr, "tsubasa-window: snapshot %s: %d\n", shot.UTF8String, [weak snapshotTo:shot]);
     });
   }
+  [self runTestActs:getenv("TSUBASA_TEST_ACTS")];
   // Debugging: TSUBASA_TEST_TRANSLATE=1 translates the first page 6 s in and logs its text 5 s later.
   if (getenv("TSUBASA_TEST_TRANSLATE")) {
     __weak TsubasaWindowController* weak = self;
@@ -2705,9 +2886,27 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
       case kTsubasaCmdDeleteHistory:
         if ([d respondsToSelector:@selector(tsubasaDeleteHistoryURL:)]) [d tsubasaDeleteHistoryURL:@(c.text ?: "")];
         break;
+      case kTsubasaCmdBookmarks: [self listBookmarks:@(c.text ?: "")]; break;
+      case kTsubasaCmdRemoveBookmark:
+        if ([d respondsToSelector:@selector(tsubasaRemoveBookmarkURL:)]) [d tsubasaRemoveBookmarkURL:@(c.text ?: "")];
+        break;
       default: break;
     }
   }
+}
+
+// The Bookmarks scope: the browser has them in memory, so they're there at once.
+- (void)listBookmarks:(NSString*)query {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  NSArray<NSDictionary<NSString*, NSString*>*>* items =
+      [d respondsToSelector:@selector(tsubasaBookmarksMatching:)] ? [d tsubasaBookmarksMatching:query] : @[];
+  std::vector<TsubasaSuggestion> list;
+  list.reserve(items.count);
+  for (NSDictionary<NSString*, NSString*>* b in items) {
+    list.push_back({[b[@"title"] ?: @"" UTF8String], [b[@"url"] ?: @"" UTF8String], 0u, 0u, 0, [b[@"folder"] ?: @"" UTF8String]});
+  }
+  tsubasa_core_panel_bookmarks(_core, query.UTF8String, list.data(), static_cast<uint32_t>(list.size()));
+  [self wake];
 }
 
 // kTsubasaCmdShow: what the view layer shows.
@@ -2730,6 +2929,14 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
       return;
     }
     case 14: TsubasaOpenPasswordsApp(); return;
+    case 23: _focused ? [self toggleBookmarkForTab:_focused] : NSBeep(); return;
+    case 24: _focused ? [self toggleReaderForTab:_focused] : NSBeep(); return;
+    case 25: _focused ? [self printTab:_focused] : NSBeep(); return;
+    case 26: {
+      id<TsubasaWindowDelegate> d = self.delegate;
+      if ([d respondsToSelector:@selector(tsubasaNewPrivateWindow)]) [d tsubasaNewPrivateWindow];
+      return;
+    }
     case 19:
     case 20:
       [self openAgentChat:what == 20];
@@ -2744,6 +2951,10 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
       }
       return;
     case 21: {
+      if (_private) {
+        [self privateBeep];
+        return;
+      }
       __weak TsubasaWindowController* weak = self;
       dispatch_async(dispatch_get_main_queue(), ^{
         TsubasaWindowController* me = weak;

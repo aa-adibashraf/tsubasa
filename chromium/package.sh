@@ -70,6 +70,11 @@ if [[ -f $extdir/ublock/manifest.json ]]; then
   ubg="$app/Contents/Resources/tsubasa-extensions/ublock/js/background.js"
   sed -i '' 's/prefetchingDisabled: true,/prefetchingDisabled: false,/' "$ubg"
   grep -q 'prefetchingDisabled: false,' "$ubg" || { echo "package: uBlock's prefetchingDisabled default moved: see package.sh" >&2; exit 1; }
+  # One uBlock for private windows too. Split, they get a copy of their own, which is still starting
+  # when the first private page loads: its ads come through.
+  umf="$app/Contents/Resources/tsubasa-extensions/ublock/manifest.json"
+  sed -i '' 's/"incognito": "split"/"incognito": "spanning"/' "$umf"
+  grep -q '"incognito": "spanning"' "$umf" || { echo "package: uBlock's incognito mode moved: see package.sh" >&2; exit 1; }
 else
   echo "package: no uBlock Origin at $extdir/ublock: the app ships without it" >&2
 fi

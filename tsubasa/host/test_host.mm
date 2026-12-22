@@ -291,6 +291,42 @@ API_AVAILABLE(macos(14.0))
 }
 
 // Stand-in history: a visit every 3 hours going back from `before`, 25 a page, ten days in all.
+// Bookmarks: a few in two folders, and which pages have one.
+- (NSMutableDictionary<NSString*, NSDictionary*>*)marks {
+  static NSMutableDictionary* marks;
+  if (!marks) {
+    marks = [NSMutableDictionary dictionary];
+    for (int i = 0; i < 90; ++i) {
+      NSString* url = [NSString stringWithFormat:@"https://site%02d.example/", i];
+      marks[url] = @{@"title" : [NSString stringWithFormat:@"Bookmark %d", i], @"url" : url, @"folder" : i < 5 ? @"Bookmarks Bar" : @"Bookmarks Bar › Reading"};
+    }
+  }
+  return marks;
+}
+- (NSArray*)tsubasaBookmarksMatching:(NSString*)query {
+  NSMutableArray* out = [NSMutableArray array];
+  for (NSString* url in [self.marks.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+    if (!query.length || [self.marks[url][@"title"] localizedCaseInsensitiveContainsString:query]) [out addObject:self.marks[url]];
+  }
+  return out;
+}
+- (void)tsubasaRemoveBookmarkURL:(NSString*)url {
+  fprintf(stderr, "test_host: remove bookmark %s\n", url.UTF8String);
+  [self.marks removeObjectForKey:url];
+}
+- (int)tsubasaBookmarkStateForTab:(TsubasaTab)tab {
+  return self.marks[@(tab).stringValue] ? 1 : 0;
+}
+- (int)tsubasaToggleBookmarkForTab:(TsubasaTab)tab {
+  NSString* key = @(tab).stringValue;
+  self.marks[key] ? [self.marks removeObjectForKey:key] : (void)(self.marks[key] = @{@"title" : @"This page", @"url" : key, @"folder" : @"Bookmarks Bar"});
+  const int now = [self tsubasaBookmarkStateForTab:tab];
+  fprintf(stderr, "test_host: bookmark %llu now %d\n", tab, now);
+  return now;
+}
+- (void)tsubasaNewPrivateWindow {
+  fprintf(stderr, "test_host: private window\n");
+}
 - (void)tsubasaHistoryQuery:(NSString*)query before:(double)before {
   const double now = NSDate.date.timeIntervalSince1970;
   const double from = before > 0 ? before : now + 1;
@@ -398,7 +434,7 @@ int main(int argc, const char** argv) {
       NSString* snap = nil;
       BOOL folderTest = NO, peekTest = NO, spacesPopTest = NO, unreadTest = NO, pinAwayTest = NO;
       BOOL anywhereTest = NO, settingsTest = NO, manyTabsTest = NO, tabWidthTest = NO, fullscreenTest = NO, cornerTest = NO;
-      BOOL completeTest = NO;
+      BOOL completeTest = NO, bookmarkTest = NO, privateTest = NO;
       BOOL onMain = NO, script = NO, clicks = NO, typing = NO, m5 = NO, sleeps = NO, spaces = NO, themes = NO, panelKeys = NO, segments = NO, overviewSpaces = NO, historyTest = NO, moveTest = NO, findTest = NO, downloadTest = NO, mediaTest = NO, passwordsTest = NO, popupTest = NO, linkTest = NO, pickerTest = NO, renameTest = NO, loginsTest = NO, devTest = NO, closeTest = NO, edgeTest = NO, themeType = NO, deleteSpace = NO, pickFolders = NO, copyLink = NO, appIcons = NO, miniKeys = NO;
       for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--snap") && i + 1 < argc) snap = @(argv[++i]);
@@ -430,6 +466,8 @@ int main(int argc, const char** argv) {
         else if (!strcmp(argv[i], "--tabwidthtest")) tabWidthTest = YES;
         else if (!strcmp(argv[i], "--fullscreentest")) fullscreenTest = YES;
         else if (!strcmp(argv[i], "--cornertest")) cornerTest = YES;
+        else if (!strcmp(argv[i], "--bookmarktest")) bookmarkTest = YES;
+        else if (!strcmp(argv[i], "--privatetest")) privateTest = YES;
         else if (!strcmp(argv[i], "--overviewspacetest")) overviewSpaces = YES;
         else if (!strcmp(argv[i], "--historytest")) historyTest = YES;
         else if (!strcmp(argv[i], "--movetest")) moveTest = YES;
@@ -1755,6 +1793,42 @@ int main(int argc, const char** argv) {
         at(5.0, ^{ order(@"after ⌘⇧⌥↓"); shot(@"4-followed"); });
         at(5.1, ^{ key(@"t", 17, NSEventModifierFlagCommand); });
         at(5.8, ^{ shot(@"5-preview"); [NSApp terminate:nil]; });
+      } else if ((bookmarkTest || privateTest) && snap) {
+        // Bookmarks: ⌥⌘B lists them by folder (more than a screenful), typing searches, ⌘⌫ removes
+        // one; esc, then ⌘D bookmarks the page (its grip says so) and its site card shows it.
+        // Private: the window dark and named Private, nothing asked to be saved.
+        NSWindow* w = tsubasa.window;
+        auto at = ^(double secs, dispatch_block_t b) {
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), b);
+        };
+        auto key = ^(NSString* chars, unsigned short code, NSEventModifierFlags mods) {
+          [w sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:mods
+                                       timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil
+                                      characters:chars charactersIgnoringModifiers:chars isARepeat:NO keyCode:code]];
+        };
+        auto shot = ^(NSString* name) {
+          fprintf(stderr, "test_host: snap %s %d\n", name.UTF8String, SnapWindow(w, [NSString stringWithFormat:@"%@-%@.png", snap, name]));
+        };
+        if (privateTest) {
+          [tsubasa startPrivateFrom:nil];
+          at(1.2, ^{ shot(@"1-private"); [tsubasa showSettings:0]; });
+          at(1.6, ^{ [tsubasa endPrivate]; });
+          at(2.0, ^{ fprintf(stderr, "test_host: ended\n"); [NSApp terminate:nil]; });
+        } else {
+          at(1.0, ^{ key(@"b", 11, NSEventModifierFlagCommand | NSEventModifierFlagOption); });
+          at(1.6, ^{ shot(@"1-bookmarks"); });
+          for (int i = 0; i < 80; ++i) at(1.7 + i * 0.01, ^{ key(@"\uf701", 125, 0); });
+          at(2.8, ^{ shot(@"2-down"); key(@"\x7f", 51, NSEventModifierFlagCommand); });
+          at(3.1, ^{ key(@"\x1b", 53, 0); });
+          at(3.5, ^{ key(@"d", 2, NSEventModifierFlagCommand); });
+          at(3.9, ^{ shot(@"3-toast"); [tsubasa tsubasaTestSiteCard:[tsubasa tsubasaTestFocused]]; });
+          at(4.6, ^{
+            for (NSWindow* x in NSApp.windows) {
+              if (x != w && x.visible && [NSStringFromClass(x.class) containsString:@"Popover"]) SnapWindow(x, [snap stringByAppendingString:@"-4-card.png"]);
+            }
+            [NSApp terminate:nil];
+          });
+        }
       } else if (historyTest && snap) {
         // ⌘Y: ⌘T on History, by day; ↓ down the list loads older pages; ⌘⌫ deletes one from
         // history; ⇧↵ opens one in Peek (a new page that floats).

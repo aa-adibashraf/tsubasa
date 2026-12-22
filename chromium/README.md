@@ -23,6 +23,7 @@ any script at another tree, such as a new Chromium version prepared beside the c
 | `pip`, `pip-place`, `asleep-hold`, `no-hover-cards`, `no-download-bubble` | Picture in picture (its window keeps to a corner clear of the tab bar, snaps to the nearest one when let go, and tucks at the screen's edge), asleep pages, and Chrome UI that Tsubasa replaces kept hidden. |
 | `boosts`, `panel-history`, `duplicate-page` | Boosts (your own changes to sites), history for the ⌘T panel, and Duplicate Page (a copy beside the page, with its history). |
 | `passkeys`, `apple-signin` | Passkeys from iCloud Keychain with Touch ID (the page's window found in Tsubasa's own windows), and Sign in with Apple with macOS's own sheet (`apple_signin`: Apple's sign-in runs in a WebKit view, which hands it to macOS; Apple's answer goes back to the page). Both need Apple's web browser passkey entitlement (below). |
+| `printing`, `bookmarks`, `private-windows` | macOS's own print panel; Chrome's bookmarks behind ⌘D and ⌘T › Bookmarks; and private windows: Tsubasa's window over an off-the-record profile, with nothing kept. |
 
 ## Outside the patches
 

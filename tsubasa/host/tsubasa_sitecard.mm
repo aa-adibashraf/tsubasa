@@ -47,7 +47,9 @@ NSColor* PermissionColour(int setting) {
 @property(weak) id<TsubasaViewsHost> host;
 @property TsubasaTab tab;
 @property(strong) NSPopover* popover;
+@property BOOL reading;  // Reader is on
 - (void)fill;
+- (void)checkReader;
 @end
 
 static TsubasaSiteCard* gSiteCard;  // the one showing
@@ -56,6 +58,16 @@ static TsubasaSiteCard* gSiteCard;  // the one showing
 
 - (void)close {
   [self.popover close];
+}
+
+- (void)checkReader {
+  __weak TsubasaSiteCard* weak = self;
+  [self.host readerOnForTab:self.tab done:^(BOOL on) {
+    TsubasaSiteCard* me = weak;
+    if (!me || me.reading == on) return;
+    me.reading = on;
+    if (me.popover.shown) [me fill];
+  }];
 }
 
 - (void)popoverDidClose:(NSNotification*)note {
@@ -222,6 +234,22 @@ static TsubasaSiteCard* gSiteCard;  // the one showing
                        [h watchTab:tab];
                      }});
   }
+  if (const int marked = [host bookmarkStateForTab:tab]; marked >= 0) {
+    tiles.push_back({marked ? @"bookmark.fill" : @"bookmark", @"Bookmark", marked == 1, ^{
+                       [weak.host toggleBookmarkForTab:tab];
+                       refill();
+                     }});
+  }
+  if ([url hasPrefix:@"http"]) {
+    tiles.push_back({@"doc.plaintext", @"Reader", self.reading, ^{
+                       id<TsubasaViewsHost> h = weak.host;
+                       [h toggleReaderForTab:tab];
+                       // Its look shows here once it's on (nothing to read: the grip says so).
+                       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                         [weak checkReader];
+                       });
+                     }});
+  }
   const int pip = [host pipStateForTab:tab];
   if (pip) {
     tiles.push_back({pip == 1 ? @"pip.enter" : @"pip.remove", @"Float video", pip == 1, ^{
@@ -251,6 +279,37 @@ static TsubasaSiteCard* gSiteCard;  // the one showing
     }
   }
   y += ((count + perRow - 1) / std::max<size_t>(perRow, 1)) * (th + gap) + 6;
+
+  if (self.reading) {
+    // Reader's look: its theme, then its size and typeface.
+    NSDictionary* look = TsubasaReaderLook();
+    void (^set)(NSString*, id) = ^(NSString* key, id value) {
+      NSMutableDictionary* next = [TsubasaReaderLook() mutableCopy];
+      next[key] = value;
+      [weak.host setReaderLook:next forTab:tab];
+      refill();
+    };
+    NSArray<NSString*>* themes = @[ @"auto", @"light", @"sepia", @"dark" ];
+    TsubasaSegments* theme = [[TsubasaSegments alloc] initWithLabels:@[ @"Auto", @"Light", @"Sepia", @"Dark" ] height:28 width:W - 32];
+    [theme select:static_cast<NSInteger>([themes indexOfObject:look[@"theme"]]) animated:NO];
+    theme.onPick = ^(NSInteger i) { set(@"theme", themes[i]); };
+    theme.frameOrigin = NSMakePoint(16, y);
+    [root addSubview:theme];
+    y += 36;
+    TsubasaSegments* face = [[TsubasaSegments alloc] initWithLabels:@[ @"Sans", @"Serif" ] height:28 width:130];
+    [face select:[look[@"serif"] boolValue] ? 1 : 0 animated:NO];
+    face.onPick = ^(NSInteger i) { set(@"serif", @(i == 1)); };
+    face.frameOrigin = NSMakePoint(16, y);
+    [root addSubview:face];
+    const int size = [look[@"size"] intValue];
+    [root addSubview:[self button:@"textformat.size.larger" symbol:YES frame:NSMakeRect(W - 16 - 28, y, 28, 28) act:^{ set(@"size", @(size + 1)); }]];
+    NSTextField* pt = TsubasaLabel([NSString stringWithFormat:@"%d", size], TsubasaMono(12, NSFontWeightSemibold), NSColor.whiteColor);
+    pt.alignment = NSTextAlignmentCenter;
+    pt.frame = NSMakeRect(W - 16 - 28 - 40, y + 6, 40, 16);
+    [root addSubview:pt];
+    [root addSubview:[self button:@"textformat.size.smaller" symbol:YES frame:NSMakeRect(W - 16 - 28 - 40 - 28, y, 28, 28) act:^{ set(@"size", @(size - 1)); }]];
+    y += 40;
+  }
 
   if (info) {
     // Zoom: − 100% +, Reset when it isn't 100%.
@@ -352,6 +411,7 @@ void TsubasaShowSiteCard(id<TsubasaViewsHost> host, TsubasaTab tab, NSView* anch
   card.popover = popover;
   gSiteCard = card;
   [card fill];
+  [card checkReader];
   // Under the grip (the anchor is flipped: its bottom is max y).
   [popover showRelativeToRect:anchor.bounds ofView:anchor preferredEdge:anchor.isFlipped ? NSRectEdgeMaxY : NSRectEdgeMinY];
 }

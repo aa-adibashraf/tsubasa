@@ -77,6 +77,17 @@ typedef uint64_t TsubasaTab;
 - (void)tsubasaReopenTab:(TsubasaTab)tab partition:(uint64_t)partition;
 // Delete everything a space's own storage holds (cookies, logins, site data).
 - (void)tsubasaClearPartition:(uint64_t)partition;
+// Print the tab's page (macOS's print panel).
+- (void)tsubasaPrintTab:(TsubasaTab)tab;
+// Bookmarks. The tab's page: -1 it can't have one, 0 none, 1 bookmarked; adding or removing it (the
+// state after); those matching `query` (empty: all; a folder's next to each other), each @"title",
+// @"url", @"folder"; and removing an address's.
+- (int)tsubasaBookmarkStateForTab:(TsubasaTab)tab;
+- (int)tsubasaToggleBookmarkForTab:(TsubasaTab)tab;
+- (NSArray<NSDictionary<NSString*, NSString*>*>*)tsubasaBookmarksMatching:(NSString*)query;
+- (void)tsubasaRemoveBookmarkURL:(NSString*)url;
+// A new private window: nothing in it is kept once it's closed.
+- (void)tsubasaNewPrivateWindow;
 // Rename a finished download (the file's name only, extension included); the
 // browser pushes the downloads again with the new name.
 - (void)tsubasaRenameDownload:(uint32_t)download to:(NSString*)name;
@@ -219,8 +230,15 @@ API_AVAILABLE(macos(14.0))
 - (void)tabOpened:(TsubasaTab)tab fromTab:(TsubasaTab)opener;
 // Show a tab in Peek (a ⇧-clicked link, when peekShiftClicks).
 - (void)peekTab:(TsubasaTab)tab;
+// Bookmark a tab's page or take its bookmark away, and say so in its grip (the browser's menu).
+- (void)toggleBookmarkForTab:(TsubasaTab)tab;
 // Whether ⇧-clicked links should open in Peek (Settings › Behaviour).
 @property(readonly) BOOL peekShiftClicks;
+// A private window (over an off-the-record browser): set up as `main` is, with nothing of it kept.
+// Instead of openStore:.
+- (void)startPrivateFrom:(nullable TsubasaWindowController*)main;
+// The private window closed: lets go of everything it showed.
+- (void)endPrivate;
 // Tsubasa's saved state (spaces, folders, settings, the Archive, the strip): an
 // SQLite file. Call before adding tabs; saved pages come back through
 // tsubasaRestoreURL:. Saves itself as things change, and on -saveNow.

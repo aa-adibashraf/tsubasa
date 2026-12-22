@@ -36,3 +36,6 @@ tsubasa/duplicate-page.patch
 tsubasa/shield-light.patch
 tsubasa/preloading.patch
 tsubasa/auto-sleep.patch
+tsubasa/printing.patch
+tsubasa/bookmarks.patch
+tsubasa/private-windows.patch

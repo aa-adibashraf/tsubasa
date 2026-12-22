@@ -1,0 +1,52 @@
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -21,6 +21,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_split.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/printing/print_view_manager_common.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+@@ -222,6 +223,7 @@ API_AVAILABLE(macos(14.0))
+ @property(copy) void (^reopen)(TsubasaTab tab, uint64_t partition);
+ @property(copy) void (^clearPartition)(uint64_t partition);
+ @property(copy) void (^extension)(NSString* extensionId, uint32_t action);
++@property(copy) void (^print)(TsubasaTab tab);
+ @property(copy) void (^media)(TsubasaTab tab, uint32_t action);
+ @property(copy) void (^mediaVolume)(TsubasaTab tab, double volume);
+ @property(copy) void (^applePasswords)(uint32_t action);
+@@ -274,6 +276,9 @@ API_AVAILABLE(macos(14.0))
+ - (void)tsubasaPermissionForTab:(TsubasaTab)tab answer:(uint32_t)answer {
+   if (self.permissionAnswer) self.permissionAnswer(tab, answer);
+ }
++- (void)tsubasaPrintTab:(TsubasaTab)tab {
++  if (self.print) self.print(tab);
++}
+ - (void)tsubasaCloseTab:(TsubasaTab)tab {
+   if (self.close) self.close(tab);
+ }
+@@ -2938,6 +2943,9 @@ void PageHost::StartBrowserStrip() {
+     // Settings stays.
+     profile->GetPrefs()->SetDefaultPrefValue(prefs::kNetworkPredictionOptions,
+                                              base::Value(static_cast<int>(prefetch::NetworkPredictionOptions::kStandard)));
++    // Printing: macOS's own print panel (it has a preview, and saves PDFs). Chrome's preview is a
++    // dialog on its browser window, which Tsubasa covers.
++    profile->GetPrefs()->SetDefaultPrefValue(prefs::kPrintPreviewDisabled, base::Value(true));
+     delegate.preloadsPages = ^BOOL {
+       return prefetch::GetPreloadPagesState(*profile->GetPrefs()) != prefetch::PreloadPagesState::kNoPreloading;
+     };
+@@ -3514,6 +3522,11 @@ void PageHost::StartBrowserStrip() {
+       }
+       return false;
+     };
++    delegate.print = ^(TsubasaTab tab) {
++      if (content::WebContents* contents = strip->ContentsFor(tab)) {
++        printing::StartPrint(printing::GetWebContentsToPrint(tabs::TabInterface::MaybeGetFromContents(contents)), /*print_preview_disabled=*/true, /*has_selection=*/false);
++      }
++    };
+     delegate.zoom = ^(TsubasaTab tab, int step) {
+       SiteZoom(strip->ContentsFor(tab), step);
+     };
