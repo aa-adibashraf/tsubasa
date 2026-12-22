@@ -478,6 +478,7 @@ pub fn load(path: &str) -> rusqlite::Result<Option<Saved>> {
                 pages: Vec::new(),
                 focus: None,
                 isolated: r.get::<_, Option<bool>>(20)?.unwrap_or(false),
+                board: false,
             })
         })?;
         for s in rows {

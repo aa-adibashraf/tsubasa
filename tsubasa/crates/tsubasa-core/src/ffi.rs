@@ -546,6 +546,8 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
                 Show::PrivateWindow => 26,
                 Show::Rewind => 27,
                 Show::NextChange => 28,
+                Show::CutOut => 29,
+                Show::NoBoard => 30,
             },
             std::ptr::null(),
         ),
@@ -664,6 +666,40 @@ pub extern "C" fn tsubasa_core_wheel(p: *mut TsubasaCore, dx: f32) {
     if let Some(c) = core(p) {
         c.r.wheel(dx);
     }
+}
+
+/// The hand let go of the strip: it doesn't stay between a board and the first page.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_settle(p: *mut TsubasaCore) {
+    if let Some(c) = core(p) {
+        c.r.settle();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_set_board(p: *mut TsubasaCore, space: u64, on: u32) {
+    if let Some(c) = core(p) {
+        c.r.set_board(space, on != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_show_board(p: *mut TsubasaCore) -> u32 { core(p).map_or(0, |c| u32::from(c.r.show_board())) }
+
+/// Where the current space's board is in the window now (0: it has none). `at`: the strip is at it.
+///
+/// # Safety
+/// `out` and `at` can be written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_core_board(p: *mut TsubasaCore, out: *mut TsubasaRect, at: *mut u32) -> u32 {
+    let Some(c) = core(p) else { return 0 };
+    let Some(b) = c.r.layout().board else { return 0 };
+    // SAFETY: as documented.
+    unsafe {
+        out.write(TsubasaRect { x: b.x - c.r.anim.scroll_x(), y: b.y + c.r.strip_top(), w: b.w, h: b.h });
+        at.write(u32::from(c.r.at_board()));
+    }
+    1
 }
 
 #[unsafe(no_mangle)]

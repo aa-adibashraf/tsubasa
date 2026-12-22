@@ -279,6 +279,7 @@ BOOL TsubasaCanNameDownloads(void) {
   BOOL _needsLists;
   TsubasaTab _switchTo;  // the page Chrome switches to once this frame is out (0: none)
   BOOL _switchWake, _switchQueued;
+  NSUInteger _wheelEpoch;
   TsubasaLook _look;
   std::vector<TsubasaPageInfo> _pages;
   std::vector<TsubasaFoldInfo> _folds;
@@ -2225,6 +2226,43 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
           said = @([me snapshot:w to:[what substringFromIndex:8]]).stringValue;
           break;
         }
+      } else if ([what hasPrefix:@"cut="]) {
+        TsubasaCutOut(tab, [what substringFromIndex:4]);
+      } else if ([what hasPrefix:@"drag="]) {
+        // "x y x y": the mouse, from there to there, in the window's points from its top left.
+        NSArray<NSString*>* n = [[what substringFromIndex:5] componentsSeparatedByString:@" "];
+        if (n.count == 4) {
+          auto at = ^(double x, double y) { return [me->_root convertPoint:NSMakePoint(x, y) toView:nil]; };
+          const double x0 = n[0].doubleValue, y0 = n[1].doubleValue, x1 = n[2].doubleValue, y1 = n[3].doubleValue;
+          auto send = ^(NSEventType t, NSPoint p) {
+            [NSApp sendEvent:[NSEvent mouseEventWithType:t location:p modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                            windowNumber:me->_window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+          };
+          send(NSEventTypeLeftMouseDown, at(x0, y0));
+          for (int i = 1; i <= 8; ++i) send(NSEventTypeLeftMouseDragged, at(x0 + (x1 - x0) * i / 8, y0 + (y1 - y0) * i / 8));
+          send(NSEventTypeLeftMouseUp, at(x1, y1));
+        }
+      } else if ([what hasPrefix:@"js="]) {
+        // An expression (no commas), and what it gives.
+        [me.delegate tsubasaRunScript:[what substringFromIndex:3] inTab:tab done:^(id v) { NSLog(@"tsubasa: js %@", v); }];
+      } else if ([what hasPrefix:@"isolate="]) {
+        TsubasaSpaceInfo spaces[64];
+        const uint32_t n = tsubasa_core_spaces(me->_core, spaces, 64);
+        for (uint32_t i = 0; i < n; ++i) {
+          if (spaces[i].current) tsubasa_core_space_isolate(me->_core, i, [what hasSuffix:@"1"]);
+        }
+        [me wake];
+      } else if ([what hasPrefix:@"wheel="]) {
+        // A mouse wheel with ⌥ held: the strip's, wherever the pointer is.
+        CGEventRef e = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitPixel, 1, [what substringFromIndex:6].intValue);
+        CGEventSetFlags(e, kCGEventFlagMaskAlternate);
+        [me routeScroll:[NSEvent eventWithCGEvent:e]];
+        CFRelease(e);
+      } else if ([what isEqualToString:@"board"]) {
+        said = @(tsubasa_core_show_board(me->_core)).stringValue;
+        [me wake];
+      } else if ([what hasPrefix:@"cuttings"]) {
+        said = TsubasaCuttingsTest([what hasPrefix:@"cuttings="] ? [what substringFromIndex:9] : @"");
       } else if ([what isEqualToString:@"rewound"]) {
         said = TsubasaRewindTest();
       } else if ([what isEqualToString:@"news"]) {
@@ -2289,6 +2327,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   TsubasaStartUpdates();
   TsubasaStartCrashReports();
   TsubasaStartMemory(path.stringByDeletingLastPathComponent, self, self.delegate);
+  TsubasaStartCuttings(path.stringByDeletingLastPathComponent, self, self.delegate, _root, _strip.wallpaperView);
   {
     // Unseen pages go to sleep: a look every 5 minutes. TSUBASA_TEST_AUTOSLEEP=<s> looks every 2 s,
     // for pages out of sight that long, and says how many.
@@ -2432,6 +2471,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
 
 - (void)saveNow {
   if (_core && !_storeFrozen) tsubasa_core_save(_core);
+  TsubasaCuttingsSave();
 }
 
 - (void)freezeStore:(BOOL)frozen {
@@ -3131,6 +3171,17 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
     case 24: _focused ? [self toggleReaderForTab:_focused] : NSBeep(); return;
     case 25: _focused ? [self printTab:_focused] : NSBeep(); return;
     case 27: [self rewind]; return;
+    case 29: {
+      NSString* url = _focused ? [self addressOfTab:_focused] : nil;
+      if (_private) return [self privateBeep];
+      TsubasaCanCut(self, url) ? TsubasaCutOut(_focused, nil) : NSBeep();
+      return;
+    }
+    case 30: {
+      // No board here yet: how one comes about.
+      if (_focused && TsubasaCuttingsOn() && !_private) [self boostToast:@"No cuttings here yet: ⌥⌘X cuts one out" symbol:@"scissors" tab:_focused]; else NSBeep();
+      return;
+    }
     case 28: _focused ? TsubasaMemoryNext(_focused) : NSBeep(); return;
     case 26: {
       id<TsubasaWindowDelegate> d = self.delegate;
@@ -3302,6 +3353,7 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
   [_strip rebuild:lists];
   const CFTimeInterval t1 = CACurrentMediaTime();
   [_bar rebuild:lists];
+  TsubasaCuttingsRebuild(self);
   const CFTimeInterval t2 = CACurrentMediaTime();
   if (_panel.shown) [_panel reload:lists.look];
   [_settings reload];
@@ -3333,6 +3385,7 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
   [CATransaction setDisableActions:YES];
   [_strip place:_pages.data() count:n folds:_folds.data() foldCount:nf ring:hasRing ? &ring : nullptr look:_look];
   [_overlays placeFloats:_pages.data() count:n look:_look];
+  TsubasaCuttingsPlace(self, _strip.overviewShown);
   [CATransaction commit];
 }
 
@@ -4220,6 +4273,15 @@ static NSString* TsubasaClipboardText(void) {
   const CGFloat d = std::fabs(dx) >= std::fabs(dy) ? dx : dy;
   tsubasa_core_wheel(_core, static_cast<float>(-d));
   [self wake];
+  // Let go between the board and the first page: on to the nearer.
+  const NSUInteger epoch = ++_wheelEpoch;
+  __weak TsubasaWindowController* weak = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 140 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    TsubasaWindowController* me = weak;
+    if (!me || me->_wheelEpoch != epoch || !(phaseless || me->_scrollGestureOver)) return;
+    tsubasa_core_settle(me->_core);
+    [me wake];
+  });
   return YES;
 }
 

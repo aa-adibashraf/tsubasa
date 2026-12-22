@@ -385,6 +385,9 @@ NSMenu* TsubasaPageMenu(id<TsubasaViewsHost> host, TsubasaTab tab) {
             })];
     }
   }
+  if (TsubasaCanCut(host, url)) {
+    [menu addItem:Item(@"Cut out a piece…", @"scissors", ^{ TsubasaCutOut(tab, nil); })];
+  }
   // Boosts: the person's own changes to this site (tsubasa_boosts.mm).
   if ([url hasPrefix:@"http"]) {
     NSMenuItem* boosts = [[NSMenuItem alloc] initWithTitle:@"Boosts" action:nil keyEquivalent:@""];
@@ -762,6 +765,7 @@ void TsubasaDeleteSpace(id<TsubasaViewsHost> host, uint32_t space) {
   NSString* name = Str(s.name);
   const uint32_t pages = s.pages;
   const uint64_t partition = s.isolated ? tsubasa_core_space_partition(core, space) : 0;
+  const uint64_t gone = tsubasa_core_space_partition(core, space);
   NSAlert* alert = [[NSAlert alloc] init];
   alert.messageText = [NSString stringWithFormat:@"Delete %@?", name];
   // Where its pages go: another space (the first, unless it's this one) or closed.
@@ -808,9 +812,9 @@ void TsubasaDeleteSpace(id<TsubasaViewsHost> host, uint32_t space) {
     if (!h) return;
     if (r == NSAlertFirstButtonReturn) {
       const NSInteger tag = where ? where.selectedItem.tag : -1;
-      if (tsubasa_core_delete_space(h.core, space, tag < 0 ? UINT32_MAX : static_cast<uint32_t>(tag)) && partition &&
-          logins.state == NSControlStateValueOn) {
-        [h clearPartition:partition];
+      if (tsubasa_core_delete_space(h.core, space, tag < 0 ? UINT32_MAX : static_cast<uint32_t>(tag))) {
+        TsubasaCuttingsSpaceGone(gone);
+        if (partition && logins.state == NSControlStateValueOn) [h clearPartition:partition];
       }
       [h wake];
     }
@@ -831,6 +835,10 @@ void TsubasaDeleteSpace(id<TsubasaViewsHost> host, uint32_t space) {
   } else {
     done([alert runModal]);
   }
+}
+
+NSMenuItem* TsubasaMenuItem(NSString* title, NSString* symbol, void (^block)(void)) {
+  return Item(title, symbol, block);
 }
 
 NSMenu* TsubasaBandMenu(id<TsubasaViewsHost> host) {

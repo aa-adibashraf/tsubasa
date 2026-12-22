@@ -299,6 +299,12 @@ static TsubasaSiteCard* gSiteCard;  // the one showing
                        [h watchTab:tab];
                      }});
   }
+  if (TsubasaCanCut(host, url)) {
+    tiles.push_back({@"scissors", @"Cut out", NO, ^{
+                       done();
+                       TsubasaCutOut(tab, nil);
+                     }});
+  }
   if (const int marked = [host bookmarkStateForTab:tab]; marked >= 0) {
     tiles.push_back({marked ? @"bookmark.fill" : @"bookmark", @"Bookmark", marked == 1, ^{
                        [weak.host toggleBookmarkForTab:tab];

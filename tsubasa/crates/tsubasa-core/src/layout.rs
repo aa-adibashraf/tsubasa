@@ -44,11 +44,21 @@ pub struct Layout {
     pub content_w: f32,
     /// Where the pins end (the x of the gap after the last pin), if there are pins and pages after them.
     pub pins_end: Option<f32>,
+    /// The space's board, before the first page.
+    pub board: Option<Rect>,
+    /// How far the strip scrolls for its first page to be at its start: past the board (0: none).
+    /// Pages are shown from there; the board only when it's gone to.
+    pub home: f32,
 }
 
 impl Layout {
     pub fn col(&self, id: PageId) -> Option<&Col> { self.cols.iter().find(|c| c.id == id) }
     pub fn max_scroll(&self, strip_w: f32) -> f32 { (self.content_w - strip_w).max(0.0) }
+    /// A scroll that shows pages: not into the board.
+    pub fn on_pages(&self, scroll: f32, strip_w: f32) -> f32 {
+        let max = self.max_scroll(strip_w);
+        scroll.clamp(self.home.min(max), max)
+    }
 }
 
 /// A page's width in points for a strip `avail` points wide (window minus padding). Thirds and
@@ -86,6 +96,15 @@ pub fn layout(space: &Space, m: &Metrics, strip_w: f32, strip_h: f32) -> Layout 
     let mut i = 0;
     // Pages above the strip (Peek, the mini window) take no room in it.
     let pages: Vec<&crate::model::Page> = space.pages.iter().filter(|p| p.float == crate::model::Float::None).collect();
+    if space.board {
+        // Two thirds of the strip, the first page looking in beside it; all of it with no pages.
+        let w = if pages.is_empty() { avail } else { (avail * 0.66).max(560.0_f32.min(avail)).round() };
+        out.board = Some(Rect { x, y: top, w, h: bottom - top });
+        if !pages.is_empty() {
+            out.home = w + m.gap;
+            x += out.home;
+        }
+    }
     while i < pages.len() {
         let p = &pages[i];
         if let Some(fid) = p.folder {
@@ -140,7 +159,7 @@ pub fn layout(space: &Space, m: &Metrics, strip_w: f32, strip_h: f32) -> Layout 
     // Once the pages run past the window, some room after the last one, so its far edge can be
     // grabbed (and dragged) away from the window's edge.
     let end = x - m.gap + m.pad;
-    out.content_w = if pages.is_empty() { strip_w } else if end > strip_w + 0.5 { end + END_ROOM } else { end };
+    out.content_w = if pages.is_empty() { strip_w } else if end - out.home > strip_w + 0.5 { end + END_ROOM } else { end.max(out.home + if out.home > 0.0 { strip_w } else { 0.0 }) };
     out
 }
 
@@ -169,7 +188,7 @@ pub fn scroll_to_show(l: &Layout, id: PageId, scroll: f32, strip_w: f32, pad: f3
     } else {
         scroll
     };
-    s.clamp(0.0, l.max_scroll(strip_w))
+    l.on_pages(s, strip_w)
 }
 
 #[cfg(test)]

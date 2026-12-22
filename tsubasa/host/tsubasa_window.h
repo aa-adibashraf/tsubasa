@@ -77,6 +77,14 @@ typedef uint64_t TsubasaTab;
 - (void)tsubasaReopenTab:(TsubasaTab)tab partition:(uint64_t)partition;
 // Delete everything a space's own storage holds (cookies, logins, site data).
 - (void)tsubasaClearPartition:(uint64_t)partition;
+// A piece of a page as it is now (Cuttings): `url` loaded out of sight with a space's logins, as wide
+// as `size`, until `find` (a script) answers where the piece is ({x, y, w, h}); its picture, at 2x.
+// `error`: @"" (there's a picture), @"load" (the page couldn't be had), @"lost" (it isn't in it).
+- (void)tsubasaPieceOf:(NSString*)url
+             partition:(uint64_t)partition
+                  size:(NSSize)size
+                  find:(NSString*)find
+                  done:(void (^)(NSString* error, NSImage* _Nullable image))done;
 // Print the tab's page (macOS's print panel).
 - (void)tsubasaPrintTab:(TsubasaTab)tab;
 // Bookmarks. The tab's page: -1 it can't have one, 0 none, 1 bookmarked; adding or removing it (the

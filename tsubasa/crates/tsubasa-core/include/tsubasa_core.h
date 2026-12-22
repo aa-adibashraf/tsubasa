@@ -142,7 +142,7 @@ enum {
                          // 22 picture in picture on/off for the focused page,
                          // 23 bookmark the focused page (or take it away), 24 Reader
                          // on/off for it, 25 print it, 26 a new private window,
-                         // 27 Rewind, 28 the next change on it
+                         // 27 Rewind, 28 the next change on it, 29 cut a piece out of it, 30 no board here
   kTsubasaCmdOpenMini = 11, // text (may be empty): a new tab for the mini window
   // The History scope: pages from history matching text (empty: all), newest first, visited
   // before id (milliseconds since the Unix epoch; 0: now). Answer with tsubasa_core_panel_history
@@ -290,6 +290,14 @@ void tsubasa_core_page(TsubasaCore*, TsubasaId id, uint32_t action);
 void tsubasa_core_toggle_folder(TsubasaCore*, TsubasaId folder);
 void tsubasa_core_switch_space(TsubasaCore*, uint32_t index);
 void tsubasa_core_wheel(TsubasaCore*, float dx);
+// The hand let go: the strip doesn't stay between a space's board and its first page.
+void tsubasa_core_settle(TsubasaCore*);
+// Boards: room before a space's first page, for its cuttings (tsubasa_cuttings.mm keeps those, and
+// says which spaces, by id, have some). Going to it (0: this space has none), and where it is in the
+// window now (0: none); `at`: the strip is at it rather than at the pages.
+void tsubasa_core_set_board(TsubasaCore*, uint64_t space, uint32_t on);
+uint32_t tsubasa_core_show_board(TsubasaCore*);
+uint32_t tsubasa_core_board(TsubasaCore*, TsubasaRect* out, uint32_t* at);
 void tsubasa_core_sleep(TsubasaCore*, TsubasaId id);
 uint32_t tsubasa_core_sleep_space(TsubasaCore*, uint32_t space);  // all but the page in front; pages put to sleep
 uint32_t tsubasa_core_sleep_idle(TsubasaCore*);  // pages put to sleep

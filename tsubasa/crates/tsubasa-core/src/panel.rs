@@ -119,6 +119,8 @@ pub enum Cmd {
     PrivateWindow,
     Rewind,
     NextChange,
+    CutOut,
+    Board,
 }
 
 pub struct CmdInfo {
@@ -152,6 +154,8 @@ pub const COMMANDS: &[CmdInfo] = &[
     CmdInfo { cmd: Cmd::NewSpace, name: "New space", about: "A new space with its own pages, colours and wallpaper." },
     CmdInfo { cmd: Cmd::History, name: "History", about: "Pages you’ve visited, by day. Open one, look in Peek, or delete it from history." },
     CmdInfo { cmd: Cmd::Rewind, name: "Rewind", about: "Your pages as they were: scroll back through the day, or search what you read. Also hold ⌥⌘ and scroll." },
+    CmdInfo { cmd: Cmd::CutOut, name: "Cut out a piece", about: "Keeps a piece of the page on this space’s board, and shows it as it is now each time you look." },
+    CmdInfo { cmd: Cmd::Board, name: "Cuttings", about: "This space’s board, before its first page: the pieces you cut out of pages." },
     CmdInfo { cmd: Cmd::NextChange, name: "Next change", about: "On a page that changed since you were last there: goes to the next thing that’s new." },
     CmdInfo { cmd: Cmd::Bookmark, name: "Bookmark page", about: "Bookmarks the focused page, or takes its bookmark away." },
     CmdInfo { cmd: Cmd::Bookmarks, name: "Bookmarks", about: "Your bookmarks, by folder. Open one, look in Peek, or remove it." },

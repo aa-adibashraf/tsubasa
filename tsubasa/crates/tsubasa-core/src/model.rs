@@ -353,6 +353,8 @@ pub struct Space {
     /// Separate logins: the space's pages have their own cookies, logins and site data (the
     /// browser's storage partition for this space's id), so it can be signed in to other accounts.
     pub isolated: bool,
+    /// It has a board before its first page (cuttings on it; the view layer keeps them).
+    pub board: bool,
 }
 
 impl Space {
@@ -994,6 +996,7 @@ impl Model {
             pages: Vec::new(),
             focus: None,
             isolated: false,
+            board: false,
         });
         n
     }

@@ -660,6 +660,12 @@ static NSString* HostOrURL(NSString* url) {
                  }];
                }],
              ]],
+      [me group:@"Cuttings"
+             rows:@[ [me row:@"Cut pieces out of pages"
+                          detail:@"A page’s menu › Cut out a piece… (⌥⌘X) keeps it on the space’s board, before the first page, and shows it as it is now when you look. "
+                                 @"No board until there’s a piece on it. Turned off, what’s there is kept."
+                           words:@"cuttings cut out piece board widget clip pin live scissors"
+                         control:^NSView* { return [me toggle:TsubasaCuttingsOn() change:^(BOOL on) { TsubasaSetCuttingsOn(on); }]; }] ]],
       [me group:@"Tab bar"
              rows:@[ [me row:@"Position" detail:nil words:@"tab bar top bottom position dock" control:^NSView* {
                return [me choice:@[ @"Bottom", @"Top" ] selected:look.bar_top change:^(NSInteger i) {

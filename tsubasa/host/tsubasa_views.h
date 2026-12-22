@@ -534,6 +534,19 @@ NSArray<NSString*>* TsubasaMemoryNeverSites(void);
 void TsubasaMemoryNever(NSString* site, BOOL add, void (^_Nullable done)(void));
 int TsubasaMemorySite(NSString* url);  // 1 remembered, 0 never (the person's word), -1 Tsubasa won't
 NSString* TsubasaMemoryWhen(double at);  // "yesterday, 21:04"
+// Cuttings: pieces of pages on their space's board (tsubasa_cuttings.mm). On until it's turned off, and
+// nothing shows until there's a cutting.
+BOOL TsubasaCuttingsOn(void);
+void TsubasaSetCuttingsOn(BOOL on);
+void TsubasaStartCuttings(NSString* folder, id<TsubasaViewsHost> host, id<TsubasaWindowDelegate> _Nullable browser, NSView* root, NSView* wallpaper);
+void TsubasaCuttingsPlace(id<TsubasaViewsHost> host, BOOL hidden);  // each frame
+void TsubasaCuttingsRebuild(id<TsubasaViewsHost> host);             // the lists changed
+BOOL TsubasaCanCut(id<TsubasaViewsHost> host, NSString* url);
+void TsubasaCutOut(TsubasaTab tab, NSString* _Nullable css);  // `css`: tests pick with it
+void TsubasaCuttingsSpaceGone(uint64_t space);
+void TsubasaCuttingsSave(void);
+NSString* TsubasaCuttingsTest(NSString* act);
+NSMenuItem* TsubasaMenuItem(NSString* title, NSString* _Nullable symbol, void (^block)(void));
 // Rewind: the strip as it was, over the window (tsubasa_rewind.mm).
 void TsubasaRewindToggle(id<TsubasaViewsHost> host, NSView* root);
 BOOL TsubasaRewindShown(void);

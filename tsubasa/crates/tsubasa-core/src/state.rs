@@ -109,6 +109,10 @@ pub enum Show {
     Rewind,
     /// The next thing on the focused page that's new since it was last read.
     NextChange,
+    /// Cut a piece out of the focused page, for the space's board.
+    CutOut,
+    /// The board was asked for, and the space has none.
+    NoBoard,
 }
 
 /// Seconds since the Unix epoch.
@@ -362,9 +366,52 @@ impl Tsubasa {
             Some(id) => layout::scroll_to_show(&l, id, self.scroll, self.m.size.0, self.m.metrics().pad),
             None => 0.0,
         };
-        self.scroll = to.clamp(0.0, l.max_scroll(self.m.size.0));
+        self.scroll = l.on_pages(to, self.m.size.0);
         self.anim.retarget(&l, self.m.space().focus, self.scroll, instant);
         self.changed = true;
+    }
+
+    /// Whether the strip is at the space's board rather than its pages.
+    pub fn at_board(&self) -> bool {
+        let l = self.layout();
+        l.board.is_some() && (l.home == 0.0 || self.anim.scroll_x() < l.home * 0.5)
+    }
+
+    /// Goes to the space's board, if it has one.
+    pub fn show_board(&mut self) -> bool {
+        let l = self.layout();
+        if l.board.is_none() {
+            return false;
+        }
+        self.scroll = 0.0;
+        self.anim.retarget(&l, self.m.space().focus, 0.0, false);
+        self.changed = true;
+        true
+    }
+
+    /// The hand let go of the strip between the board and the first page: it goes to the nearer.
+    pub fn settle(&mut self) {
+        let l = self.layout();
+        if self.scroll > 0.0 && self.scroll < l.home {
+            self.scroll = if self.scroll < l.home * 0.5 { 0.0 } else { l.home };
+            self.anim.retarget(&l, self.m.space().focus, self.scroll, false);
+        }
+    }
+
+    /// Gives a space a board, or takes it away. The pages on the screen stay where they are.
+    pub fn set_board(&mut self, space: crate::model::SpaceId, on: bool) {
+        let Some(i) = self.m.spaces.iter().position(|s| s.id == space) else { return };
+        if self.m.spaces[i].board == on {
+            return;
+        }
+        let was = self.layout().home;
+        self.m.spaces[i].board = on;
+        self.changed = true;
+        if i == self.m.current {
+            let l = self.layout();
+            self.scroll = l.on_pages(self.scroll - was + l.home, self.m.size.0);
+            self.anim.retarget(&l, self.m.space().focus, self.scroll, true);
+        }
     }
 
     /// A horizontal swipe over the strip moves it by hand.
@@ -487,7 +534,7 @@ impl Tsubasa {
                         to = c.rect.x - pad;
                     }
                 }
-                self.scroll = to.clamp(0.0, l.max_scroll(w));
+                self.scroll = l.on_pages(to, w);
                 self.anim.retarget(&l, self.m.space().focus, self.scroll, false);
             }
         }
@@ -1810,6 +1857,13 @@ impl Tsubasa {
         let now = self.tick_clock();
         match b.action {
             Action::Address => self.open_panel(true),
+            // Before the first page is the space's board, and after it the page it was left for.
+            Action::PreviousPage if !self.at_board() && self.layout().home > 0.0 && self.m.space().pages.iter().find(|p| p.float == Float::None).map(|p| p.id) == self.m.space().focus => {
+                self.show_board();
+                return true;
+            }
+            Action::PreviousPage if self.at_board() => return true,
+            Action::NextPage if self.at_board() => {}
             Action::PreviousPage | Action::NextPage => {
                 self.m.step_focus(if b.action == Action::NextPage { 1 } else { -1 }, now);
                 self.activate_focus();
@@ -1922,9 +1976,15 @@ impl Tsubasa {
                 None => return false,
             },
             Cmd::RecentPages => self.commands.push(Command::Show(Show::Switcher(1))),
+            Cmd::Board => {
+                if !self.show_board() {
+                    self.commands.push(Command::Show(Show::NoBoard));
+                }
+                return true;
+            }
             Cmd::Rewind => self.commands.push(Command::Show(Show::Rewind)),
             Cmd::PrivateWindow => self.commands.push(Command::Show(Show::PrivateWindow)),
-            Cmd::Bookmark | Cmd::Reader | Cmd::Print | Cmd::NextChange => {
+            Cmd::Bookmark | Cmd::Reader | Cmd::Print | Cmd::NextChange | Cmd::CutOut => {
                 if focus.is_none() {
                     return false;
                 }
@@ -1932,6 +1992,7 @@ impl Tsubasa {
                     Cmd::Bookmark => Show::Bookmark,
                     Cmd::Reader => Show::Reader,
                     Cmd::NextChange => Show::NextChange,
+                    Cmd::CutOut => Show::CutOut,
                     _ => Show::Print,
                 }));
             }
@@ -1956,6 +2017,64 @@ impl Tsubasa {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_board_is_before_the_first_page_and_only_gone_to() {
+        let mut r = Tsubasa::browser((1440.0, 900.0), 2.0);
+        for id in 1..=3 {
+            r.add_tab(blank_page(id), true, id == 1);
+        }
+        r.m.focus(1, 0.0);
+        r.reveal_focus(true);
+        let x = |r: &Tsubasa, id| r.anim.current(&r.layout()).col(id).unwrap().rect.x - r.anim.scroll_x();
+        let before = (x(&r, 1), x(&r, 2));
+        let space = r.m.space().id;
+        r.set_board(space, true);
+        assert_eq!((x(&r, 1), x(&r, 2)), before, "making it moves nothing");
+        assert!(!r.at_board());
+        // Left of the first page is the board, and right of it the page again.
+        let left = |r: &mut Tsubasa| r.key(&Key::Left, Mods { cmd: true, alt: true, ..Default::default() });
+        let right = |r: &mut Tsubasa| r.key(&Key::Right, Mods { cmd: true, alt: true, ..Default::default() });
+        assert!(left(&mut r));
+        assert_eq!(r.scroll, 0.0);
+        for _ in 0..400 {
+            r.tick(1.0 / 60.0);
+        }
+        assert!(r.at_board() && r.m.space().focus == Some(1));
+        assert!(right(&mut r));
+        for _ in 0..400 {
+            r.tick(1.0 / 60.0);
+        }
+        assert!(!r.at_board() && r.m.space().focus == Some(1));
+        assert!((x(&r, 1) - before.0).abs() < 1.0);
+        // By hand: it settles on one or the other.
+        let home = r.layout().home;
+        r.wheel(-home * 0.3);
+        r.settle();
+        assert_eq!(r.scroll, home);
+        r.anim.scroll_by_hand(home);
+        r.wheel(-home * 0.7);
+        r.settle();
+        assert_eq!(r.scroll, 0.0);
+        // Another page, and back in the space: at its pages.
+        r.m.focus(2, 0.0);
+        r.reveal_focus(true);
+        assert!(!r.at_board());
+        r.set_board(space, false);
+        assert!(r.layout().board.is_none() && (x(&r, 2) - before.1).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_board_fills_a_space_without_pages() {
+        let mut r = Tsubasa::browser((1440.0, 900.0), 2.0);
+        let space = r.m.space().id;
+        r.set_board(space, true);
+        assert!(r.at_board() && r.layout().home == 0.0);
+        r.add_tab(blank_page(1), true, true);
+        r.m.focus(1, 0.0);
+        r.reveal_focus(true);
+        assert!(!r.at_board());
+    }
 
     #[test]
     fn switching_space_activates_its_focused_page() {

@@ -25,6 +25,7 @@ any script at another tree, such as a new Chromium version prepared beside the c
 | `passkeys`, `apple-signin` | Passkeys from iCloud Keychain with Touch ID (the page's window found in Tsubasa's own windows), and Sign in with Apple with macOS's own sheet (`apple_signin`: Apple's sign-in runs in a WebKit view, which hands it to macOS; Apple's answer goes back to the page). Both need Apple's web browser passkey entitlement (below). |
 | `printing`, `bookmarks`, `private-windows` | macOS's own print panel; Chrome's bookmarks behind ⌘D and ⌘T › Bookmarks; and private windows: Tsubasa's window over an off-the-record profile, with nothing kept. |
 | `one-window`, `side-panels`, `no-tips` | Only Tsubasa's windows: whatever would open a Chrome window (an extension's `windows.create`, a menu, a tab "moved to a new window") uses Tsubasa's, and Chrome-only menu items are gone. An extension's side panel is a drawer beside its page. No Chrome tips, tutorials or first-run page. |
+| `cuttings` | Loads a page out of sight, with a space's logins, finds one piece of it, pictures that and lets the page go: for the pieces on a space's board. |
 | `hidden-chrome` | Chrome's own tab strip, covered by Tsubasa's window, isn't laid out or painted, and the window's title waits until page switching settles: with many pages, both were done on every switch. |
 | `extension-signin` | Extensions' sign-ins (`identity.launchWebAuthFlow`) with the real redirect address, which ungoogled's domain substitution rewrites. |
 | `test-offscreen` | With `TSUBASA_TEST_OFFSCREEN` set, no window can leave the bench display (below). |
@@ -142,6 +143,16 @@ is Rewind, and the store is the core's `memory.rs`: a file in the profile, every
 something about the person encrypted with a key in the keychain. `node tsubasa/host/memory/test.mjs`
 checks the page's side. For a run of the browser, `TSUBASA_MEMORY=1 TSUBASA_MEMORY_KEY=<any text>` turns
 it on without touching the person's setting or keychain.
+
+## Cuttings
+
+Pieces cut out of pages, on a board before the space's first page. A space has a board only once it has
+a cutting, and Settings › Layout › Cuttings turns the whole of it off. `tsubasa/host/tsubasa_cuttings.mm`
+is the board and what's kept (`Tsubasa Cuttings/` in the profile), `tsubasa/host/cuttings/cuttings.js`
+picks a piece and finds it again, and `chrome/browser/tsubasa/cuttings.mm` (`cuttings.patch`) pictures
+it. Pages are loaded for it only while the board is looked at, two at a time. `node
+tsubasa/host/cuttings/test.mjs` checks the page's side; `node tsubasa/host/cuttings/browser-test.mjs APP LIB`
+checks it in a browser (off-screen, with the bench display up).
 
 ## Checks off-screen
 
