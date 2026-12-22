@@ -158,6 +158,14 @@ Agents put pieces there too: `tsubasa cut <ref | selector | words>` from a page 
 it's found again on a fresh load; `cuttings` lists theirs and `uncut` takes one off (never the person's).
 `node tsubasa/host/cuttings/agent-test.mjs APP LIB CLI` checks it.
 
+## Reopening closed pages
+
+⇧⌘T (or the menu bar's Reopen Closed Tab) brings back what the person closed last, where it was: its place,
+width, name, folder and pin come from the core (`Gone` in `state.rs`, for this run), its history from
+Chromium's list of closed tabs (`undo-close.patch`), its logins from its space. Pages closed together come
+back together, and one still closing just opens again. Agents' pages aren't in either list. The page that
+comes in front says so in its grip the first few times. `node tsubasa/host/reopen-test.mjs APP LIB` checks it.
+
 ## Checks off-screen
 
 `tsubasa/scripts/checks.sh OUT_DIR sidetest griptest axtest …` runs the test host's checks five at a

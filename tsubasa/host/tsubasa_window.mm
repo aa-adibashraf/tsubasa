@@ -279,6 +279,7 @@ BOOL TsubasaCanNameDownloads(void) {
   BOOL _needsLists;
   TsubasaTab _switchTo;  // the page Chrome switches to once this frame is out (0: none)
   BOOL _switchWake, _switchQueued;
+  CFTimeInterval _saidClosed;  // when the last "⇧⌘T brings it back" showed
   NSUInteger _wheelEpoch;
   void (^_testFrame)(CFTimeInterval at);  // tests: each frame
   TsubasaLook _look;
@@ -2173,6 +2174,29 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
         [NSApp sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand
                                          timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:me->_window.windowNumber context:nil
                                         characters:letter charactersIgnoringModifiers:letter isARepeat:NO keyCode:[letter isEqualToString:@"d"] ? 2 : 35]];
+      } else if ([what isEqualToString:@"shut"] || [what isEqualToString:@"undo"]) {
+        // ⌘W on the page in front; ⇧⌘T.
+        NSString* letter = [what isEqualToString:@"shut"] ? @"w" : @"t";
+        const NSEventModifierFlags flags = NSEventModifierFlagCommand | ([what isEqualToString:@"undo"] ? NSEventModifierFlagShift : 0);
+        [me handleKey:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
+                                      timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:me->_window.windowNumber context:nil
+                                     characters:letter charactersIgnoringModifiers:letter isARepeat:NO keyCode:[letter isEqualToString:@"w"] ? 13 : 17]];
+      } else if ([what hasPrefix:@"set="]) {
+        // A setting, as tsubasa_core_set's `which value`.
+        NSArray<NSString*>* v = [[what substringFromIndex:4] componentsSeparatedByString:@" "];
+        if (v.count == 2) tsubasa_core_set(me->_core, static_cast<uint32_t>(v[0].intValue), static_cast<uint32_t>(v[1].intValue));
+        [me wake];
+      } else if ([what isEqualToString:@"strip"]) {
+        // Each page's address, width and pin, in order, the one in front in brackets.
+        std::vector<TsubasaPageInfo> pages(256);
+        pages.resize(tsubasa_core_pages(me->_core, 0, pages.data(), 256));
+        NSMutableArray* all = [NSMutableArray array];
+        for (const TsubasaPageInfo& p : pages) {
+          NSString* one = [NSString stringWithFormat:@"%s%s w%d", [NSURL URLWithString:@(p.url ?: "")].path.UTF8String ?: "?",
+                                                     p.flags & kTsubasaPagePinned ? "*" : "", static_cast<int>(p.width)];
+          [all addObject:p.flags & kTsubasaPageFocused ? [NSString stringWithFormat:@"[%@]", one] : one];
+        }
+        said = [all componentsJoinedByString:@" "];
       } else if ([what hasPrefix:@"menu="]) {
         // A menu bar item by its title's start, as clicked.
         said = @"no such item";
@@ -2991,6 +3015,49 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
   }
 }
 
+// --- What was closed can come back ---
+// The page that comes in front says so in its grip: the first few times, until ⇧⌘T has been used;
+// after that only for what's more to lose, several pages at once or a pinned one. A click on it
+// brings them back too.
+
+- (int)reopenCount:(NSString*)key add:(int)add {
+  // A test's runs don't count for the person (the same preferences).
+  static NSMutableDictionary<NSString*, NSNumber*>* tests = getenv("TSUBASA_TEST_OFFSCREEN") ? [NSMutableDictionary dictionary] : nil;
+  NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
+  const int n = (tests ? tests[key].intValue : static_cast<int>([d integerForKey:key])) + add;
+  if (add && tests) tests[key] = @(n);
+  if (add && !tests) [d setInteger:n forKey:key];
+  return n;
+}
+
+- (void)reopenUsed {
+  [self reopenCount:@"TsubasaReopenUsed" add:1];
+}
+
+- (void)sayClosed:(uint32_t)n pinned:(BOOL)pinned {
+  const BOOL learnt = [self reopenCount:@"TsubasaReopenUsed" add:0] >= 2 || [self reopenCount:@"TsubasaReopenSaid" add:0] >= 5;
+  if (learnt && n < 2 && !pinned) return;
+  NSString* text = n > 1 ? [NSString stringWithFormat:@"%u pages closed · ⇧⌘T brings them back", n]
+                   : pinned ? @"Pinned page closed · ⇧⌘T brings it back" : @"Closed · ⇧⌘T brings it back";
+  __weak TsubasaWindowController* weak = self;
+  // Once the page in front has begun to move in.
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    TsubasaWindowController* me = weak;
+    if (!me || !me->_focused) return;
+    if (![me->_strip toastIn:me->_focused text:text symbol:@"arrow.uturn.backward" seconds:3 action:^{ [weak reopenClosed]; }]) return;
+    // Several closed in a row are one time.
+    const CFTimeInterval now = CACurrentMediaTime();
+    if (now - me->_saidClosed > 10) [me reopenCount:@"TsubasaReopenSaid" add:1];
+    me->_saidClosed = now;
+  });
+}
+
+- (void)reopenClosed {
+  if (!_core) return;
+  tsubasa_core_undo_close(_core);
+  [self wake];
+}
+
 - (void)showNewPage {
   if (!_core) return;
   tsubasa_core_panel_open(_core, 0);
@@ -3113,6 +3180,8 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
     _tCmd += b - a;
     _tPlace += CACurrentMediaTime() - c;
   }
+  uint32_t pinned = 0;
+  if (const uint32_t n = tsubasa_core_closed_note(_core, &pinned)) [self sayClosed:n pinned:pinned != 0];
   [self setPanelOpen:(flags & kTickPanel) != 0];
   [self scheduleSave];
   return flags;
@@ -3142,7 +3211,13 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
         }
         break;
       }
-      case kTsubasaCmdClose: [d tsubasaCloseTab:c.id]; break;
+      case kTsubasaCmdClose:
+        if ([d respondsToSelector:@selector(tsubasaCloseTabForUndo:)]) {
+          [d tsubasaCloseTabForUndo:c.id];
+        } else {
+          [d tsubasaCloseTab:c.id];
+        }
+        break;
       case kTsubasaCmdBack: [d tsubasaNavigateTab:c.id action:0]; break;
       case kTsubasaCmdForward: [d tsubasaNavigateTab:c.id action:1]; break;
       case kTsubasaCmdReload: [d tsubasaNavigateTab:c.id action:2]; break;
@@ -3169,6 +3244,26 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
       case kTsubasaCmdReopen:
         if ([d respondsToSelector:@selector(tsubasaReopenTab:partition:)]) [d tsubasaReopenTab:c.id partition:c.partition];
         break;
+      case kTsubasaCmdUndoClose: {
+        NSString* url = @(c.text ?: "");
+        BOOL back = NO;
+        if ([d respondsToSelector:@selector(tsubasaUndoCloseURL:partition:front:)]) {
+          back = [d tsubasaUndoCloseURL:url partition:c.partition front:c.id != 0];
+        } else if (url.length && [d respondsToSelector:@selector(tsubasaRestoreURL:partition:)]) {
+          [d tsubasaRestoreURL:url partition:c.partition];
+          back = YES;
+        } else if (url.length && [d respondsToSelector:@selector(tsubasaRestoreURL:)]) {
+          [d tsubasaRestoreURL:url];
+          back = YES;
+        }
+        tsubasa_core_undo_done(_core);
+        if (!back) {
+          if (_focused) [_strip toastIn:_focused text:@"Nothing to bring back" symbol:@"arrow.uturn.backward"];
+        } else if (c.id) {
+          [self reopenUsed];
+        }
+        break;
+      }
       case kTsubasaCmdSleep: [self sleepTab:c.id]; break;
       case kTsubasaCmdShow: [self show:static_cast<int>(c.id)]; break;
       case kTsubasaCmdSuggest:

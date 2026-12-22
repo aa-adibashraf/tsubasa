@@ -495,7 +495,7 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
     let partition = match &cmd {
         Command::Open { into: None, .. } | Command::OpenMini(_) => c.r.partition_for_open(),
         Command::Restore(url) => c.r.partition_for_restore(url),
-        Command::Reopen { partition, .. } => *partition,
+        Command::Reopen { partition, .. } | Command::UndoClose { partition, .. } => *partition,
         _ => 0,
     };
     // A saved page coming back: whether it comes back asleep (the browser then makes it a tab that
@@ -558,11 +558,36 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
         Command::Reopen { id, .. } => (14, id, std::ptr::null()),
         Command::Bookmarks(query) => (15, 0, c.cmd.put(&query)),
         Command::RemoveBookmark(url) => (16, 0, c.cmd.put(&url)),
+        Command::UndoClose { url, front, .. } => (17, u64::from(front), c.cmd.put(&url)),
         Command::FloatNext(_) => unreachable!("take_command applies it"),
     };
     // SAFETY: a valid pointer from the caller.
     unsafe { out.write(TsubasaCommand { kind, id, text, partition, title }) };
     kind
+}
+
+/// ⇧⌘T: what the person closed last comes back.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_undo_close(p: *mut TsubasaCore) {
+    if let Some(c) = core(p) {
+        c.r.undo_close();
+    }
+}
+
+/// After the browser has been asked (kTsubasaCmdUndoClose): 1 if the page didn't come.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_undo_done(p: *mut TsubasaCore) -> u32 { core(p).map_or(0, |c| u32::from(c.r.undo_done())) }
+
+/// How many pages the person has closed since last asked; `pinned` (may be NULL): 1 if one was pinned.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_closed_note(p: *mut TsubasaCore, pinned: *mut u32) -> u32 {
+    let Some(c) = core(p) else { return 0 };
+    let (n, pin) = c.r.take_closed_note();
+    if !pinned.is_null() {
+        // SAFETY: a valid pointer from the caller.
+        unsafe { pinned.write(u32::from(pin)) };
+    }
+    n
 }
 
 #[unsafe(no_mangle)]

@@ -82,6 +82,7 @@ impl Scope {
 pub enum Cmd {
     NewPage,
     ClosePage,
+    ReopenPage,
     SleepPage,
     Wider,
     Narrower,
@@ -132,6 +133,7 @@ pub struct CmdInfo {
 pub const COMMANDS: &[CmdInfo] = &[
     CmdInfo { cmd: Cmd::NewPage, name: "New page", about: "Opens a new page to the right of the focused one." },
     CmdInfo { cmd: Cmd::ClosePage, name: "Close page", about: "Closes the focused page; the strip closes the gap." },
+    CmdInfo { cmd: Cmd::ReopenPage, name: "Reopen closed page", about: "Brings back what you closed last, where it was: again for the one before." },
     CmdInfo { cmd: Cmd::SleepPage, name: "Sleep page", about: "Frees the page’s memory and keeps a snapshot. It wakes when you focus it." },
     CmdInfo { cmd: Cmd::Wider, name: "Make page wider", about: "Steps through ⅓, ½, ⅔ and full width." },
     CmdInfo { cmd: Cmd::Narrower, name: "Make page narrower", about: "Steps through ⅓, ½, ⅔ and full width." },

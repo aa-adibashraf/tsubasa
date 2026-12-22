@@ -45,11 +45,31 @@ pub enum Command {
     /// Load the page again with other cookies and logins (`partition`: 0 the shared ones, or a
     /// space's id): its space's storage changed. Same tab, a fresh page at its address.
     Reopen { id: PageId, partition: u64 },
+    /// A page the person closed, back with its history (empty: the browser's own last closed tab).
+    /// `front`: in front, or behind (the others of several).
+    UndoClose { url: String, partition: u64, front: bool },
     /// Not for the browser: the tab the next command opens floats (Peek, the mini window).
     /// `take_command` applies it when that command goes out, so the tabs of commands queued before
     /// it (saved pages coming back at launch) don't take the float.
     FloatNext(Float),
 }
+
+/// A page the person closed: what it was, and where, for ⇧⌘T.
+#[derive(Clone, Debug)]
+pub struct Gone {
+    page: Page,
+    space: u64,
+    /// The pages left of it, nearest first (their uids): it goes back after the first still there.
+    left: Vec<String>,
+    folder: Option<crate::model::Folder>,
+    /// When (`Tsubasa::time`): pages closed together come back together.
+    at: f64,
+    /// It takes the focus when it's back.
+    front: bool,
+}
+
+/// How many closed pages ⇧⌘T remembers.
+const GONE_MOST: usize = 50;
 
 /// A move that waits for the person (the page would reload with other logins).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -191,6 +211,16 @@ pub struct Tsubasa {
     /// Pages opened while browsing that haven't had a web address yet: their first one decides
     /// whether a link rule sends them to another space.
     pub fresh: std::collections::HashSet<PageId>,
+    /// Pages the person closed, the last one last (⇧⌘T).
+    gone: Vec<Gone>,
+    /// Asked back while the browser is still closing them: once it has.
+    undo_wait: Vec<Gone>,
+    /// Asked of the browser (`Command::UndoClose`), in that order.
+    undoing: Vec<Gone>,
+    /// The next tab the browser adds is this one.
+    undo_next: Option<Gone>,
+    /// Pages the person just closed, and whether one was pinned (`take_closed_note`).
+    closed_note: (u32, bool),
     /// Pages asked to reopen with other storage, until the browser says they have it.
     pub reopening: std::collections::HashSet<PageId>,
     /// A move across spaces with different logins, waiting for the person's yes.
@@ -282,6 +312,11 @@ impl Tsubasa {
             hold_panel: false,
             fitted: std::collections::HashMap::new(),
             beside: None,
+            gone: Vec::new(),
+            undo_wait: Vec::new(),
+            undoing: Vec::new(),
+            undo_next: None,
+            closed_note: (0, false),
         };
         r.reveal_focus(true);
         r
@@ -487,6 +522,8 @@ impl Tsubasa {
             let Some(si) = self.m.space_of(id) else { continue };
             let Some(p) = self.m.spaces[si].page_mut(id) else { continue };
             p.closing = false;
+            self.gone.retain(|g| g.page.id != id);
+            self.undo_wait.retain(|g| g.page.id != id);
             let floats = p.float != Float::None;
             self.changed = true;
             if !floats && si == self.m.current {
@@ -693,6 +730,145 @@ impl Tsubasa {
     /// Starts a close: the page narrows to nothing while its neighbours close the gap, focus moves
     /// to its right (else left) neighbour at once, and after the animation the browser closes it.
     pub fn begin_close(&mut self, id: PageId) {
+        self.remember(id);
+        self.close_quietly(id);
+    }
+
+    /// Keeps what a page is and where, for ⇧⌘T.
+    fn remember(&mut self, id: PageId) {
+        let Some(si) = self.m.space_of(id) else { return };
+        let s = &self.m.spaces[si];
+        let Some(i) = s.index_of(id) else { return };
+        let p = &s.pages[i];
+        if p.closing || p.url.is_empty() {
+            return;
+        }
+        let left = s.pages[..i].iter().rev().filter(|q| q.float == Float::None).map(|q| q.uid.clone()).collect();
+        let folder = p.folder.and_then(|f| s.folder(f)).cloned();
+        self.closed_note = (self.closed_note.0 + 1, self.closed_note.1 || p.pinned);
+        self.gone.push(Gone { page: p.clone(), space: s.id, left, folder, at: self.time, front: s.focus == Some(id) });
+        if self.gone.len() > GONE_MOST {
+            self.gone.remove(0);
+        }
+    }
+
+    /// Pages the person closed since last asked, and whether one was pinned (the reminder that
+    /// ⇧⌘T brings them back).
+    pub fn take_closed_note(&mut self) -> (u32, bool) { std::mem::take(&mut self.closed_note) }
+
+    /// ⇧⌘T: what the person closed last, where it was (pages closed together, together). One still
+    /// narrowing away just opens again; the rest the browser brings back, with their history.
+    pub fn undo_close(&mut self) {
+        if self.panel.open {
+            self.close_panel();
+        }
+        self.closed_note = (0, false);
+        self.changed = true;
+        let Some(at) = self.gone.last().map(|g| g.at) else {
+            self.commands.push(Command::UndoClose { url: String::new(), partition: 0, front: true });
+            return;
+        };
+        let from = self.gone.iter().position(|g| g.at == at).unwrap_or(0);
+        let mut batch = self.gone.split_off(from);
+        // One takes the focus: the first that had it (closing it gave it to the next), else the last.
+        let front = batch.iter().position(|g| g.front).unwrap_or(batch.len() - 1);
+        for (i, g) in batch.iter_mut().enumerate() {
+            g.front = i == front;
+        }
+        for g in batch {
+            let id = g.page.id;
+            // Closed: out of the Archive again (Clear, and the grip's Close, put it there).
+            if let Some(i) = self.m.archive.iter().rposition(|a| a.url == g.page.url) {
+                self.m.archive.remove(i);
+                self.dirty = true;
+            }
+            if self.closing.iter().any(|c| c.0 == id) {
+                self.closing.retain(|c| c.0 != id);
+                if let Some(p) = self.m.spaces.iter_mut().find_map(|s| s.page_mut(id)) {
+                    p.closing = false;
+                }
+                if g.front {
+                    self.go(id);
+                }
+            } else if self.m.space_of(id).is_some() {
+                self.undo_wait.push(g);
+            } else {
+                self.ask_back(g);
+            }
+        }
+        self.reveal_focus(false);
+    }
+
+    fn ask_back(&mut self, g: Gone) {
+        let space = self.m.spaces.iter().position(|s| s.id == g.space).unwrap_or(self.m.current);
+        self.commands.push(Command::UndoClose { url: g.page.url.clone(), partition: self.m.partition_of(space), front: g.front });
+        self.undoing.push(g);
+    }
+
+    /// The browser has done what `Command::UndoClose` asked: true if no tab came of it (the next
+    /// one isn't it then).
+    pub fn undo_done(&mut self) -> bool { self.undo_next.take().is_some() }
+
+    /// A closed page's new tab: the page it was, where it was.
+    fn put_back(&mut self, new: Page, g: Gone) {
+        let now = self.tick_clock();
+        let (id, uid) = (new.id, new.uid);
+        // It's a new page to sync (the old one is deleted there): those closed beside it know it by that.
+        for o in self.gone.iter_mut().chain(&mut self.undoing).chain(&mut self.undo_wait) {
+            for u in o.left.iter_mut().filter(|u| **u == g.page.uid) {
+                *u = uid.clone();
+            }
+        }
+        let floated = g.page.float != Float::None;
+        let mut p = Page {
+            id,
+            uid,
+            closing: false,
+            float: Float::None,
+            state: PageState::Awake,
+            audio: Audio::Silent,
+            loading: None,
+            partition: None,
+            devtools: 0.0,
+            side: 0.0,
+            last_used: now,
+            ..g.page
+        };
+        let home = self.m.spaces.iter().position(|s| s.id == g.space);
+        let to = home.unwrap_or(self.m.current);
+        let s = &mut self.m.spaces[to];
+        if home.is_none() {
+            p.folder = None;
+        }
+        if let Some(f) = p.folder {
+            if s.folder(f).is_none() {
+                match g.folder {
+                    Some(fo) => s.folders.push(fo),
+                    None => p.folder = None,
+                }
+            }
+            if g.front && let Some(fo) = s.folders.iter_mut().find(|fo| fo.id == f) {
+                fo.collapsed = false;
+            }
+        }
+        let at = if floated || home.is_none() {
+            s.focus.and_then(|f| s.index_of(f)).map_or(s.pages.len(), |i| i + 1)
+        } else {
+            g.left.iter().find_map(|u| s.pages.iter().position(|q| q.uid == *u)).map_or(0, |i| i + 1)
+        };
+        s.pages.insert(at, p);
+        s.normalise();
+        self.dirty = true;
+        self.changed = true;
+        if g.front {
+            self.go(id);
+        }
+        self.reveal_focus(false);
+    }
+
+    /// A close that isn't the person's here (another device's): as `begin_close`, but not one ⇧⌘T
+    /// brings back.
+    pub fn close_quietly(&mut self, id: PageId) {
         // A float (the mini window, Peek) of another space: nothing to animate there, the browser
         // closes it now (closing the mini window after going to another space left its page there).
         if self.m.space().index_of(id).is_none() {
@@ -730,6 +906,10 @@ impl Tsubasa {
 
     /// A new tab: right of the focused page, or at the end while the browser restores its tabs.
     pub fn add_tab(&mut self, mut p: Page, append: bool, active: bool) {
+        if let Some(g) = self.undo_next.take() {
+            self.put_back(p, g);
+            return;
+        }
         let now = self.tick_clock();
         p.last_used = now;
         // An agent's page: into its space at the end, without touching the space in front.
@@ -1079,7 +1259,12 @@ impl Tsubasa {
             }
             match self.commands.remove(0) {
                 Command::FloatNext(f) => self.pending_float = Some(f),
-                c => return Some(c),
+                c => {
+                    if matches!(&c, Command::UndoClose { url, .. } if !url.is_empty()) && !self.undoing.is_empty() {
+                        self.undo_next = Some(self.undoing.remove(0));
+                    }
+                    return Some(c);
+                }
             }
         }
     }
@@ -1348,6 +1533,11 @@ impl Tsubasa {
             self.m.current = i;
             self.m.close(id);
             self.m.current = cur;
+        }
+        // Asked back while it was closing.
+        while let Some(i) = self.undo_wait.iter().position(|g| g.page.id == id) {
+            let g = self.undo_wait.remove(i);
+            self.ask_back(g);
         }
         self.reveal_focus(false);
     }
@@ -1859,6 +2049,11 @@ impl Tsubasa {
     /// rest go on to the page and Chrome's menus.
     pub fn key(&mut self, key: &Key, m: Mods) -> bool {
         if self.panel.open {
+            // ⇧⌘T there too: closing a space's last page opens the panel.
+            if keymap::tsubasa_binding(key, m).is_some_and(|b| b.action == Action::Cmd(Cmd::ReopenPage)) {
+                self.undo_close();
+                return true;
+            }
             return self.panel_key(key, m);
         }
         let Some(b) = keymap::tsubasa_binding(key, m) else { return false };
@@ -1924,6 +2119,7 @@ impl Tsubasa {
         match c {
             Cmd::NewPage => self.commands.push(Command::Open { text: String::new(), into: None }),
             Cmd::ClosePage => focus.into_iter().for_each(|id| self.begin_close(id)),
+            Cmd::ReopenPage => self.undo_close(),
             Cmd::SleepPage => focus.into_iter().for_each(|id| self.sleep(id)),
             Cmd::Wider => {
                 self.m.resize_focused(1);
@@ -2291,6 +2487,150 @@ mod tests {
         assert_eq!(r.sleep_space(0), 0);
         assert!(r.commands.is_empty());
         assert_eq!(r.sleep_space(7), 0);
+    }
+
+    /// Closes and lets the browser do it.
+    fn close_all_the_way(r: &mut Tsubasa, ids: &[PageId]) {
+        for id in ids {
+            r.begin_close(*id);
+        }
+        for _ in 0..30 {
+            r.tick(1.0 / 60.0);
+        }
+        for id in ids {
+            assert!(r.commands.contains(&Command::Close(*id)));
+            r.remove_tab(*id);
+        }
+        r.commands.clear();
+    }
+
+    /// Plays the browser for each page asked back; their ids from `next` on.
+    fn bring_back(r: &mut Tsubasa, mut next: PageId) -> Vec<(String, bool)> {
+        let mut asked = Vec::new();
+        while let Some(c) = r.take_command() {
+            if let Command::UndoClose { url, front, .. } = c {
+                r.add_tab(blank_page(next), false, front);
+                assert!(!r.undo_done(), "the tab was taken for it");
+                next += 1;
+                asked.push((url, front));
+            }
+        }
+        asked
+    }
+
+    fn with_addresses(n: u64) -> Tsubasa {
+        let mut r = tsubasa_with_tabs(n);
+        for id in 1..=n {
+            r.page_mut(id).unwrap().url = format!("https://site{id}.test/");
+        }
+        r
+    }
+
+    fn ids(r: &Tsubasa) -> Vec<PageId> { r.m.space().pages.iter().map(|p| p.id).collect() }
+
+    #[test]
+    fn a_closed_page_comes_back_where_it_was() {
+        let mut r = with_addresses(5);
+        r.page_mut(3).unwrap().width = Width::Full;
+        r.page_mut(3).unwrap().name = "Mine".into();
+        r.focus(3);
+        close_all_the_way(&mut r, &[3]);
+        assert_eq!(r.take_closed_note(), (1, false));
+        assert_eq!(r.take_closed_note(), (0, false));
+        r.focus(5);
+        r.undo_close();
+        assert_eq!(bring_back(&mut r, 30), [("https://site3.test/".to_string(), true)]);
+        assert_eq!(ids(&r), [1, 2, 30, 4, 5]);
+        let p = r.m.space().page(30).unwrap();
+        assert_eq!((p.width, p.name.as_str()), (Width::Full, "Mine"));
+        assert_eq!(r.m.space().focus, Some(30));
+        // Nothing left of the person's: the browser's own last one, an ordinary new page.
+        r.undo_close();
+        assert_eq!(r.take_command(), Some(Command::UndoClose { url: String::new(), partition: 0, front: true }));
+        assert!(!r.undo_done());
+    }
+
+    #[test]
+    fn closed_one_after_another_they_come_back_last_first() {
+        let mut r = with_addresses(4);
+        close_all_the_way(&mut r, &[2]);
+        close_all_the_way(&mut r, &[3]);
+        close_all_the_way(&mut r, &[1]);
+        for (n, want) in [(10, vec![10, 4]), (11, vec![10, 11, 4]), (12, vec![10, 12, 11, 4])] {
+            r.undo_close();
+            bring_back(&mut r, n);
+            assert_eq!(ids(&r), want);
+        }
+    }
+
+    #[test]
+    fn pages_closed_together_come_back_together() {
+        let mut r = with_addresses(5);
+        r.focus(3);
+        close_all_the_way(&mut r, &[2, 3, 4]);
+        assert_eq!(r.take_closed_note().0, 3);
+        r.undo_close();
+        let asked = bring_back(&mut r, 20);
+        assert_eq!(asked.iter().filter(|a| a.1).count(), 1, "one in front");
+        assert_eq!(ids(&r), [1, 20, 21, 22, 5]);
+    }
+
+    #[test]
+    fn undone_while_it_closes_it_just_opens_again() {
+        let mut r = with_addresses(3);
+        r.focus(2);
+        r.begin_close(2);
+        r.tick(1.0 / 60.0);
+        r.undo_close();
+        for _ in 0..60 {
+            r.tick(1.0 / 60.0);
+        }
+        assert!(!r.commands.iter().any(|c| matches!(c, Command::Close(_) | Command::UndoClose { .. })));
+        assert!(!r.m.space().page(2).unwrap().closing);
+        assert_eq!((ids(&r), r.m.space().focus), (vec![1, 2, 3], Some(2)));
+        // Later than that, but before the browser has closed it: once it has.
+        r.begin_close(2);
+        for _ in 0..25 {
+            r.tick(1.0 / 60.0);
+        }
+        r.undo_close();
+        assert!(!r.commands.iter().any(|c| matches!(c, Command::UndoClose { .. })));
+        r.remove_tab(2);
+        bring_back(&mut r, 9);
+        assert_eq!(ids(&r), [1, 9, 3]);
+    }
+
+    #[test]
+    fn a_pin_and_a_folder_come_back_as_they_were() {
+        let mut r = with_addresses(4);
+        r.m.toggle_pin(1);
+        let f = r.m.new_folder(3, "Work").unwrap();
+        close_all_the_way(&mut r, &[1]);
+        assert!(r.take_closed_note().1, "it was pinned");
+        close_all_the_way(&mut r, &[3]);
+        assert!(r.m.space().folder(f).is_none(), "its only page went");
+        r.undo_close();
+        bring_back(&mut r, 13);
+        assert_eq!(r.m.space().page(13).unwrap().folder, Some(f));
+        assert!(r.m.space().folder(f).is_some());
+        r.undo_close();
+        bring_back(&mut r, 11);
+        assert!(r.m.space().page(11).unwrap().pinned);
+        assert_eq!(ids(&r)[0], 11);
+    }
+
+    #[test]
+    fn a_last_page_closed_comes_back_over_the_panel() {
+        let mut r = with_addresses(1);
+        r.wall = true;
+        close_all_the_way(&mut r, &[1]);
+        r.tick(1.0 / 60.0);
+        assert!(r.panel.open);
+        assert!(r.key(&Key::Text("t".into()), Mods { cmd: true, shift: true, ..Mods::default() }));
+        assert!(!r.panel.open);
+        bring_back(&mut r, 7);
+        r.tick(1.0 / 60.0);
+        assert_eq!((ids(&r), r.panel.open), (vec![7], false));
     }
 
     #[test]

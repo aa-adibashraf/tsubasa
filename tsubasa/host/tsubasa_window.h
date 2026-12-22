@@ -32,6 +32,8 @@ typedef uint64_t TsubasaTab;
 // Make the tab active (Chrome's active tab) and give its page keyboard focus.
 - (void)tsubasaActivateTab:(TsubasaTab)tab;
 - (void)tsubasaCloseTab:(TsubasaTab)tab;
+// The same for one the person closed: the browser keeps its history for ⇧⌘T (tsubasaUndoCloseURL:).
+- (void)tsubasaCloseTabForUndo:(TsubasaTab)tab;
 // 0 back, 1 forward, 2 reload, 3 duplicate (a copy beside it, with its history).
 - (void)tsubasaNavigateTab:(TsubasaTab)tab action:(uint32_t)action;
 // Text from the command panel: an address or a search (the browser decides).
@@ -75,6 +77,9 @@ typedef uint64_t TsubasaTab;
 // Load the tab's page again with `partition`'s storage: same tab, a fresh page
 // at its address. Report the storage with -setTab:partition: when it has it.
 - (void)tsubasaReopenTab:(TsubasaTab)tab partition:(uint64_t)partition;
+// ⇧⌘T: the tab closed at `url` again, with its history (empty: the last one closed), added before
+// this returns. `front`: active, or behind. NO: there's none.
+- (BOOL)tsubasaUndoCloseURL:(NSString*)url partition:(uint64_t)partition front:(BOOL)front;
 // Delete everything a space's own storage holds (cookies, logins, site data).
 - (void)tsubasaClearPartition:(uint64_t)partition;
 // A piece of a page as it is now (Cuttings): `url` loaded out of sight with a space's logins, as wide
@@ -280,6 +285,8 @@ API_AVAILABLE(macos(14.0))
 - (void)showHistory;
 // A new page: ⌘T, as from the keyboard (Chrome's New Tab and New Window menu items).
 - (void)showNewPage;
+// The page closed last, back where it was: ⇧⌘T, as from the keyboard (Chrome's Reopen Closed Tab).
+- (void)reopenClosed;
 // Whose storage a tab has (when it's added and after a reopen): 0 the shared
 // one, or the space id it was opened for.
 - (void)setTab:(TsubasaTab)tab partition:(uint64_t)partition;

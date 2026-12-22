@@ -324,6 +324,8 @@ struct TsubasaLists {
 - (void)setNews:(int)count forTab:(TsubasaTab)tab;
 - (nullable NSView*)gripOf:(TsubasaTab)tab;
 - (BOOL)toastIn:(TsubasaTab)tab text:(NSString*)text symbol:(NSString*)symbol;
+// The same for `seconds`, and a click on it does `action`.
+- (BOOL)toastIn:(TsubasaTab)tab text:(NSString*)text symbol:(NSString*)symbol seconds:(double)seconds action:(nullable dispatch_block_t)action;
 - (void)setFindResultIn:(TsubasaTab)tab ordinal:(int)ordinal count:(int)count;
 - (nullable NSString*)findTextIn:(TsubasaTab)tab;
 - (void)rebuild:(const TsubasaLists&)lists;

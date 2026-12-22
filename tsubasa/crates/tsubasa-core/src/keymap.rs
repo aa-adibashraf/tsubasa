@@ -87,6 +87,8 @@ const fn panel(key: K, action: Action) -> Binding { Binding { key, cmd: true, al
 use Owner::{Chrome, Tsubasa as R};
 
 pub const KEYMAP: &[Binding] = &[
+    // Before ⌘T, which matches with ⇧ too.
+    Binding { key: K::Text("t"), cmd: true, alt: false, ctrl: false, shift: true, action: Action::Cmd(Cmd::ReopenPage), owner: R, shown: true },
     b(K::Text("t"), true, false, Action::Cmd(Cmd::NewPage), R),
     b(K::Text("l"), true, false, Action::Address, R),
     b(K::Text("w"), true, false, Action::Cmd(Cmd::ClosePage), R),
@@ -221,6 +223,7 @@ mod tests {
     #[test]
     fn labels_come_from_the_keymap() {
         assert_eq!(label(Cmd::SleepPage), "⌥ ⌘ S");
+        assert_eq!(label(Cmd::ReopenPage), "⇧ ⌘ T");
         assert_eq!(label(Cmd::Narrower), "⌥ ⌘ −");
         assert_eq!(label(Cmd::Reload), "⌘ R");
         assert_eq!(label(Cmd::Spaces), "");

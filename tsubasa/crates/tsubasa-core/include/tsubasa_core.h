@@ -156,6 +156,9 @@ enum {
   // tsubasa_core_panel_bookmarks.
   kTsubasaCmdBookmarks = 15,
   kTsubasaCmdRemoveBookmark = 16,  // text: the address
+  // ⇧⌘T: the tab closed at text's address, with its history (empty: the last one closed); id 1: in
+  // front, 0: behind; `partition` as for kTsubasaCmdOpen. Then tsubasa_core_undo_done.
+  kTsubasaCmdUndoClose = 17,
 };
 
 typedef struct {
@@ -274,6 +277,12 @@ uint32_t tsubasa_core_memory_mb(TsubasaCore*);
 // The next request for the browser; 0 when there are none.
 uint32_t tsubasa_core_command(TsubasaCore*, TsubasaCommand* out);
 
+// ⇧⌘T: what the person closed last comes back, where it was.
+void tsubasa_core_undo_close(TsubasaCore*);
+// After the browser was asked for it (kTsubasaCmdUndoClose): 1 if no tab came of it.
+uint32_t tsubasa_core_undo_done(TsubasaCore*);
+// How many pages the person has closed since last asked; `pinned` (may be NULL): 1 if one was pinned.
+uint32_t tsubasa_core_closed_note(TsubasaCore*, uint32_t* pinned);
 // The browser's tabs.
 void tsubasa_core_tab_add(TsubasaCore*, TsubasaId id, uint32_t append, uint32_t active);
 void tsubasa_core_tab_remove(TsubasaCore*, TsubasaId id);

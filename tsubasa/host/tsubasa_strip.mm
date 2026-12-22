@@ -1560,7 +1560,7 @@ static const CGFloat kDevRing = 6;
 - (void)setLoading:(float)progress;
 // A word from Tsubasa about the page (⌘⇧C's "Copied without trackers"): the pill widens into a
 // toast with a symbol and the text, and settles back after a moment.
-- (void)toast:(NSString*)text symbol:(NSString*)symbol;
+- (void)toast:(NSString*)text symbol:(NSString*)symbol seconds:(double)seconds action:(nullable dispatch_block_t)action;
 @end
 
 // Beside a grip while its page loads: a faint track, an arc that fills with the progress, the whole
@@ -1705,6 +1705,7 @@ static const CGFloat kDevRing = 6;
   BOOL _toasting;
   CGFloat _toastWidth;
   NSUInteger _toastEpoch;
+  dispatch_block_t _toastAction;  // what a click on it does
   CGFloat _pillDuration;  // a slower change than the default (the toast); 0: the default
 }
 
@@ -2120,6 +2121,12 @@ static const CGFloat kDevRing = 6;
     return;
   }
   if (_finding) return;
+  dispatch_block_t act = _toastAction;
+  if (_toasting && act) {
+    _toastAction = nil;
+    act();
+    return;
+  }
   tsubasa_core_focus(self.host.core, self.tab);
   [self.host wake];
   [self setOpen:YES];
@@ -2333,7 +2340,8 @@ static const CGFloat kDevRing = 6;
   [self layoutPill:YES];
 }
 
-- (void)toast:(NSString*)text symbol:(NSString*)symbol {
+- (void)toast:(NSString*)text symbol:(NSString*)symbol seconds:(double)seconds action:(dispatch_block_t)action {
+  _toastAction = [action copy];
   if (!_toast) {
     _toast = [[TsubasaPassView alloc] initWithFrame:NSZeroRect];
     _toast.wantsLayer = YES;
@@ -2378,9 +2386,10 @@ static const CGFloat kDevRing = 6;
   pop.duration = pop.settlingDuration;
   [_toastIcon.layer addAnimation:pop forKey:@"pop"];
   __weak TsubasaGrip* weak = self;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
     TsubasaGrip* me = weak;
     if (!me || me->_toastEpoch != epoch) return;
+    me->_toastAction = nil;
     // The words go first, then the pill eases back to its dots.
     [NSAnimationContext
         runAnimationGroup:^(NSAnimationContext* ctx) {
@@ -3044,9 +3053,13 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
 }
 
 - (BOOL)toastIn:(TsubasaTab)tab text:(NSString*)text symbol:(NSString*)symbol {
+  return [self toastIn:tab text:text symbol:symbol seconds:1.8 action:nil];
+}
+
+- (BOOL)toastIn:(TsubasaTab)tab text:(NSString*)text symbol:(NSString*)symbol seconds:(double)seconds action:(dispatch_block_t)action {
   TsubasaGrip* g = _grips[@(tab)];
   if (!g || g.hidden || !g.window) return NO;
-  [g toast:text symbol:symbol];
+  [g toast:text symbol:symbol seconds:seconds action:action];
   return YES;
 }
 
