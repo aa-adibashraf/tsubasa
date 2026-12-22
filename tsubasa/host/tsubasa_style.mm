@@ -114,7 +114,10 @@ API_AVAILABLE(macos(26.0))
   auto at = ^(uint32_t corner) {
     return [NSViewCornerRadius fixedRadius:self.windowCorners & corner ? self.windowRadius : self.cornerRadius];
   };
-  return [NSViewCornerConfiguration configurationWithTopLeftRadius:at(4) topRightRadius:at(8) bottomLeftRadius:at(1) bottomRightRadius:at(2)];
+  // AppKit's top is where y is greatest: in a flipped view (the bar) that's the bottom.
+  const BOOL down = self.superview.isFlipped;
+  return [NSViewCornerConfiguration configurationWithTopLeftRadius:at(down ? 1 : 4) topRightRadius:at(down ? 2 : 8)
+                                                  bottomLeftRadius:at(down ? 4 : 1) bottomRightRadius:at(down ? 8 : 2)];
 }
 @end
 
