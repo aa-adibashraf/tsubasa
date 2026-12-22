@@ -1153,7 +1153,7 @@ static NSString* HostOrURL(NSString* url) {
                                    words:@"memory rewind time back search"
                                  control:nil],
                              [me row:@"Show what changed"
-                                  detail:@"Back on a page, what’s new since you were last there glows, and the page’s grip says how much."
+                                  detail:@"Back on a page, what’s new since you were last there glows, and the page’s grip says how much. Not in feeds, where new posts are the point."
                                    words:@"memory changes new highlight changed since diff"
                                  control:^NSView* { return [me toggle:TsubasaMemoryChangesOn() change:^(BOOL to) { TsubasaSetMemoryChanges(to); }]; }],
                              [me row:@"Mark where a feed ends"

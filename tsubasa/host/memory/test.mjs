@@ -34,7 +34,10 @@ const endless = (from) => page(`<main id=f>${Array.from({ length: 8 }, (_, i) =>
 // As X: only the posts near the screen exist, each put in its place.
 const recycled = (from) => page(`<div role=feed id=f style="position:relative;height:9000px"></div><script>const post=${post.toString().replace('lorem(i)', '`Post ${i} talks at some length about the harbour`')};let had='';const draw=()=>{const a=Math.max(0,Math.floor(scrollY/250)-2),b=a+9;if(had===a)return;had=a;f.innerHTML=Array.from({length:b-a},(_,k)=>'<div class=cell style="position:absolute;width:100%;transform:translateY('+(a+k)*250+'px)">'+post(${from}+a+k)+'</div>').join('')};draw();addEventListener('scroll',draw)</script>`);
 const menu = page(`<h1>Docs</h1><ul>${Array.from({ length: 14 }, (_, i) => `<li><a href=/docs/part-${i}>Part ${i} of the documentation, all about setting it up</a></li>`).join('')}</ul>${Array.from({ length: 30 }, (_, i) => `<p>${lorem(i)}</p>`).join('')}`);
+// Replies to one post: dated, each with a link of its own, on the post's page.
+const thread = (n) => page(`<h1>A question about boats</h1><p>${lorem(1)}</p>${Array.from({ length: n }, (_, i) => `<article data-testid=reply style="height:150px"><a href="/user${i}">user${i}</a> <a href="/talk/thread/${81000 + i}"><time>${i + 1}h</time></a><p>Reply ${'abcdefghijklmnop'[i].repeat(4)} has something to say about the boats in the harbour.</p></article>`).join('')}`);
 const routes = { '/article1': article(1), '/article2': article(2), '/hn': hn(100), '/hn2': hn(92), '/endless': endless(500), '/endless2': endless(494), '/x': recycled(800), '/x2': recycled(795), '/menu': menu, '/front2': page(Array.from({ length: 20 }, (_, i) => `<p>${lorem(i + 60)}</p>`).join('')),
+  '/talk/thread/70001': thread(9), '/talk/thread/70001?new': thread(12), '/groups/700012345': page(`<div role=feed>${Array.from({ length: 10 }, (_, i) => post(300 + i)).join('')}</div>`), '/groups/700012345?new': page(`<div role=feed>${Array.from({ length: 10 }, (_, i) => post(297 + i)).join('')}</div>`),
   '/account/login': page('<form><input type=password></form>'), '/shop/checkout': page('<p>Pay here</p>'), '/blog/passwordless-future': page('<p>Fine to read</p>') };
 const server = http.createServer((q, s) => { s.setHeader('content-type', 'text/html'); s.end(routes[q.url] ?? ''); });
 await new Promise((done) => server.listen(0, '127.0.0.1', done));
@@ -99,6 +102,21 @@ try {
     const c = await open('/front2');
     check((await c.run(`${M}.compare(${JSON.stringify(was.marks)})`)).mostly === true, 'another page at the same address: says nothing');
     c.close();
+  }
+  // In a feed new posts aren't lit (the line says it); new replies in a thread are.
+  if (part === 'changes') {
+    for (const [first, second, want] of [['/endless', '/endless2', 0], ['/hn', '/hn2', 0], ['/groups/700012345', '/groups/700012345?new', 0], ['/talk/thread/70001', '/talk/thread/70001?new', 3]]) {
+      const a = await open(first);
+      const was = await a.run(`${M}.read()`);
+      a.close();
+      for (const looked of [false, true]) {
+        const b = await open(second);
+        if (looked) await b.run(`${M}.feed()`);
+        const r = await b.run(`${M}.compare(${JSON.stringify(was.marks)})`);
+        check(r.new === want && !r.mostly, `${second}${looked ? ', its feed looked at first' : ''}: ${want} lit (${JSON.stringify(r)})`);
+        b.close();
+      }
+    }
   }
   // What isn't to be remembered.
   for (const [path, want] of part !== 'changes' ? [] : [['/account/login', true], ['/shop/checkout', true], ['/blog/passwordless-future', false], ['/article1', false]]) {

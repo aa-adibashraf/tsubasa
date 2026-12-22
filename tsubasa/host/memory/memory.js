@@ -157,6 +157,11 @@
   M.compare = (marks) => {
     if (marks) base = new Set(marks);
     if (!base || !base.size || !globalThis.Highlight) return { new: 0 };
+    // New posts are what a feed is for: lit, they'd be most of it. Its line says where they end.
+    if (isFeed()) {
+      M.clear();
+      return { new: 0, feed: true };
+    }
     const bs = blocks().filter((b) => telling(b.text));
     const news = bs.filter((b) => {
       if (base.has(mark(said(b.text)))) return false;
@@ -263,7 +268,8 @@
     return s.length > 24 ? `#${mark(s)}` : '';
   };
   // The list that is the page: the most alike, sizeable children that lead somewhere.
-  const findFeed = () => {
+  // `sure`: only one that is a feed of its own, not a thread or a list.
+  const findFeed = (sure) => {
     let best = null;
     const parents = new Set();
     for (const e of document.querySelectorAll('article,[role=article],[role=listitem],li,tr,div>a[href],h2 a[href],h3 a[href],time')) {
@@ -297,7 +303,26 @@
       const v = area * (when ? 2 : 1);
       if (!best || v > best.v) best = { box: p, s, v, dated: when };
     }
-    return best;
+    if (!best) return null;
+    // Many things, each with a page of its own; replies lead back to the page they're on.
+    let away = 0, all = 0;
+    for (const c of [...best.box.children].filter((c) => sign(c) === best.s).slice(0, 12)) {
+      const v = nameOf(c);
+      if (!v) continue;
+      all++;
+      if (!v.startsWith('#') && v.split('?')[0] !== `${location.hostname}${location.pathname}`) away++;
+    }
+    best.many = !!best.box.closest('[role=feed]') || (!about() && away * 2 > all);
+    return sure && !(best.dated && best.many) ? null : best;
+  };
+  // The page's own address is one thing's (a post, a story), so its list is what was said about it.
+  const about = () => {
+    const last = location.pathname.split('/').filter(Boolean).pop() || '';
+    return /\d{4,}/.test(location.pathname + location.search) || last.split(/[-_]/).length > 3;
+  };
+  const isFeed = () => {
+    if (!feed || !feed.box.isConnected) return !!findFeed(true);
+    return (feed.dated || grew) && feed.many;
   };
   const items = () => (feed && feed.box.isConnected ? [...feed.box.children].filter((c) => sign(c) === feed.s && c.getClientRects().length) : []);
 
@@ -329,6 +354,8 @@
     }
     // A list that isn't dated and doesn't grow is a menu, a table, a set of results: no feed.
     if (!feed.dated && !grew) return null;
+    // Known for one only now (it grew): what was lit in it goes out.
+    if (feed.many && fresh.length) M.clear();
     const ask = [];
     for (const c of items()) {
       const k = nameOf(c);
