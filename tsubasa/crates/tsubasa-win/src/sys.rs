@@ -15,6 +15,18 @@ pub fn from_wide(p: &[u16]) -> String {
     String::from_utf16_lossy(&p[..n])
 }
 
+/// The folder this DLL (or program) is in.
+pub fn own_folder() -> Option<std::path::PathBuf> {
+    use windows::Win32::System::LibraryLoader::*;
+    unsafe {
+        let mut m = HMODULE::default();
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, PCWSTR(own_folder as *const () as *const u16), &mut m).ok()?;
+        let mut buf = vec![0u16; 32768];
+        let n = GetModuleFileNameW(Some(m), &mut buf) as usize;
+        std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])).parent().map(|p| p.to_path_buf())
+    }
+}
+
 pub fn clipboard_text(hwnd: HWND) -> Option<String> {
     unsafe {
         OpenClipboard(Some(hwnd)).ok()?;

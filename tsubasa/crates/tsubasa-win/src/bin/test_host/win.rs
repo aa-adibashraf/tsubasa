@@ -34,6 +34,9 @@ thread_local! {
 fn win() -> Option<&'static Win> { WIN.with(|w| unsafe { w.get().as_ref() }) }
 fn app() -> Option<Rc<App>> { APP.with(|a| a.borrow().clone()) }
 
+#[path = "features.rs"]
+mod features;
+
 struct Page {
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
@@ -42,6 +45,8 @@ struct Page {
     title: String,
     size: (i32, i32),
     shown: bool,
+    /// An agent works on it: it runs as if seen.
+    working: bool,
     asleep: bool,
 }
 
@@ -111,7 +116,7 @@ impl App {
         self.next.set(id + 1);
         self.pages
             .borrow_mut()
-            .insert(id, Page { controller: None, webview: None, url: url.into(), title: title.into(), size: (0, 0), shown: false, asleep });
+            .insert(id, Page { controller: None, webview: None, url: url.into(), title: title.into(), size: (0, 0), shown: false, working: false, asleep });
         let Some(w) = win() else { return id };
         w.add_tab(id, HWND::default(), append, active);
         w.update_tab(id, Some(title), Some(url), -1.0, 0);
@@ -151,7 +156,7 @@ impl App {
     fn page_made(self: &Rc<Self>, id: u64, c: ICoreWebView2Controller) {
         let Some(w) = win() else { return };
         let Ok(wv) = (unsafe { c.CoreWebView2() }) else { return };
-        let (url, size, shown) = {
+        let (url, size, shown, working) = {
             let mut pages = self.pages.borrow_mut();
             let Some(p) = pages.get_mut(&id) else {
                 unsafe {
@@ -162,13 +167,13 @@ impl App {
             p.controller = Some(c.clone());
             p.webview = Some(wv.clone());
             p.asleep = false;
-            (p.url.clone(), p.size, p.shown)
+            (p.url.clone(), if p.size.0 > 0 { p.size } else { (1000, 760) }, p.shown, p.working)
         };
         unsafe {
             if size.0 > 0 {
                 let _ = c.SetBounds(RECT { left: 0, top: 0, right: size.0, bottom: size.1 });
             }
-            let _ = c.SetIsVisible(shown);
+            let _ = c.SetIsVisible(shown || working);
             if let Ok(c2) = c.cast::<ICoreWebView2Controller2>() {
                 let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: 255, G: 255, B: 255 });
             }
@@ -364,6 +369,23 @@ impl App {
                 })),
                 &mut token,
             );
+            // An agent's dialogs, file pickers and downloads (the DevTools protocol's events).
+            for event in ["Page.javascriptDialogOpening", "Page.javascriptDialogClosed", "Page.fileChooserOpened", "Page.downloadWillBegin", "Page.downloadProgress"] {
+                let name = wide(event);
+                if let Ok(r) = wv.GetDevToolsProtocolEventReceiver(PCWSTR(name.as_ptr())) {
+                    let _ = r.add_DevToolsProtocolEventReceived(
+                        &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                            if let (Some(args), Some(w)) = (args, win()) {
+                                let mut j = PWSTR::null();
+                                let _ = args.ParameterObjectAsJson(&mut j);
+                                w.answer("protocol-event", id, &format!("{{\"method\":\"{event}\",\"params\":{}}}", pwstr(j)));
+                            }
+                            Ok(())
+                        })),
+                        &mut token,
+                    );
+                }
+            }
             let _ = c.add_GotFocus(
                 &FocusChangedEventHandler::create(Box::new(move |_, _| {
                     if let Some(w) = win() {
@@ -430,6 +452,93 @@ impl App {
         if let Some(wv) = wv {
             f(&wv);
         }
+    }
+}
+
+/// What this host can do of Tsubasa's extras: scripts and the DevTools protocol for agents, and a
+/// page's zoom.
+fn extra(what: &str, tab: u64, json: &str) {
+    let (Some(a), Ok(q)) = (app(), serde_json::from_str::<serde_json::Value>(json)) else { return };
+    let id = q["id"].clone();
+    match what {
+        "script" => {
+            let s = wide(q["script"].as_str().unwrap_or(""));
+            let mut sent = false;
+            let i2 = id.clone();
+            a.with_view(tab, |wv| unsafe {
+                sent = wv
+                    .ExecuteScript(
+                        PCWSTR(s.as_ptr()),
+                        &ExecuteScriptCompletedHandler::create(Box::new(move |_, result| {
+                            if let Some(w) = win() {
+                                w.answer("script", tab, &format!("{{\"id\":{i2},\"result\":{}}}", if result.is_empty() { "null" } else { &result }));
+                            }
+                            Ok(())
+                        })),
+                    )
+                    .is_ok();
+            });
+            if let (false, Some(w)) = (sent, win()) {
+                w.answer("script", tab, &format!("{{\"id\":{id},\"result\":null}}"));
+            }
+        }
+        "protocol" => {
+            let (m, p) = (wide(q["method"].as_str().unwrap_or("")), wide(&q["params"].to_string()));
+            let mut sent = false;
+            let i2 = id.clone();
+            a.with_view(tab, |wv| unsafe {
+                sent = wv
+                    .CallDevToolsProtocolMethod(
+                        PCWSTR(m.as_ptr()),
+                        PCWSTR(p.as_ptr()),
+                        &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |r, result| {
+                            if let Some(w) = win() {
+                                let said = match r {
+                                    Ok(()) => format!("{{\"id\":{i2},\"result\":{}}}", if result.is_empty() { "{}" } else { &result }),
+                                    Err(_) => serde_json::json!({"id": i2, "error": if result.is_empty() { "the page refused it".to_string() } else { result }}).to_string(),
+                                };
+                                w.answer("protocol", tab, &said);
+                            }
+                            Ok(())
+                        })),
+                    )
+                    .is_ok();
+            });
+            if let (false, Some(w)) = (sent, win()) {
+                w.answer("protocol", tab, &format!("{{\"id\":{id},\"error\":\"no page\"}}"));
+            }
+        }
+        // An agent's page keeps running as if seen, wherever the person is.
+        "agent-tab" => {
+            let c = {
+                let mut pages = a.pages.borrow_mut();
+                let Some(p) = pages.get_mut(&tab) else { return };
+                p.working = q["working"] == true;
+                p.controller.clone().map(|c| (c, p.shown || p.working))
+            };
+            if let Some((c, on)) = c {
+                unsafe {
+                    let _ = c.SetIsVisible(on);
+                }
+            }
+        }
+        "site" | "zoom" => {
+            let c = a.pages.borrow().get(&tab).and_then(|p| p.controller.clone());
+            let Some(c) = c else { return };
+            let mut z = 1.0;
+            unsafe {
+                let _ = c.ZoomFactor(&mut z);
+                if what == "zoom" {
+                    z = if q["step"] == 0 { 1.0 } else { (z + 0.1 * q["step"].as_f64().unwrap_or(0.0)).clamp(0.3, 5.0) };
+                    let _ = c.SetZoomFactor(z);
+                }
+            }
+            let secure = u32::from(a.pages.borrow().get(&tab).is_some_and(|p| p.url.starts_with("https://")));
+            if let Some(w) = win() {
+                w.answer("site", tab, &serde_json::json!({"secure": secure, "zoom": (z * 100.0).round(), "permissions": []}).to_string());
+            }
+        }
+        _ => {}
     }
 }
 
@@ -575,9 +684,9 @@ impl Host for TestHost {
             let mut pages = a.pages.borrow_mut();
             let Some(p) = pages.get_mut(&tab) else { return };
             p.shown = shown;
-            p.controller.clone()
+            p.controller.clone().map(|c| (c, shown || p.working))
         };
-        if let Some(c) = c {
+        if let Some((c, shown)) = c {
             unsafe {
                 let _ = c.SetIsVisible(shown);
             }
@@ -642,8 +751,8 @@ fn sample_page(title: &str, hue: &str, body: &str) -> String {
 fn save_window_png(hwnd: HWND, path: &str) -> bool { tsubasa_win::probe::save_window_png(hwnd, path) }
 
 /// The self test's parts, by their steps: all of it; the strip, the panel and real input; cards,
-/// colours, prompts and full screen; the dock.
-const PARTS: [(u32, u32); 4] = [(1, 33), (1, 16), (17, 25), (26, 33)];
+/// colours, prompts and full screen; the dock; settings, menus and boosts; agents.
+const PARTS: [(u32, u32); 6] = [(1, 33), (1, 16), (17, 25), (26, 33), (100, 118), (200, 203)];
 
 struct SelfTest {
     out: String,
@@ -805,6 +914,9 @@ fn self_test_step(t: &SelfTest, step: u32) -> Option<u32> {
     if step > t.part.1 {
         return None;
     }
+    if step >= 100 {
+        return features::step(t, step);
+    }
     match step {
         0 => {
             // An empty space opens the panel; the test starts from the strip.
@@ -860,14 +972,12 @@ fn self_test_step(t: &SelfTest, step: u32) -> Option<u32> {
             shot("5-settings");
             log(format!("popover {:?}", w.test_pop()));
             // Bar to the top, then back.
-            let r = hit_rect(|h| *h == Hit::PopSet(4, 1))?;
-            w.test_click(r.cx(), r.cy());
+            w.test_act("layout/Tab bar/1");
             Some(900)
         }
         6 => {
             shot("6-bar-top");
-            let r = hit_rect(|h| *h == Hit::PopSet(4, 0))?;
-            w.test_click(r.cx(), r.cy());
+            w.test_act("layout/Tab bar/0");
             press(VK_ESCAPE, false, false, false);
             let r = hit_rect(|h| *h == Hit::Space)?;
             w.test_click(r.cx(), r.cy());
@@ -1216,6 +1326,12 @@ pub fn main() {
     let _ = std::fs::create_dir_all(&profile);
     if let Some(out) = &selftest {
         let _ = std::fs::create_dir_all(out);
+        // Its own pipe, its own idea of the person's folder, and watches that don't take an hour.
+        unsafe {
+            std::env::set_var("TSUBASA_AGENT_SOCKET", format!(r"\\.\pipe\tsubasa-selftest-{}", std::process::id()));
+            std::env::set_var("TSUBASA_TEST_HOME", out);
+            std::env::set_var("TSUBASA_TEST_WATCH", "1");
+        }
     }
 
     let app = Rc::new(App { asking: RefCell::new(HashMap::new()), env: RefCell::new(None), pages: RefCell::new(HashMap::new()), next: Cell::new(1), waiting: RefCell::new(vec![]), history: RefCell::new(vec![]) });
@@ -1231,6 +1347,7 @@ pub fn main() {
         }
     };
     WIN.with(|c| c.set(&*window as *const Win));
+    window.set_extras("script,protocol,agent-tab,site,zoom", Rc::new(extra));
 
     // WebView2, then the pages waiting for it.
     let data = wide(&format!("{profile}\\WebView2"));

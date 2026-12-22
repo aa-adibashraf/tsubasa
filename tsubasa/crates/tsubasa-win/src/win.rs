@@ -36,8 +36,15 @@ pub const WM_FRAME: u32 = WM_APP + 1;
 pub const WM_WALLPAPER: u32 = WM_APP + 2;
 /// Makes the calls the state queued for the host (posted, so never inside one of the host's own).
 pub const WM_FLUSH: u32 = WM_APP + 3;
+/// Shows the menu the state asked for (`State::popup`), with the state free while it's open.
+pub const WM_MENU: u32 = WM_APP + 5;
+/// Requests from agents wait (pipe.rs).
+pub const WM_AGENT: u32 = WM_APP + 7;
+const HOTKEY: i32 = 1;
 const TIMER_SAVE: usize = 1;
 const TIMER_HOVER: usize = 2;
+/// The next of what's to happen in a while (`State::after`).
+pub const TIMER_LATER: usize = 3;
 
 /// What the pointer is over. Registered while drawing, hit-tested topmost first.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +81,9 @@ pub enum Hit {
     GripPin(u64),
     GripSleep(u64),
     GripClose(u64),
+    /// The site's name on a grip: its card. And its boosts' wand.
+    GripSite(u64),
+    GripBoosts(u64),
     Asleep(u64),
     Fold(u64),
     PanelScrim,
@@ -124,6 +134,10 @@ pub enum Hit {
     PopClearLogins,
     AskYes,
     AskNo,
+    /// A control of ui.rs, by its key: something to click, a text field, a slider.
+    Act(u64),
+    Edit(u64),
+    Slide(u64),
 }
 
 impl Hit {
@@ -147,12 +161,14 @@ impl Hit {
                 | Hit::PopScrim
                 | Hit::PeekScrim(_)
                 | Hit::Fold(_)
+                | Hit::Edit(_)
+                | Hit::Slide(_)
         )
     }
 
     fn cursor(self) -> PCWSTR {
         match self {
-            Hit::PanelField | Hit::FindField | Hit::PopField => IDC_IBEAM,
+            Hit::PanelField | Hit::FindField | Hit::PopField | Hit::Edit(_) => IDC_IBEAM,
             Hit::Edge(_) => IDC_SIZEWE,
             h if h.is_button() => IDC_HAND,
             _ => IDC_ARROW,
@@ -177,6 +193,10 @@ pub enum Pop {
     Logins(u32, bool),
     /// Delete a space's own logins: ask.
     ClearLogins(u32),
+    /// What a site may do and what to do with its page (under the page's grip).
+    Site(u64),
+    Downloads,
+    Extensions,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -186,6 +206,8 @@ pub enum Focus {
     Find,
     /// A popover's field (a space's or a folder's name).
     Pop,
+    /// One of ui.rs's fields.
+    Ui,
 }
 
 /// What a press turned into once the pointer moved.
@@ -196,6 +218,8 @@ pub enum Drag {
     /// A page's right edge; the f32 is the page's left edge.
     Edge(u64, f32),
     Slider(u32),
+    Slide(u64),
+    Edit(u64),
 }
 
 /// A site asking for permissions (one at a time per tab).
@@ -299,6 +323,8 @@ pub enum Out {
     Shown(u64, bool),
     Permission(u64, u32),
     ClearPartition(u64),
+    /// One of the browser's extras (extras.rs): what, which page, JSON.
+    Ask(&'static str, u64, String),
     Closed,
 }
 
@@ -414,7 +440,7 @@ pub struct State {
     pub modal: bool,
     hit_windows: Vec<HWND>,
     hit_placed: Vec<Option<(i32, i32, i32, i32)>>,
-    out: VecDeque<Out>,
+    pub out: VecDeque<Out>,
     last: i64,
     freq: i64,
     pub maximized: bool,
@@ -442,12 +468,32 @@ pub struct State {
     pub overview: bool,
     /// The tab filling the screen, and how the window was before.
     pub fullscreen: Option<(u64, WINDOWPLACEMENT, i32)>,
+    pub ui: crate::ui::Ui,
+    pub ex: crate::extras::Extras,
+    pub prefs: crate::prefs::Prefs,
+    /// The settings window, over everything.
+    pub sheet: Option<crate::settings::Sheet>,
+    pub boosts: crate::boosts::Boosts,
+    pub watches: crate::watches::Watches,
+    pub agents: crate::agents::Agents,
+    pipe: Option<std::sync::mpsc::Receiver<crate::pipe::Request>>,
+    /// The last notification: its title, words and page.
+    pub notice: Option<(String, String, String)>,
+    hotkey: bool,
+    /// Values on their way to where they're drawn (`ease`), by key.
+    eases: HashMap<u64, f32>,
+    /// Since when the pointer is over the same thing (tooltips).
+    pub hover_since: Instant,
 }
+
+/// Takes the browser's extras' questions (what, page, JSON).
+pub type Asker = std::rc::Rc<dyn Fn(&str, u64, &str)>;
 
 pub struct Win {
     pub hwnd: HWND,
     st: RefCell<State>,
     host: Box<dyn Host>,
+    extras: RefCell<Option<Asker>>,
     clock: Arc<Clock>,
     /// A WM_FLUSH is on its way; `flushing`: the host is being called now.
     flush_posted: Cell<bool>,
@@ -633,9 +679,21 @@ impl Win {
                 prompts: HashMap::new(),
                 overview: false,
                 fullscreen: None,
+                ui: Default::default(),
+                ex: Default::default(),
+                prefs: Default::default(),
+                sheet: None,
+                boosts: Default::default(),
+                watches: Default::default(),
+                agents: Default::default(),
+                pipe: None,
+                notice: None,
+                hotkey: false,
+                eases: HashMap::new(),
+                hover_since: Instant::now(),
             };
             let clock = Clock::start(hwnd);
-            let win = Box::new(Win { hwnd, st: RefCell::new(st), host, clock, flush_posted: Cell::new(false), flushing: Cell::new(false) });
+            let win = Box::new(Win { hwnd, st: RefCell::new(st), host, extras: RefCell::new(None), clock, flush_posted: Cell::new(false), flushing: Cell::new(false) });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*win as *const Win as isize);
             SetTimer(Some(hwnd), TIMER_SAVE, 2000, None);
             win.st.borrow_mut().make_grain();
@@ -731,6 +789,13 @@ impl Win {
                 Out::Shown(t, s) => h.page_shown(t, s),
                 Out::Permission(t, a) => h.permission_answer(t, a),
                 Out::ClearPartition(p) => h.clear_partition(p),
+                Out::Ask(what, tab, json) => {
+                    crate::probe::note(|| format!("ask {what} {tab} {}", json.chars().take(120).collect::<String>()));
+                    let f = self.extras.borrow().clone();
+                    if let Some(f) = f {
+                        f(what, tab, &json);
+                    }
+                }
                 Out::Closed => h.closed(),
             }
         }
@@ -769,13 +834,57 @@ impl Win {
             }
             st.grips.remove(&tab);
             st.prompts.remove(&tab);
+            st.forget_page(tab);
+            st.boosts.forget(tab);
+            st.agent_forget(tab);
             if st.fullscreen.as_ref().is_some_and(|f| f.0 == tab) {
                 st.set_fullscreen(tab, false);
             }
         });
     }
     pub fn update_tab(&self, tab: u64, title: Option<&str>, url: Option<&str>, loading: f32, audio: u32) {
-        self.with(|st| st.core.tab_update(tab, title, url, loading, audio));
+        self.with(|st| {
+            st.core.tab_update(tab, title, url, loading, audio);
+            // -1: done loading (-2: only the title or address changed).
+            if (-1.5..0.0).contains(&loading) {
+                st.page_loaded(tab);
+                st.boosts_loaded(tab, true);
+            } else if url.is_some() {
+                // The same page at another address (a site that moves about by script).
+                st.boosts_loaded(tab, false);
+            }
+        });
+    }
+    /// What the browser can do beyond the basics, and who to ask (extras.rs).
+    pub fn set_extras(&self, can: &str, ask: Asker) {
+        *self.extras.borrow_mut() = Some(ask);
+        self.with(|st| {
+            st.ex.can = can.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            st.extras_ready();
+        });
+    }
+    /// What a page at `url` runs as it commits (the browser may be asking from inside one of
+    /// Tsubasa's own calls).
+    pub fn page_script(&self, url: &str) -> Option<String> { self.st.try_borrow().ok().and_then(|st| st.boosts.page_script(url)) }
+    /// An answer or news from the browser's extras.
+    pub fn answer(&self, what: &str, tab: u64, json: &str) {
+        let v = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+        self.with(|st| st.answered(what, tab, v));
+    }
+    /// A picture from them (premultiplied BGRA; empty: gone).
+    pub fn image(&self, what: &str, key: &str, bgra: &[u8], w: u32, h: u32) { self.with(|st| st.image_in(what, key, bgra, w, h)); }
+    /// The menu (or file dialog) asked for, shown while the state is free.
+    fn show_menu(&self) {
+        if let Some(Some(d)) = self.run(|st| if st.ui.hold { None } else { st.ui.dialog.take() }) {
+            if let Some(path) = crate::ui::run_dialog(self.hwnd, &d) {
+                self.with(|st| (d.done)(st, path));
+            }
+            return;
+        }
+        let Some(Some((items, x, y))) = self.run(|st| if st.ui.hold { None } else { st.ui.menu.take() }) else { return };
+        if let Some(f) = crate::ui::track(self.hwnd, &items, x, y) {
+            self.with(|st| f(st));
+        }
     }
     pub fn set_favicon(&self, tab: u64, bgra: &[u8], w: u32, h: u32) {
         self.with(|st| {
@@ -794,6 +903,7 @@ impl Win {
             if opener != 0 && pinned && s.peek_pinned != 0 {
                 st.core.tab_float(tab, 1);
             }
+            st.agent_adopt(tab, opener);
         });
     }
     /// A site asks for permissions: a card under the page's grip. Answered through the host's
@@ -822,6 +932,11 @@ impl Win {
     pub fn open_store(&self, path: &str) {
         self.with(|st| {
             st.core.open_store(path);
+            st.prefs = crate::prefs::Prefs::open(path);
+            st.boosts = crate::boosts::Boosts::open(st.prefs.folder());
+            st.prefs_ready();
+            st.watches_ready();
+            st.agents_listen();
             // Windows draws circular corners: macOS's continuous ("squircle") radius is too round
             // for them.
             if st.core.look().continuous != 0 {
@@ -950,6 +1065,48 @@ impl Win {
     pub fn test_folds(&self) -> Vec<Fold> { self.st.borrow().folds.clone() }
     pub fn test_fullscreen(&self) -> Option<u64> { self.st.borrow().fullscreen.as_ref().map(|f| f.0) }
     pub fn test_prompts(&self) -> usize { self.st.borrow().prompts.len() }
+    /// The menu asked for, held instead of shown: its titles ("Width/Full" one level in).
+    pub fn test_menu(&self) -> Vec<String> {
+        fn names(items: &[crate::ui::Item], at: &str, out: &mut Vec<String>) {
+            for i in items.iter().filter(|i| !i.title.is_empty()) {
+                out.push(format!("{at}{}", i.title));
+                names(&i.sub, &format!("{at}{}/", i.title), out);
+            }
+        }
+        let mut out = vec![];
+        if let Some((items, ..)) = &self.st.borrow().ui.menu {
+            names(items, "", &mut out);
+        }
+        out
+    }
+    pub fn test_hold_menus(&self, on: bool) { self.with(|st| st.ui.hold = on); }
+    pub fn test_menu_pick(&self, path: &str) -> bool {
+        fn find(items: &[crate::ui::Item], path: &str) -> Option<crate::ui::Act> {
+            items.iter().find_map(|i| match path.strip_prefix(i.title.as_str()) {
+                Some("") => i.act.clone(),
+                Some(rest) if rest.starts_with('/') => find(&i.sub, &rest[1..]),
+                _ => None,
+            })
+        }
+        self.with(|st| {
+            let act = st.ui.menu.take().and_then(|(items, ..)| find(&items, path));
+            act.map(|f| f(st)).is_some()
+        })
+        .unwrap_or(false)
+    }
+    pub fn test_right_click(&self, x: f32, y: f32) { self.with(|st| st.right_click(x, y, 0, 0)); }
+    /// Clicks one of ui.rs's controls by its name; false when it isn't there (or is scrolled away).
+    pub fn test_act(&self, name: &str) -> bool {
+        let k = crate::ui::key(name);
+        let there = self.st.borrow().hits.iter().any(|(r, h)| matches!(h, Hit::Act(x) | Hit::Edit(x) if *x == k) && r.h > 0.0);
+        if there {
+            self.with(|st| if st.hits.iter().any(|(_, h)| *h == Hit::Edit(k)) { st.ui_focus(k) } else { st.ui_click(k) });
+        }
+        there
+    }
+    pub fn test_wheel(&self, x: f32, y: f32, by: f32) { self.with(|st| st.ui_wheel(x, y, by)); }
+    pub fn test_settings(&self, page: &str) { self.with(|st| st.open_settings(page)); }
+    pub fn test_state<T>(&self, f: impl FnOnce(&mut State) -> T) -> Option<T> { self.with(f) }
     pub fn test_core<T>(&self, f: impl FnOnce(&Core) -> T) -> Option<T> { self.with(|st| f(&st.core)) }
     pub fn size_dip(&self) -> (f32, f32) {
         let st = self.st.borrow();
@@ -1006,6 +1163,58 @@ impl Drop for Win {
 }
 
 impl State {
+    /// The browser said what it can do: what depends on it starts.
+    fn extras_ready(&mut self) {
+        self.ask_host("engines", 0, serde_json::json!({}));
+        self.ask_host("shield-off", 0, serde_json::json!({"sites": self.core.shield_off_sites(), "on": self.core.settings().0.shield != 0}));
+        self.agents_listen();
+    }
+
+    /// Agents can reach Tsubasa once it's known where things are kept and that pages can be driven.
+    fn agents_listen(&mut self) {
+        if self.pipe.is_none() && self.agents_there() && self.prefs.folder().is_some() {
+            self.pipe = crate::pipe::listen(self.hwnd, WM_AGENT);
+            self.agents.running = self.pipe.is_some();
+        }
+    }
+
+    fn agents_asked(&mut self) {
+        while let Some(r) = self.pipe.as_ref().and_then(|p| p.try_recv().ok()) {
+            self.agent_request(r.name, r.json, r.reply);
+        }
+    }
+
+    /// This PC's preferences changed (or were read).
+    pub fn prefs_ready(&mut self) {
+        let want = self.prefs.on("anywhere", true) && !self.ui.hold;
+        if want != self.hotkey {
+            unsafe {
+                self.hotkey = if want {
+                    RegisterHotKey(Some(self.hwnd), HOTKEY, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_SPACE.0 as u32).is_ok()
+                } else {
+                    let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY);
+                    false
+                };
+            }
+        }
+    }
+
+    /// `to`, reached smoothly over the next frames (`k` names the value; `speed` per second). New
+    /// ones start there.
+    pub fn ease(&mut self, k: u64, to: f32, speed: f32) -> f32 {
+        let dt = self.dt;
+        let v = self.eases.entry(k).or_insert(to);
+        *v += (to - *v) * (1.0 - (-speed * dt).exp());
+        if (*v - to).abs() < 0.004 * to.abs().max(1.0) {
+            *v = to;
+        } else {
+            self.drew_moving = true;
+        }
+        *v
+    }
+    /// Forgets where a value was: it starts at its place next time.
+    pub fn unease(&mut self, k: u64) { self.eases.remove(&k); }
+
     pub fn px(&self, v: f32) -> i32 { (v * self.scale).round() as i32 }
 
     fn add_tab(&mut self, tab: u64, page: HWND, append: bool, active: bool) -> HWND {
@@ -1226,8 +1435,10 @@ impl State {
             | Hit::GripWidth(t)
             | Hit::GripPin(t)
             | Hit::GripSleep(t)
-            | Hit::GripClose(t) => Some(t),
-            _ => None,
+            | Hit::GripClose(t)
+            | Hit::GripSite(t)
+            | Hit::GripBoosts(t) => Some(t),
+            _ => if let Some(Pop::Site(t)) = self.pop { Some(t) } else { None },
         };
         let ids: Vec<u64> = self.pages.iter().map(|p| p.id).collect();
         self.grips.retain(|id, _| ids.contains(id));
@@ -1429,6 +1640,7 @@ impl State {
         }
         self.hits.clear();
         self.over_pages.clear();
+        self.ui.begin();
         crate::draw::front(self);
         self.front.end(&self.g);
     }
@@ -1486,11 +1698,11 @@ impl State {
         }
     }
 
-    fn focused_id(&self) -> Option<u64> { self.pages.iter().find(|p| p.has(PAGE_FOCUSED)).map(|p| p.id) }
+    pub fn focused_id(&self) -> Option<u64> { self.pages.iter().find(|p| p.has(PAGE_FOCUSED)).map(|p| p.id) }
 
-    fn toast(&mut self, text: &str) { self.toast = Some((text.to_string(), Instant::now())); }
+    pub fn toast(&mut self, text: &str) { self.toast = Some((text.to_string(), Instant::now())); }
 
-    fn open_pop(&mut self, p: Pop) {
+    pub fn open_pop(&mut self, p: Pop) {
         self.pop = Some(p);
         self.core.hold_panel(true);
         if let Some(x) = self.hits.iter().find(|(_, h)| match p {
@@ -1506,8 +1718,11 @@ impl State {
         self.all_pages = self.core.pages(true);
     }
 
-    fn close_pop(&mut self) {
+    pub fn close_pop(&mut self) {
         self.commit_pop_field();
+        if self.pop.is_some() {
+            self.ui_blur();
+        }
         if self.pop.take().is_some() {
             self.core.hold_panel(false);
         }
@@ -1520,7 +1735,7 @@ impl State {
     }
 
     /// A space's name, icon and colours, in a popover over the space button.
-    fn open_theme(&mut self, space: u32) {
+    pub fn open_theme(&mut self, space: u32) {
         let name = self.core.spaces().get(space as usize).map(|s| s.name.clone()).unwrap_or_default();
         self.close_pop();
         self.open_pop(Pop::Theme(space));
@@ -1534,7 +1749,7 @@ impl State {
         }
     }
 
-    fn open_folder(&mut self, folder: u64) {
+    pub fn open_folder(&mut self, folder: u64) {
         let name = self.core.folds().into_iter().find(|f| f.id == folder).map(|f| f.name).unwrap_or_default();
         self.close_pop();
         self.open_pop(Pop::Folder(folder));
@@ -1586,7 +1801,7 @@ impl State {
     }
 
     /// The picked pages in the dock's order.
-    fn picked_in_order(&self) -> Vec<u64> { self.dock_order().into_iter().filter(|t| self.picked.contains(t)).collect() }
+    pub fn picked_in_order(&self) -> Vec<u64> { self.dock_order().into_iter().filter(|t| self.picked.contains(t)).collect() }
 
     /// Something for every picked page: 0 into a new folder, 1 sleep, 2 archive, 3 close, 4 move
     /// to a space (a menu), 5 pin or unpin.
@@ -1595,23 +1810,23 @@ impl State {
         if tabs.is_empty() {
             return;
         }
-        let space = if what == 4 {
+        if what == 4 {
             let mut p = POINT::default();
             unsafe {
                 let _ = GetCursorPos(&mut p);
             }
-            match self.spaces_menu(p.x, p.y) {
-                Some(s) => s,
-                None => return,
-            }
-        } else {
-            0
-        };
-        self.pages_do(&tabs, what, space);
+            let items = self.space_items(Some(self.current_space()), move |st, to| {
+                st.pages_do(&tabs, 4, to);
+                st.picked.clear();
+            });
+            self.popup(items, p.x, p.y);
+            return;
+        }
+        self.pages_do(&tabs, what, 0);
         self.picked.clear();
     }
 
-    fn pages_do(&mut self, tabs: &[u64], what: u32, space: u32) {
+    pub fn pages_do(&mut self, tabs: &[u64], what: u32, space: u32) {
         match what {
             0 => {
                 // Into a new folder, in strip order, where the first one is.
@@ -1633,69 +1848,8 @@ impl State {
         }
     }
 
-    /// A menu of the other spaces at a screen point: the one chosen.
-    fn spaces_menu(&self, sx: i32, sy: i32) -> Option<u32> {
-        unsafe {
-            let menu = CreatePopupMenu().ok()?;
-            let mut any = false;
-            for (i, s) in self.spaces.iter().enumerate() {
-                if !s.current {
-                    let w = sys::wide(&s.name);
-                    let _ = AppendMenuW(menu, MF_STRING, 100 + i, PCWSTR(w.as_ptr()));
-                    any = true;
-                }
-            }
-            let cmd = if any { TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, Some(0), self.hwnd, None).0 as usize } else { 0 };
-            let _ = DestroyMenu(menu);
-            (cmd >= 100).then(|| (cmd - 100) as u32)
-        }
-    }
-
-    /// The picked pages' menu (a right-click on one of them).
-    fn pages_menu(&mut self, sx: i32, sy: i32) {
-        let tabs = self.picked_in_order();
-        let n = tabs.len();
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            let add = |m: HMENU, id: usize, text: &str| {
-                let w = sys::wide(text);
-                let _ = AppendMenuW(m, MF_STRING, id, PCWSTR(w.as_ptr()));
-            };
-            add(menu, 1, &format!("Put {n} pages in a new folder"));
-            add(menu, 6, "Pin or unpin");
-            add(menu, 2, &format!("Sleep {n} pages"));
-            if self.spaces.len() > 1 {
-                if let Ok(sub) = CreatePopupMenu() {
-                    for (i, s) in self.spaces.iter().enumerate() {
-                        if !s.current {
-                            add(sub, 100 + i, &s.name);
-                        }
-                    }
-                    let w = sys::wide("Move to space");
-                    let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr()));
-                }
-            }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            add(menu, 3, &format!("Archive {n} pages"));
-            add(menu, 4, &format!("Close {n} pages"));
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, Some(0), self.hwnd, None).0 as usize;
-            let _ = DestroyMenu(menu);
-            let (what, space) = match cmd {
-                1 => (0, 0),
-                2 => (1, 0),
-                3 => (2, 0),
-                4 => (3, 0),
-                6 => (5, 0),
-                c if c >= 100 => (4, (c - 100) as u32),
-                _ => return,
-            };
-            self.pages_do(&tabs, what, space);
-            self.picked.clear();
-        }
-    }
-
     /// A page's own name, in a popover over its tab.
-    fn open_rename(&mut self, id: u64) {
+    pub fn open_rename(&mut self, id: u64) {
         let title = self.pages.iter().find(|p| p.id == id).map(|p| p.title.clone()).unwrap_or_default();
         let anchor = self.hits.iter().find(|(_, h)| *h == Hit::Dock(id)).map(|(r, _)| r.cx());
         self.close_pop();
@@ -1767,24 +1921,8 @@ impl State {
     }
 
     fn choose_image(&mut self) {
-        use windows::Win32::UI::Controls::Dialogs::*;
-        let mut buf = vec![0u16; 1024];
-        let filter: Vec<u16> = "Images\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp\0All files\0*.*\0\0".encode_utf16().collect();
-        let mut ofn = OPENFILENAMEW {
-            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: self.hwnd,
-            lpstrFilter: PCWSTR(filter.as_ptr()),
-            lpstrFile: PWSTR(buf.as_mut_ptr()),
-            nMaxFile: buf.len() as u32,
-            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-            ..Default::default()
-        };
-        if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
-            let path = sys::from_wide(&buf);
-            self.edit_theme(|t| {
-                t.source = 4;
-                t.image = path;
-            });
+        if let Some(Pop::Theme(s)) = self.pop {
+            self.pick_image(s);
         }
     }
 
@@ -1824,16 +1962,16 @@ impl State {
     }
 
     /// kTsubasaCmdShow: what the window shows itself.
-    fn show(&mut self, what: u32) {
+    pub fn show(&mut self, what: u32) {
         match what {
             0 => {
                 self.close_pop();
                 self.overview = true;
             }
             4 => self.open_pop(Pop::Spaces),
-            1 => self.open_pop(Pop::Settings),
-            2 => self.out.push_back(Out::BrowserPage(1)),
-            3 => self.out.push_back(Out::BrowserPage(2)),
+            1 => self.open_settings(""),
+            2 => self.open_downloads(),
+            3 => self.open_extensions(),
             5 => self.open_pop(Pop::Memory),
             6 | 7 => {
                 let step: i32 = if what == 6 { 1 } else { -1 };
@@ -1906,7 +2044,7 @@ impl State {
                     self.core.open_text(&t);
                 }
             }
-            19..=21 => self.toast("Agents aren't on Windows yet"),
+            19..=21 => self.open_agents(what),
             _ => {}
         }
     }
@@ -1918,6 +2056,7 @@ impl State {
         let h = if let Some(Drag::Edge(id, _)) = self.drag { Hit::Edge(id) } else { self.hit_at(x, y) };
         if h != self.hover {
             self.hover = h;
+            self.hover_since = Instant::now();
         }
         if self.panel.open {
             if let Hit::PanelRow(i) = h {
@@ -1936,9 +2075,22 @@ impl State {
     fn press(&mut self, x: f32, y: f32) {
         self.pressed = self.hit_at(x, y);
         self.press_at = (x, y);
+        self.pointer = (x, y);
         self.drag = None;
         let shift = key_down(VK_SHIFT);
+        if self.ui.field.is_some() && !matches!(self.pressed, Hit::Edit(_)) {
+            self.ui_blur();
+        }
         match self.pressed {
+            Hit::Slide(k) => {
+                self.drag = Some(Drag::Slide(k));
+                self.ui_slide(k, x);
+            }
+            Hit::Edit(k) => {
+                self.ui_focus(k);
+                self.ui_place(k, x, shift);
+                self.drag = Some(Drag::Edit(k));
+            }
             Hit::Edge(id) => {
                 if let Some(p) = self.pages.iter().find(|p| p.id == id) {
                     self.drag = Some(Drag::Edge(id, p.rect.x));
@@ -1982,6 +2134,14 @@ impl State {
                 }
             }
             Hit::Dock(id) => self.open_rename(id),
+            Hit::Edge(id) => self.fit_page(id, true),
+            Hit::Edit(k) => {
+                self.ui_focus(k);
+                self.ui_place(k, x, false);
+                if let Some(f) = self.ui.fields.get_mut(&k) {
+                    f.select_word(f.caret);
+                }
+            }
             h => {
                 // A double-click elsewhere acts as a second click.
                 self.pressed = h;
@@ -1998,6 +2158,15 @@ impl State {
             }
             Some(Drag::Slider(k)) => {
                 self.slider(k, x);
+                return;
+            }
+            Some(Drag::Slide(k)) => {
+                self.ui_slide(k, x);
+                return;
+            }
+            Some(Drag::Edit(k)) => {
+                self.pointer = (x, _y);
+                self.ui_place(k, x, true);
                 return;
             }
             Some(Drag::Tab(_)) => return,
@@ -2029,15 +2198,7 @@ impl State {
     }
 
     fn pop_field_index_at(&self, x: f32) -> usize {
-        let Some((r, _)) = self.hits.iter().find(|(_, h)| *h == Hit::PopField) else { return 0 };
-        let text = self.pop_field.text();
-        let l = self.g.layout(&text, crate::gfx::Font::Ui, 14.0, 100_000.0, r.h);
-        let (mut trailing, mut inside) = (BOOL(0), BOOL(0));
-        let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
-        unsafe {
-            let _ = l.HitTestPoint(x - r.x + self.pop_field.scroll, r.h / 2.0, &mut trailing, &mut inside, &mut m);
-        }
-        self.pop_field.char_at_utf16(m.textPosition + if trailing.as_bool() { m.length } else { 0 })
+        self.hits.iter().find(|(_, h)| *h == Hit::PopField).map_or(0, |(r, _)| index_at(&self.g, &self.pop_field, *r, 14.0, x))
     }
 
     /// Where a dragged tab would go: before the tab whose middle is right of x (0: the end).
@@ -2053,16 +2214,7 @@ impl State {
         let Some((r, _)) = self.hits.iter().find(|(_, h)| *h == want) else { return 0 };
         let field = if find { self.find.as_ref().map(|f| &f.field) } else { Some(&self.field) };
         let Some(field) = field else { return 0 };
-        let text = field.text();
-        let size = if find { 13.0 } else { 22.0 };
-        let l = self.g.layout(&text, crate::gfx::Font::Ui, size, 100_000.0, r.h);
-        let mut trailing = BOOL(0);
-        let mut inside = BOOL(0);
-        let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
-        unsafe {
-            let _ = l.HitTestPoint(x - r.x + field.scroll, r.h / 2.0, &mut trailing, &mut inside, &mut m);
-        }
-        field.char_at_utf16(m.textPosition + if trailing.as_bool() { m.length } else { 0 })
+        index_at(&self.g, field, *r, if find { 13.0 } else { 22.0 }, x)
     }
 
     fn release(&mut self, x: f32, y: f32, middle: bool) {
@@ -2082,7 +2234,7 @@ impl State {
         }
         if middle {
             match h {
-                Hit::Dock(id) | Hit::Grip(id) => self.core.page(id, 3),
+                Hit::Dock(id) | Hit::Grip(id) | Hit::GripSite(id) => self.core.page(id, 3),
                 _ => {}
             }
             return;
@@ -2103,8 +2255,8 @@ impl State {
                 if self.pop == Some(Pop::Memory) { self.close_pop() } else { self.open_pop(Pop::Memory) }
             }
             Hit::Search => self.core.panel_open(false),
-            Hit::Downloads => self.out.push_back(Out::BrowserPage(1)),
-            Hit::Extensions => self.out.push_back(Out::BrowserPage(2)),
+            Hit::Downloads => self.open_downloads(),
+            Hit::Extensions => self.open_extensions(),
             Hit::Dock(id) if ctrl || key_down(VK_SHIFT) => self.pick(id, key_down(VK_SHIFT)),
             Hit::PickDo(what) => self.pick_do(what),
             Hit::PickDone => self.picked.clear(),
@@ -2134,6 +2286,15 @@ impl State {
             Hit::GripClose(id) => self.core.page(id, 3),
             Hit::GripSleep(id) => self.core.sleep(id),
             Hit::GripPin(id) => self.core.page_do(id, 0),
+            Hit::GripSite(id) => self.open_site(id),
+            Hit::GripBoosts(id) => {
+                if let Some(p) = self.pages.iter().find(|p| p.id == id).cloned() {
+                    let items = self.boost_items(&p);
+                    if let Some((r, _)) = self.hits.iter().find(|(_, x)| *x == h).copied() {
+                        self.popup_under(items, r);
+                    }
+                }
+            }
             Hit::GripWidth(id) => {
                 let w = self.pages.iter().find(|p| p.id == id).map_or(0, |p| p.width);
                 self.core.page_width(id, if w >= 3 { 0 } else { w + 1 });
@@ -2210,6 +2371,8 @@ impl State {
                     self.edit_theme(|t| {
                         t.source = 4;
                         t.image = tsubasa_core::model::BUILTIN_SKY.to_string();
+                        t.dither = 2;
+                        t.two_tone = false;
                     });
                 } else if v == 4 {
                     self.choose_image();
@@ -2288,6 +2451,7 @@ impl State {
                     self.open_theme(s);
                 }
             }
+            Hit::Act(k) => self.ui_click(k),
             Hit::Prompt(tab, answer) => {
                 self.prompts.remove(&tab);
                 self.out.push_back(Out::Permission(tab, answer));
@@ -2313,6 +2477,10 @@ impl State {
     }
 
     fn wheel(&mut self, dy: f32, dx: f32) {
+        let (x, y) = self.pointer;
+        if self.ui_wheel(x, y, dy) || self.sheet.is_some() || self.ui.ask.is_some() {
+            return;
+        }
         if self.panel.open {
             let n = self.rows.len() as u32;
             if n > 0 && dy != 0.0 {
@@ -2347,6 +2515,26 @@ impl State {
     /// Ctrl+Tab stays ⌃⇥ (the switcher) and Alt+1–9 is ⌃1–9 (spaces).
     fn key_with(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, _from_page: bool) -> bool {
         let v = VIRTUAL_KEY(vk);
+        if self.ui.ask.is_some() {
+            match v {
+                VK_ESCAPE => self.answer(false),
+                VK_RETURN => self.answer(true),
+                _ => {}
+            }
+            return true;
+        }
+        if self.ui.field.is_some() && !alt && self.ui_key(v, ctrl, shift) {
+            return true;
+        }
+        if self.boosts.editor.is_some() {
+            if v == VK_ESCAPE {
+                self.editor_close();
+            }
+            return !alt;
+        }
+        if self.sheet.is_some() && self.sheet_key(v, ctrl, alt) {
+            return true;
+        }
         if let Some(sw) = &mut self.switcher {
             let n = sw.ids.len().max(1);
             match v {
@@ -2596,7 +2784,9 @@ impl State {
                 return;
             }
         }
-        if self.panel.open && self.focus == Focus::Panel {
+        if self.ui.field.is_some() {
+            self.ui_char(s);
+        } else if self.panel.open && self.focus == Focus::Panel {
             if let Edit::Changed = self.field.insert(s) {
                 self.core.panel_set_query(&self.field.text());
             }
@@ -2647,92 +2837,23 @@ impl State {
             let _ = ImmReleaseContext(self.hwnd, himc);
         }
     }
+}
 
-    fn folder_menu(&mut self, id: u64, sx: i32, sy: i32) {
-        let collapsed = self.folds.iter().find(|f| f.id == id).is_some_and(|f| f.collapsed);
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            for (cmd, text) in [(1usize, "Rename\u{2026}"), (2, if collapsed { "Expand" } else { "Collapse" })] {
-                let w = sys::wide(text);
-                let _ = AppendMenuW(menu, MF_STRING, cmd, PCWSTR(w.as_ptr()));
-            }
-            let colours = self.core.folder_colours(id);
-            if let Ok(sub) = CreatePopupMenu() {
-                for (i, (name, _, _, current)) in colours.iter().enumerate() {
-                    let w = sys::wide(name);
-                    let _ = AppendMenuW(sub, if *current { MF_STRING | MF_CHECKED } else { MF_STRING }, 10 + i, PCWSTR(w.as_ptr()));
-                }
-                let w = sys::wide("Colour");
-                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr()));
-            }
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, Some(0), self.hwnd, None).0;
-            let _ = DestroyMenu(menu);
-            match cmd {
-                1 => self.open_folder(id),
-                2 => self.core.toggle_folder(id),
-                c if c >= 10 => {
-                    if let Some((_, hue, ..)) = colours.get(c as usize - 10) {
-                        self.core.folder_set_hue(id, *hue);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+/// How far a field's text is scrolled to keep its caret in `w`.
+pub fn field_scroll(g: &Gfx, f: &Field, w: f32, size: f32) -> f32 {
+    let before: String = f.chars[..f.caret.min(f.chars.len())].iter().collect();
+    (g.text_w(&before, crate::gfx::Font::Ui, size) - (w - 4.0)).max(0.0)
+}
 
-    fn context_menu(&mut self, id: u64, sx: i32, sy: i32) {
-        let Some(p) = self.core.pages(true).into_iter().find(|p| p.id == id) else { return };
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            let add = |m: HMENU, id: usize, text: &str| {
-                let w = sys::wide(text);
-                let _ = AppendMenuW(m, MF_STRING, id, PCWSTR(w.as_ptr()));
-            };
-            add(menu, 1, if p.has(PAGE_PINNED) { "Unpin" } else { "Pin" });
-            if !p.has(PAGE_ASLEEP) && !p.has(PAGE_FOCUSED) {
-                add(menu, 2, "Sleep");
-            }
-            add(menu, 3, "Reload");
-            add(menu, 9, "Rename page\u{2026}");
-            add(menu, 4, if p.folder != 0 { "Out of folder" } else { "Into a new folder" });
-            if p.folder != 0 {
-                add(menu, 8, "Rename folder\u{2026}");
-            }
-            if let Ok(sub) = CreatePopupMenu() {
-                for (i, s) in self.spaces.iter().enumerate() {
-                    if !s.current {
-                        add(sub, 100 + i, &s.name);
-                    }
-                }
-                let w = sys::wide("Move to");
-                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr()));
-            }
-            add(menu, 5, "Copy link");
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            add(menu, 6, "Archive");
-            add(menu, 7, "Close");
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, Some(0), self.hwnd, None).0 as usize;
-            let _ = DestroyMenu(menu);
-            match cmd {
-                1 => self.core.page_do(id, 0),
-                2 => self.core.sleep(id),
-                3 => self.core.page(id, 2),
-                4 => self.core.page_do(id, if p.folder != 0 { 2 } else { 1 }),
-                5 => {
-                    let link = self.core.clean_link(Some(&p.url));
-                    if sys::set_clipboard_text(self.hwnd, &link) {
-                        self.toast("Link copied");
-                    }
-                }
-                6 => self.core.page_do(id, 3),
-                8 => self.open_folder(p.folder),
-                9 => self.open_rename(id),
-                7 => self.core.page(id, 3),
-                c if c >= 100 => self.core.page_move(id, (c - 100) as u32),
-                _ => {}
-            }
-        }
+/// The char of a field, drawn in `r`, under x.
+pub fn index_at(g: &Gfx, f: &Field, r: R, size: f32, x: f32) -> usize {
+    let l = g.layout(&f.text(), crate::gfx::Font::Ui, size, 100_000.0, r.h);
+    let (mut trailing, mut inside) = (BOOL(0), BOOL(0));
+    let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+    unsafe {
+        let _ = l.HitTestPoint(x - r.x + field_scroll(g, f, r.w, size), r.h / 2.0, &mut trailing, &mut inside, &mut m);
     }
+    f.char_at_utf16(m.textPosition + if trailing.as_bool() { m.length } else { 0 })
 }
 
 /// A virtual key as the core takes it: (key, text).
@@ -2826,32 +2947,14 @@ fn mouse(win: &Win, from: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESUL
             unsafe {
                 let _ = ClientToScreen(win.hwnd, &mut sp);
             }
-            let h = win.st.try_borrow().ok().map(|st| st.hit_at(x, y)).unwrap_or(Hit::None);
-            match h {
-                Hit::Dock(id) | Hit::Grip(id) | Hit::PinBack(id) => {
-                    win.with(|st| {
-                        if st.picked.len() > 1 && st.picked.contains(&id) {
-                            st.pages_menu(sp.x, sp.y)
-                        } else {
-                            st.context_menu(id, sp.x, sp.y)
-                        }
-                    });
-                }
-                Hit::Fold(id) | Hit::DockFold(id) => {
-                    win.with(|st| st.folder_menu(id, sp.x, sp.y));
-                }
-                Hit::Space | Hit::PopSpace(_) | Hit::PopEditSpace(_) => {
-                    win.with(|st| {
-                        let i = if let Hit::PopSpace(i) | Hit::PopEditSpace(i) = h { i } else { st.current_space() };
-                        st.open_theme(i);
-                    });
-                }
-                _ => {}
-            }
+            win.with(|st| st.right_click(x, y, sp.x, sp.y));
         }
         WM_MOUSEWHEEL => {
             let d = (w.0 >> 16) as i16 as f32 / 120.0;
-            win.with(|st| st.wheel(d, 0.0));
+            win.with(|st| {
+                st.pointer = (x, y);
+                st.wheel(d, 0.0)
+            });
         }
         WM_MOUSEHWHEEL => {
             let d = (w.0 >> 16) as i16 as f32 / 120.0;
@@ -2921,6 +3024,22 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     match msg {
         WM_FLUSH => {
             win.flush();
+            return LRESULT(0);
+        }
+        WM_MENU => {
+            win.show_menu();
+            return LRESULT(0);
+        }
+        WM_AGENT => {
+            win.with(|st| st.agents_asked());
+            return LRESULT(0);
+        }
+        crate::notify::WM_NOTICE => {
+            win.with(|st| st.notice_said(l));
+            return LRESULT(0);
+        }
+        WM_HOTKEY if w.0 as i32 == HOTKEY => {
+            win.with(|st| st.anywhere());
             return LRESULT(0);
         }
         crate::probe::WM_PROBE => {
@@ -3055,6 +3174,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         st.core.save();
                     }
                 });
+            } else if w.0 == TIMER_LATER {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_LATER);
+                }
+                win.with(|st| st.run_later());
             } else if w.0 == TIMER_HOVER {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), TIMER_HOVER);
@@ -3100,7 +3224,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_SYSCHAR => return LRESULT(0),
         WM_IME_STARTCOMPOSITION => {
             if let Ok(st) = win.st.try_borrow() {
-                if let Some((r, _)) = st.hits.iter().find(|(_, h)| matches!(h, Hit::PanelField | Hit::FindField | Hit::PopField)) {
+                if let Some((r, _)) = st.hits.iter().find(|(_, h)| matches!(h, Hit::PanelField | Hit::FindField | Hit::PopField | Hit::Edit(_))) {
                     st.place_ime(r.x, r.y, r.h);
                 }
             }
@@ -3128,6 +3252,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             win.with(|st| {
                 st.core.save();
                 st.saved_frozen = true;
+                st.notice_gone();
                 st.out.push_back(Out::Closed);
             });
             return LRESULT(0);

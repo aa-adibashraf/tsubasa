@@ -9,14 +9,28 @@
 #![cfg(windows)]
 
 pub mod abi;
+pub mod aboutyou;
+pub mod agents;
+pub mod boosts;
+pub mod cards;
+pub mod chat;
 pub mod core;
 pub mod draw;
+pub mod extras;
 pub mod field;
 pub mod gfx;
 pub mod host;
+pub mod menus;
+pub mod notify;
+pub mod pipe;
+pub mod prefs;
 pub mod probe;
+pub mod settings;
+pub mod setup;
 pub mod sys;
 pub mod titles;
+pub mod ui;
+pub mod watches;
 pub mod win;
 
 pub use host::Host;

@@ -484,6 +484,46 @@ impl Core {
     /// Whether the page should be measured for its site's width; `page_fit` answers.
     pub fn page_fit_wanted(&self, id: u64) -> bool { tsubasa_core_page_fit_wanted(self.0, id) != 0 }
     pub fn page_fit(&self, id: u64, points: f32) { tsubasa_core_page_fit(self.0, id, points) }
+    // --- Links that open in a space (Settings > Spaces) ---
+    /// Each rule's site and its space (u32::MAX: its space is gone).
+    pub fn link_rules(&self) -> Vec<(String, u32)> {
+        let mut out: Vec<TsubasaLinkRule> = (0..256).map(|_| TsubasaLinkRule { pattern: std::ptr::null(), space: 0 }).collect();
+        let n = unsafe { tsubasa_core_link_rules(self.0, out.as_mut_ptr(), out.len() as u32) } as usize;
+        out[..n].iter().map(|r| (s(r.pattern), r.space)).collect()
+    }
+    pub fn link_rule_add(&self, text: &str, space: u32) -> bool {
+        let t = c(text);
+        tsubasa_core_link_rule_add(self.0, t.as_ptr(), space) != u32::MAX
+    }
+    pub fn link_rule_remove(&self, i: u32) { tsubasa_core_link_rule_remove(self.0, i) }
+    pub fn link_rule_space(&self, i: u32, space: u32) { tsubasa_core_link_rule_space(self.0, i, space) }
+    /// The rule a page's site would have ("figma.com"); empty: none.
+    pub fn link_rule_site(&self, url: &str) -> String {
+        let u = c(url);
+        s(tsubasa_core_link_rule_site(self.0, u.as_ptr()))
+    }
+    /// A page one place left (-1) or right (1).
+    pub fn page_shift(&self, id: u64, by: i32) -> bool { tsubasa_core_page_shift(self.0, id, by) != 0 }
+    pub fn tab_devtools(&self, id: u64, width: f32) { tsubasa_core_tab_devtools(self.0, id, width) }
+    pub fn shield_site(&self, url: &str, on: bool) {
+        let u = c(url);
+        tsubasa_core_shield_site(self.0, u.as_ptr(), u32::from(on));
+    }
+    pub fn shield_off_sites(&self) -> String { s(tsubasa_core_shield_off_sites(self.0)) }
+    /// Arc's sidebar, as its file has it: (spaces, pages, pinned pages) brought in.
+    pub fn import_arc(&self, json: &str) -> (u32, u32, u32) {
+        let j = c(json);
+        let (mut pages, mut pins) = (0, 0);
+        let spaces = unsafe { tsubasa_core_import_arc(self.0, j.as_ptr(), &mut pages, &mut pins) };
+        (spaces, pages, pins)
+    }
+
+    // --- Agents ---
+    pub fn agent_space(&self) -> u32 { tsubasa_core_agent_space(self.0) }
+    pub fn next_tab_in(&self, space: u32) { tsubasa_core_next_tab_in(self.0, space) }
+    pub fn page_in_agent_space(&self, id: u64) -> bool { tsubasa_core_page_in_agent_space(self.0, id) != 0 }
+    pub fn tab_follow_opener(&self, id: u64, opener: u64) -> bool { tsubasa_core_tab_follow_opener(self.0, id, opener) != 0 }
+
     pub fn panel_leave_site(&self) -> bool { tsubasa_core_panel_leave_site(self.0) != 0 }
     pub fn sleep_idle(&self) -> u32 { tsubasa_core_sleep_idle(self.0) }
     pub fn sleep_space(&self, space: u32) -> u32 { tsubasa_core_sleep_space(self.0, space) }

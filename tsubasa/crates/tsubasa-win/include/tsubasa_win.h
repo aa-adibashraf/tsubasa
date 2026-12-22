@@ -149,6 +149,24 @@ void tsubasa_win_page_overscrolled(TsubasaWin*, float dx);
 // A web link from another app (Tsubasa as the default browser): opens in the mini window.
 void tsubasa_win_open_external(TsubasaWin*, const char* url);
 
+// What the browser can do beyond the delegate, by name (src/extras.rs lists them): `can` is a
+// comma-separated list ("script,site,zoom"), `ask` takes a question (what, which tab or 0, JSON).
+// Answers and news go back through tsubasa_win_answer, pictures through tsubasa_win_image. What
+// isn't in `can` isn't shown, so an older browser works with a newer DLL. `size`: sizeof this.
+typedef struct TsubasaWinExtras {
+  uint32_t size;
+  void* ctx;
+  const char* can;
+  void (*ask)(void* ctx, const char* what, uint64_t tab, const char* json);
+} TsubasaWinExtras;
+void tsubasa_win_set_extras(TsubasaWin*, const TsubasaWinExtras*);
+void tsubasa_win_answer(TsubasaWin*, const char* what, uint64_t tab, const char* json);
+void tsubasa_win_image(TsubasaWin*, const char* what, const char* key, const uint8_t* bgra, uint32_t w, uint32_t h);
+// The script a page at `url` gets as it commits (the person's boosts), for Tsubasa's own isolated
+// world; NULL: none. Free it with tsubasa_win_free_text.
+char* tsubasa_win_page_script(TsubasaWin*, const char* url);
+void tsubasa_win_free_text(char*);
+
 #ifdef __cplusplus
 }
 #endif

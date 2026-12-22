@@ -333,6 +333,57 @@ impl Gfx {
         }
     }
 
+    /// Text laid out over as many lines as `w` makes it, from its top.
+    pub fn wrapped(&self, text: &str, font: Font, size: f32, w: f32) -> Option<IDWriteTextLayout> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let l = self.dwrite.CreateTextLayout(&wide, &self.format(font, size), w.max(1.0), 100_000.0).ok()?;
+            let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = l.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_NONE, delimiter: 0, delimiterCount: 0 }, None);
+            Some(l)
+        }
+    }
+
+    /// How tall a paragraph is at width `w`.
+    pub fn wrap_h(&self, text: &str, w: f32, font: Font, size: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if let Some(l) = self.wrapped(text, font, size, w) {
+            unsafe {
+                let _ = l.GetMetrics(&mut m);
+            }
+        }
+        m.height.ceil()
+    }
+
+    /// Part of a circle, clockwise from the top: `part` 0-1 of it.
+    pub fn arc(&self, x: f32, y: f32, rad: f32, part: f32, c: C, width: f32) {
+        let part = part.clamp(0.0, 0.9999);
+        if part <= 0.0 {
+            return;
+        }
+        let a = part * std::f32::consts::TAU;
+        unsafe {
+            let Ok(path) = self.d2d_factory.CreatePathGeometry() else { return };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(Vector2 { X: x, Y: y - rad }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 { X: x + rad * a.sin(), Y: y - rad * a.cos() },
+                size: D2D_SIZE_F { width: rad, height: rad },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: if part > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sink.Close();
+            self.ctx.DrawGeometry(&path, self.brush(c), width, None);
+        }
+    }
+
     /// An icon from Segoe Fluent Icons, centred in `r`.
     pub fn icon(&self, glyph: char, r: R, size: f32, c: C) {
         let mut buf = [0u8; 4];

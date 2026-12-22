@@ -49,8 +49,12 @@ impl Field {
         true
     }
 
-    pub fn insert(&mut self, text: &str) -> Edit {
-        let clean: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
+    pub fn insert(&mut self, text: &str) -> Edit { self.put(text.chars().filter(|c| !c.is_control()).collect()) }
+
+    /// The same for a field of several lines: line breaks and tabs stay.
+    pub fn insert_lines(&mut self, text: &str) -> Edit { self.put(text.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()) }
+
+    fn put(&mut self, clean: Vec<char>) -> Edit {
         if clean.is_empty() {
             return Edit::None;
         }

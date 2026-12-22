@@ -17,7 +17,6 @@ const I_MAX: char = '\u{E922}';
 const I_RESTORE: char = '\u{E923}';
 const I_WIN_CLOSE: char = '\u{E8BB}';
 const I_SEARCH: char = '\u{E721}';
-const I_SETTINGS: char = '\u{E713}';
 const I_PIN: char = '\u{E718}';
 const I_UNPIN: char = '\u{E77A}';
 const I_SLEEP: char = '\u{E708}';
@@ -58,7 +57,7 @@ pub const SPACE_ICONS: [char; 48] = [
     '\u{E7FC}', '\u{EA86}', '\u{E81E}', '\u{E756}',
 ];
 
-fn space_icon(i: u32) -> char { SPACE_ICONS[i as usize % SPACE_ICONS.len()] }
+pub fn space_icon(i: u32) -> char { SPACE_ICONS[i as usize % SPACE_ICONS.len()] }
 
 /// macOS key symbols as Windows names ("⌘ ⌥ S" → ["Ctrl", "Alt", "S"]).
 pub fn win_keys(keys: &str) -> Vec<String> {
@@ -163,7 +162,7 @@ fn slider(st: &mut State, x: f32, y: f32, w: f32, label: &str, v: f32, kind: u32
 
 /// Glass: the blurred wallpaper under a dark tint (over the wallpaper), or a darker tint alone
 /// over pages (what's under them isn't Tsubasa's to blur).
-fn glass(st: &State, r: R, radius: f32, over_pages: bool, strength: f32) {
+pub fn glass(st: &State, r: R, radius: f32, over_pages: bool, strength: f32) {
     let g = &st.g;
     if !over_pages {
         if let (Some(b), Some(geom)) = (&st.wall_blur, g.round_geometry(r, radius)) {
@@ -188,7 +187,7 @@ fn button_fill(st: &State, r: R, h: Hit, radius: f32) {
     }
 }
 
-fn fav_tile(st: &State, r: R, letter: &str, rgb: Rgb, favicon: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>, alpha: f32) {
+pub fn fav_tile(st: &State, r: R, letter: &str, rgb: Rgb, favicon: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>, alpha: f32) {
     let g = &st.g;
     if let Some(b) = favicon {
         g.round(r, r.w * 0.24, C::white(0.92 * alpha));
@@ -200,7 +199,7 @@ fn fav_tile(st: &State, r: R, letter: &str, rgb: Rgb, favicon: Option<&windows::
     g.text(letter, r, Font::Bold, r.w * 0.52, C::white(alpha), Align::Center);
 }
 
-fn keycaps(st: &State, keys: &[String], right: f32, cy: f32, h: f32, alpha: f32) -> f32 {
+pub fn keycaps(st: &State, keys: &[String], right: f32, cy: f32, h: f32, alpha: f32) -> f32 {
     let g = &st.g;
     let mut x = right;
     for k in keys.iter().rev() {
@@ -286,7 +285,7 @@ fn shadow(st: &State, r: R, rad: f32) {
 pub fn front(st: &mut State) {
     let look = st.look;
     let rad = look.radius;
-    st.modal = st.panel.open || st.pop.is_some() || st.switcher.is_some() || st.overview;
+    st.modal = st.panel.open || st.pop.is_some() || st.switcher.is_some() || st.overview || st.sheet.is_some() || st.ui.ask.is_some() || st.boosts.editor.is_some();
     let full = R::new(0.0, 0.0, st.w, st.h);
     if st.fullscreen.is_some() {
         st.modal = false;
@@ -382,6 +381,10 @@ pub fn front(st: &mut State) {
         if let (Some(prompt), Some(r)) = (st.prompts.get(&p.id).cloned(), st.page_frame(p)) {
             permission_card(st, p.id, &prompt, r);
         }
+        if let Some(r) = st.page_frame(p) {
+            crate::agents::pointer(st, p.id, r);
+            crate::agents::page_card(st, p.id, r);
+        }
     }
 
     // Peek and the mini window.
@@ -394,14 +397,7 @@ pub fn front(st: &mut State) {
     }
 
     bar(st);
-
-    if let Some((text, _)) = st.toast.clone() {
-        let w = st.g.text_w(&text, Font::Semi, 13.0) + 32.0;
-        let y = if look.bar_top != 0 { look.band + 16.0 } else { st.h - look.band - 52.0 };
-        let r = R::new((st.w - w) / 2.0, y, w, 34.0);
-        st.g.round(r, 17.0, C(0.08, 0.08, 0.09, 0.92));
-        st.g.text(&text, r, Font::Semi, 13.0, C::WHITE, Align::Center);
-    }
+    crate::cards::hover_link(st);
 
     if st.overview {
         overview(st);
@@ -415,6 +411,17 @@ pub fn front(st: &mut State) {
     if st.panel.open {
         panel(st);
     }
+    crate::settings::draw(st);
+    crate::boosts::draw_editor(st);
+    crate::ui::ask_card(st);
+    if let Some((text, _)) = st.toast.clone() {
+        let w = st.g.text_w(&text, Font::Semi, 13.0) + 32.0;
+        let y = if look.bar_top != 0 { look.band + 16.0 } else { st.h - look.band - 52.0 };
+        let r = R::new((st.w - w) / 2.0, y, w, 34.0);
+        st.g.round(r, 17.0, C(0.08, 0.08, 0.09, 0.92));
+        st.g.text(&text, r, Font::Semi, 13.0, C::WHITE, Align::Center);
+    }
+    crate::cards::tooltip(st);
     let _ = full;
 }
 
@@ -536,7 +543,20 @@ fn grip(st: &mut State, p: &Page, r: R) {
     hit(st, wr, Hit::GripWidth(id));
     button_fill(st, wr, Hit::GripWidth(id), 12.0);
     st.g.text(&wl, wr, Font::Semi, 12.0, C::white(0.9 * a), Align::Center);
+    // The person's boosts on this page: a wand (red when one no longer works).
+    if let Some((_, broken, peeking)) = st.boosts.on_tab(id) {
+        rx -= b;
+        let br = R::new(rx, cy + 2.0, b, oh - 4.0);
+        hit(st, br, Hit::GripBoosts(id));
+        button_fill(st, br, Hit::GripBoosts(id), 12.0);
+        let ink = if broken { C(1.0, 0.42, 0.38, a) } else { C::white(if peeking { 0.4 } else { 0.9 } * a) };
+        st.g.icon('\u{E790}', br, 12.0, ink);
+    }
     let tr = R::new(x, cy, (rx - x - 6.0).max(0.0), oh);
+    // The site's name opens its card.
+    let sr = R::new(tr.x - 6.0, cy + 2.0, tr.w + 6.0, oh - 4.0);
+    hit(st, sr, Hit::GripSite(id));
+    button_fill(st, sr, Hit::GripSite(id), 12.0);
     let label = if p.title.is_empty() { p.domain.clone() } else { p.title.clone() };
     let dw = st.g.text_w(&p.domain, Font::Semi, 12.0);
     if !p.domain.is_empty() && dw + 40.0 < tr.w {
@@ -576,7 +596,7 @@ fn find_bar(st: &mut State, gr: R, a: f32) {
 }
 
 /// A text field's text, selection and caret in `r`.
-fn draw_field(st: &mut State, f: &Field_, r: R, size: f32, placeholder: &str, focused: bool, h: Hit) {
+pub fn draw_field(st: &mut State, f: &Field_, r: R, size: f32, placeholder: &str, focused: bool, h: Hit) {
     hit(st, r, h);
     let g = &st.g;
     g.clip(r);
@@ -595,13 +615,7 @@ fn draw_field(st: &mut State, f: &Field_, r: R, size: f32, placeholder: &str, fo
     };
     let caret_x = pos(f.caret);
     // Keep the caret in view.
-    let mut scroll = f.scroll;
-    if caret_x - scroll > r.w - 4.0 {
-        scroll = caret_x - r.w + 4.0;
-    }
-    if caret_x - scroll < 0.0 {
-        scroll = caret_x;
-    }
+    let scroll = crate::win::field_scroll(g, f, r.w, size);
     let x0 = r.x - scroll;
     if f.has_selection() {
         let (a, b) = f.selection();
@@ -619,7 +633,6 @@ fn draw_field(st: &mut State, f: &Field_, r: R, size: f32, placeholder: &str, fo
     if focused {
         st.place_ime(x0 + caret_x, r.cy() - size * 0.62, size * 1.24);
     }
-    let _ = scroll;
 }
 
 type Field_ = crate::field::Field;
@@ -726,28 +739,60 @@ fn bar(st: &mut State) {
     let caps_h = (17.0 * ui).round();
     let search_w = it + st.g.text_w("Search", Font::Medium, 12.0 * ui) + 8.0 + keys_w_h(st, &search_keys, caps_h) + 6.0;
     let mem_w = if mem_label.is_empty() { 0.0 } else { it + st.g.text_w(&mem_label, Font::Medium, 11.5 * ui) + 10.0 };
-    let mut widths = vec![(it, Hit::Extensions), (it, Hit::Downloads)];
-    if mem_w > 0.0 {
-        widths.push((mem_w, Hit::Memory));
-    }
-    widths.push((search_w, Hit::Search));
-    widths.push((it, Hit::Settings));
-    let right_w = 2.0 + widths.iter().map(|(w, _)| w + 2.0).sum::<f32>();
+    let words = st.bar_shows("searchWords");
+    let pins = crate::cards::pinned(st);
+    let widths: Vec<(f32, Hit)> = [
+        ("extensions", it, Hit::Extensions),
+        ("downloads", it, Hit::Downloads),
+        ("memory", mem_w, Hit::Memory),
+        ("search", if words { search_w } else { it }, Hit::Search),
+        ("layout", it, Hit::Settings),
+    ]
+    .into_iter()
+    .filter(|(k, w, _)| *w > 0.0 && st.bar_shows(k))
+    .map(|(_, w, h)| (w, h))
+    .collect();
+    let right_w = 2.0 + pins.len() as f32 * (it + 2.0) + widths.iter().map(|(w, _)| w + 2.0).sum::<f32>();
     let rg = R::new(st.w - 3.0 * bw - 8.0 - right_w, gy, right_w, gh);
-    glass(st, rg, gr, false, 0.0);
+    if right_w > 4.0 {
+        glass(st, rg, gr, false, 0.0);
+    }
     let mut x = rg.x + 2.0;
+    for e in &pins {
+        let id = e["id"].as_str().unwrap_or("").to_string();
+        let r = R::new(x, iy, it, it);
+        let name = format!("pin/{id}");
+        let h = crate::ui::act(st, r, &name, move |st| st.extension(&id, 0));
+        item_fill(st, r, h);
+        let s = (16.0 * ui).round();
+        crate::cards::extension_icon(st, e, R::new(r.cx() - s / 2.0, r.cy() - s / 2.0, s, s));
+        crate::ui::tip(st, h, e["name"].as_str().unwrap_or(""));
+        x += it + 2.0;
+    }
     for (w, h) in widths {
         let r = R::new(x, iy, w, it);
         hit(st, r, h);
         item_fill(st, r, h);
         match h {
             Hit::Extensions => st.g.icon(I_EXTENSIONS, r, 13.0 * ui, ink),
-            Hit::Downloads => st.g.icon(I_DOWNLOAD, r, 13.0 * ui, ink),
+            Hit::Downloads => {
+                // While something comes down, a ring round the arrow fills with it.
+                let going: Vec<f32> = st.ex.downloads.iter().filter(|d| d["state"] == 0).map(|d| d["progress"].as_f64().unwrap_or(0.0).max(0.0) as f32).collect();
+                if going.is_empty() {
+                    st.g.icon(I_DOWNLOAD, r, 13.0 * ui, ink);
+                } else {
+                    let part = st.ease(crate::ui::key("downloads/ring"), going.iter().sum::<f32>() / going.len() as f32, 6.0);
+                    st.g.arc(r.cx(), r.cy(), 9.5 * ui, 1.0, C::white(0.16), 2.0);
+                    st.g.arc(r.cx(), r.cy(), 9.5 * ui, part.max(0.03), C::rgb(look.accent, 1.0), 2.0);
+                    st.g.icon(I_DOWNLOAD, r, 8.5 * ui, ink);
+                }
+            }
             Hit::Settings => st.g.icon(I_LAYOUT, r, 13.0 * ui, ink),
             Hit::Memory => {
                 st.g.icon(I_MEMORY, R::new(r.x + (8.0 * ui).round(), r.y, (16.0 * ui).round(), r.h), 12.0 * ui, ink);
                 st.g.text(&mem_label, R::new(r.x + it, r.y, r.w - it, r.h), Font::Medium, 11.5 * ui, ink, Align::Left);
             }
+            _ if !words => st.g.icon(I_SEARCH, r, 12.0 * ui, ink),
             _ => {
                 st.g.icon(I_SEARCH, R::new(r.x + (9.0 * ui).round(), r.y, (14.0 * ui).round(), r.h), 12.0 * ui, ink);
                 let lw = st.g.text_w("Search", Font::Medium, 12.0 * ui);
@@ -785,7 +830,23 @@ fn bar(st: &mut State) {
         st.g.circle(cx, cy, d / 2.0 + 1.5, C(0.1, 0.1, 0.1, 0.9));
         st.g.circle(cx, cy, d / 2.0, C::rgb(u.swatch, 1.0));
     }
-    let lo = sg.right() + 10.0;
+    let mut lo = sg.right() + 10.0;
+    // What agents are doing, then what plays, right of the space.
+    let aw = crate::agents::pill(st, None);
+    if aw > 0.0 {
+        let r = R::new(lo - 2.0, gy, aw, gh);
+        glass(st, r, gr, false, 0.0);
+        crate::agents::pill(st, Some(r));
+        lo = r.right() + 10.0;
+    }
+    let pw = crate::cards::player(st, None, st.w < 1000.0);
+    let playing = (pw > 0.0).then(|| R::new(lo - 2.0, gy, pw, gh));
+    if let Some(r) = playing {
+        glass(st, r, gr, false, 0.0);
+        crate::cards::player(st, Some(r), st.w < 1000.0);
+        lo = r.right() + 10.0;
+    }
+    let lo = lo;
 
     // The dock: a favicon per page, the focused one with its title; folders as a label leading
     // their pages in a capsule of the folder's colour (closed: the label alone); a + at the end.
@@ -1040,6 +1101,9 @@ fn bar(st: &mut State) {
     if !st.picked.is_empty() {
         pick_bar(st, dg);
     }
+    if let Some(r) = playing {
+        crate::cards::player_card(st, r);
+    }
 }
 
 /// A glass bar over the dock while pages are picked: how many, and what to do with them all.
@@ -1083,18 +1147,23 @@ fn pick_bar(st: &mut State, dock: R) {
     st.g.icon(I_CLOSE, d, 10.0 * ui, C::white(0.5));
 }
 
-fn keys_w_h(st: &State, keys: &[String], h: f32) -> f32 {
+pub fn keys_w_h(st: &State, keys: &[String], h: f32) -> f32 {
     keys.iter().map(|k| (st.g.text_w(k, Font::Ui, 11.0) + 10.0).max(h) + 4.0).sum::<f32>() - 4.0
 }
 
 
 // --- Popovers ---
 
-fn pop_card(st: &mut State, w: f32, h: f32) -> R {
+pub fn pop_card(st: &mut State, w: f32, h: f32) -> R {
+    let y = if st.look.bar_top != 0 { st.look.band + 8.0 } else { st.h - st.look.band - 8.0 - h };
+    pop_card_at(st, st.pop_anchor, y, w, h)
+}
+
+/// The same centred on `cx`, its top at `y` (kept in the window).
+pub fn pop_card_at(st: &mut State, cx: f32, y: f32, w: f32, h: f32) -> R {
     let full = R::new(0.0, 0.0, st.w, st.h);
     hit(st, full, Hit::PopScrim);
-    let x = (st.pop_anchor - w / 2.0).clamp(10.0, st.w - w - 10.0);
-    let y = if st.look.bar_top != 0 { st.look.band + 8.0 } else { st.h - st.look.band - 8.0 - h };
+    let x = (cx - w / 2.0).clamp(10.0, (st.w - w - 10.0).max(10.0));
     let y = y.clamp(8.0, (st.h - h - 8.0).max(8.0));
     let r = R::new(x, y, w, h);
     // A soft shadow, then glass.
@@ -1148,49 +1217,10 @@ fn popover(st: &mut State) {
             st.g.icon(I_ADD, R::new(r.x + 9.0, r.y, 22.0, r.h), 12.0, C::white(0.85));
             st.g.text("New space", R::new(r.x + 40.0, r.y, r.w - 60.0, r.h), Font::Semi, 13.0, C::white(0.85), Align::Left);
         }
-        Pop::Settings => {
-            let s = st.core.settings().0;
-            let l = st.look;
-            let rows: Vec<(&str, u32, Vec<&str>, u32, Vec<u32>)> = vec![
-                ("Spacing", 0, vec!["Tight", "Compact", "Relaxed", "Airy"], l.spacing, vec![0, 1, 2, 3]),
-                ("Focus ring", 2, vec!["Glow", "Line", "Gradient", "Lift"], l.ring, vec![0, 1, 2, 3]),
-                ("Folders", 3, vec!["Spine", "Outline"], l.folders, vec![0, 1]),
-                ("Tab bar", 4, vec!["Bottom", "Top"], l.bar_top, vec![0, 1]),
-                ("Sleeping pages wake", 13, vec!["On focus", "On click"], if s.wake_on_focus != 0 { 0 } else { 1 }, vec![1, 0]),
-                ("Links from pinned pages", 7, vec!["Peek", "New page"], if s.peek_pinned != 0 { 0 } else { 1 }, vec![1, 0]),
-                ("Switcher shows", 10, vec!["All spaces", "This space"], if s.switcher_all_spaces != 0 { 0 } else { 1 }, vec![1, 0]),
-                ("Ad blocking", 14, vec!["On", "Off"], if s.shield != 0 { 0 } else { 1 }, vec![1, 0]),
-            ];
-            let c = pop_card(st, 470.0, 46.0 + rows.len() as f32 * 42.0 + 48.0);
-            st.g.text("Settings", R::new(c.x + 18.0, c.y + 10.0, 200.0, 26.0), Font::Semi, 13.5, C::WHITE, Align::Left);
-            let mut y = c.y + 44.0;
-            for (label, which, labels, cur, values) in rows {
-                st.g.text(label, R::new(c.x + 18.0, y, 170.0, 36.0), Font::Ui, 12.5, C::white(0.85), Align::Left);
-                let seg_w: f32 = labels.iter().map(|t| st.g.text_w(t, Font::Semi, 11.5) + 18.0).sum();
-                let mut sx = c.right() - 14.0 - seg_w;
-                let track = R::new(sx - 3.0, y + 5.0, seg_w + 6.0, 26.0);
-                st.g.round(track, 13.0, C::white(0.07));
-                for (i, t) in labels.iter().enumerate() {
-                    let w = st.g.text_w(t, Font::Semi, 11.5) + 18.0;
-                    let r = R::new(sx, y + 7.0, w, 22.0);
-                    let h = Hit::PopSet(which, values[i]);
-                    hit(st, r, h);
-                    if cur == i as u32 {
-                        st.g.round(r, 11.0, C::rgb(st.look.accent, 1.0));
-                    } else {
-                        button_fill(st, r, h, 11.0);
-                    }
-                    let fg = if cur == i as u32 { C::rgb(st.look.on_accent, 1.0) } else { C::white(0.8) };
-                    st.g.text(t, r, Font::Semi, 11.5, fg, Align::Center);
-                    sx += w;
-                }
-                y += 42.0;
-            }
-            let r = R::new(c.x + 8.0, y + 4.0, c.w - 16.0, 36.0);
-            pop_row(st, r, Hit::PopBrowserSettings);
-            st.g.icon(I_SETTINGS, R::new(r.x + 8.0, r.y, 22.0, r.h), 12.0, C::white(0.8));
-            st.g.text("Browser settings…", R::new(r.x + 36.0, r.y, r.w - 50.0, r.h), Font::Semi, 12.5, C::white(0.85), Align::Left);
-        }
+        Pop::Settings => crate::settings::layout_pop(st),
+        Pop::Site(tab) => crate::cards::site_card(st, tab),
+        Pop::Downloads => crate::cards::downloads(st),
+        Pop::Extensions => crate::cards::extensions(st),
         Pop::Memory => {
             let spaces = st.spaces.clone();
             let mem = if st.memory_total > 0 { st.memory_total } else { st.core.memory_mb() };

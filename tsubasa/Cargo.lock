@@ -1060,6 +1060,7 @@ dependencies = [
 name = "tsubasa-win"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "tsubasa-core",
  "webview2-com",
  "windows",

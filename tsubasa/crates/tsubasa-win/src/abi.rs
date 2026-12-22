@@ -396,3 +396,67 @@ pub extern "C" fn tsubasa_win_hook_keys(p: *mut TsubasaWin) {
 /// The column window holding a tab's page (the host may put its page into it itself).
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_win_column(p: *mut TsubasaWin, tab: u64) -> HWND { win(p).map(|w| w.column(tab)).unwrap_or_default() }
+
+/// What the browser can do beyond the delegate, by name (extras.rs): `can` is a comma-separated
+/// list ("script,site,zoom"), `ask` takes a question (what, which tab, JSON). The struct may grow:
+/// `size` says how much of it the host knows.
+#[repr(C)]
+pub struct TsubasaWinExtras {
+    pub size: u32,
+    pub ctx: *mut c_void,
+    pub can: *const c_char,
+    pub ask: Option<unsafe extern "C" fn(*mut c_void, *const c_char, u64, *const c_char)>,
+}
+
+/// # Safety
+/// `extras` holds at least its `size` bytes; `ctx` and `ask` live as long as the window.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_win_set_extras(p: *mut TsubasaWin, extras: *const TsubasaWinExtras) {
+    let (Some(w), Some(e)) = (win(p), unsafe { extras.as_ref() }) else { return };
+    if (e.size as usize) < std::mem::size_of::<TsubasaWinExtras>() {
+        return;
+    }
+    let Some(ask) = e.ask else { return };
+    let ctx = e.ctx;
+    w.set_extras(&opt(e.can).unwrap_or_default(), std::rc::Rc::new(move |what, tab, json| {
+        let (what, json) = (cs(what), cs(json));
+        unsafe { ask(ctx, what.as_ptr(), tab, json.as_ptr()) }
+    }));
+}
+
+/// An answer to a question, or news (JSON).
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_win_answer(p: *mut TsubasaWin, what: *const c_char, tab: u64, json: *const c_char) {
+    if let (Some(w), Some(what)) = (win(p), opt(what)) {
+        w.answer(&what, tab, &opt(json).unwrap_or_default());
+    }
+}
+
+/// A picture (an extension's icon, a page's snapshot): premultiplied BGRA, w x h x 4; NULL: gone.
+///
+/// # Safety
+/// `bgra` holds w x h x 4 bytes, or is NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_win_image(p: *mut TsubasaWin, what: *const c_char, key: *const c_char, bgra: *const u8, w: u32, h: u32) {
+    if let (Some(win), Some(what), Some(key)) = (win(p), opt(what), opt(key)) {
+        let px = if bgra.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(bgra, w as usize * h as usize * 4) } };
+        win.image(&what, &key, px, w, h);
+    }
+}
+
+/// The script a page at `url` gets as it commits (the person's boosts), run in Tsubasa's own world;
+/// NULL: none. Free it with tsubasa_win_free_text.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_win_page_script(p: *mut TsubasaWin, url: *const c_char) -> *mut c_char {
+    let js = win(p).and_then(|w| opt(url).and_then(|u| w.page_script(&u)));
+    js.map_or(std::ptr::null_mut(), |s| cs(&s).into_raw())
+}
+
+/// # Safety
+/// `text` came from this library, once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_win_free_text(text: *mut c_char) {
+    if !text.is_null() {
+        drop(unsafe { std::ffi::CString::from_raw(text) });
+    }
+}
