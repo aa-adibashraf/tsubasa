@@ -120,6 +120,8 @@ pub struct PanelInfo {
     pub sel: u32,
     pub show_pins: bool,
     pub query: String,
+    /// Opened from anywhere: 1 its links open in the mini window, 2 in the browser.
+    pub anywhere: u32,
 }
 
 #[derive(Clone, Default)]
@@ -371,7 +373,7 @@ impl Core {
     pub fn panel_info(&self) -> PanelInfo {
         let mut p: TsubasaPanelInfo = unsafe { std::mem::zeroed() };
         tsubasa_core_panel_info(self.0, &mut p);
-        PanelInfo { open: p.open != 0, addr: p.addr, scope: p.scope, sel: p.sel, show_pins: p.show_pins != 0, query: s(p.query) }
+        PanelInfo { open: p.open != 0, addr: p.addr, scope: p.scope, sel: p.sel, show_pins: p.show_pins != 0, query: s(p.query), anywhere: p.anywhere }
     }
     pub fn panel_rows(&self) -> Vec<Row> {
         let mut buf: Vec<TsubasaPanelRow> = Vec::with_capacity(256);
@@ -460,6 +462,28 @@ impl Core {
         let n = c(name);
         tsubasa_core_folder_rename(self.0, folder, n.as_ptr())
     }
+    /// The colours a folder can be given: (name, hue, as this space shows it, the folder's own).
+    pub fn folder_colours(&self, folder: u64) -> Vec<(String, f32, Rgb, bool)> {
+        let mut buf: Vec<TsubasaFolderColour> = Vec::with_capacity(16);
+        let n = (unsafe { tsubasa_core_folder_colours(self.0, folder, buf.as_mut_ptr(), 16) } as usize).min(16);
+        unsafe { buf.set_len(n) };
+        buf.iter().map(|x| (s(x.name), x.hue, x.rgb, x.current != 0)).collect()
+    }
+    pub fn folder_set_hue(&self, folder: u64, hue: f32) { tsubasa_core_folder_set_hue(self.0, folder, hue) }
+    /// The rest of the selected result's address after what was typed.
+    pub fn panel_completion(&self) -> Option<String> {
+        let p = tsubasa_core_panel_completion(self.0);
+        (!p.is_null()).then(|| s(p)).filter(|t| !t.is_empty())
+    }
+    pub fn panel_complete(&self) -> bool { tsubasa_core_panel_complete(self.0) != 0 }
+    pub fn panel_open_on(&self, id: u64) { tsubasa_core_panel_open_on(self.0, id) }
+    /// Ctrl+T from anywhere: links and searches open in the mini window, or the browser.
+    pub fn panel_open_anywhere(&self, browser: bool) { tsubasa_core_panel_open_anywhere(self.0, u32::from(browser)) }
+    /// Where the last choice made from anywhere went: 0 nowhere, 1 the mini window, 2 the browser.
+    pub fn panel_went(&self) -> u32 { tsubasa_core_panel_went(self.0) }
+    /// Whether the page should be measured for its site's width; `page_fit` answers.
+    pub fn page_fit_wanted(&self, id: u64) -> bool { tsubasa_core_page_fit_wanted(self.0, id) != 0 }
+    pub fn page_fit(&self, id: u64, points: f32) { tsubasa_core_page_fit(self.0, id, points) }
     pub fn panel_leave_site(&self) -> bool { tsubasa_core_panel_leave_site(self.0) != 0 }
     pub fn sleep_idle(&self) -> u32 { tsubasa_core_sleep_idle(self.0) }
     pub fn sleep_space(&self, space: u32) -> u32 { tsubasa_core_sleep_space(self.0, space) }

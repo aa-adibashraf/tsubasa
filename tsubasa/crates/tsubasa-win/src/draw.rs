@@ -1,6 +1,8 @@
 //! What the two layers show, drawn fresh each frame (immediate mode): every control registers
 //! its rectangle and what it does as it's drawn, and the pointer is hit-tested against those.
 
+use std::collections::HashMap;
+
 use crate::core::*;
 use crate::gfx::{Align, C, Font, R};
 use crate::win::{Drag, Focus, Hit, Pop, Prompt, State};
@@ -801,6 +803,29 @@ fn bar(st: &mut State) {
         Chip(u64, String, f32),
         Tab(usize, Option<(String, f32)>, bool),
     }
+    let avail = (hi - lo).max(0.0);
+    // Every tab with its title (Settings › Layout): as wide as the bar has room for, all of them
+    // giving way together; with none left, icons.
+    let mut other_max = if look.tab_titles != 0 { 150.0 * ui } else { 0.0 };
+    let named = |p: &Page| -> String {
+        let t = if !p.title.is_empty() { p.title.as_str() } else if !p.domain.is_empty() { p.domain.as_str() } else { "New page" };
+        if look.tab_titles != 0 { crate::titles::tidy(t, &p.domain) } else { t.to_string() }
+    };
+    if other_max > 0.0 {
+        let shown: Vec<f32> = pages
+            .iter()
+            .filter(|p| !p.has(PAGE_FOCUSED) && !fold_of(p.folder).is_some_and(|f| f.collapsed))
+            .map(|p| st.g.text_w(&named(p), Font::Medium, 12.0 * ui))
+            .collect();
+        let fixed = (it + 2.0) * (pages.len() as f32 + 1.0) + 170.0 * ui + folds.iter().filter(|f| pages.iter().any(|p| p.folder == f.id)).count() as f32 * 90.0 * ui;
+        let room = (avail - fixed - 12.0 * shown.len() as f32).max(0.0);
+        while other_max >= 24.0 * ui && shown.iter().map(|w| w.min(other_max)).sum::<f32>() > room {
+            other_max -= 6.0;
+        }
+        if other_max < 24.0 * ui {
+            other_max = 0.0;
+        }
+    }
     let mut slots: Vec<(f32, Slot)> = vec![];
     let mut was_pinned = false;
     let mut run = 0u64;
@@ -831,16 +856,12 @@ fn bar(st: &mut State) {
         }
         let focused = p.has(PAGE_FOCUSED);
         let away = focused && p.has(PAGE_PIN_AWAY);
-        let label = focused.then(|| {
-            let t = if !p.title.is_empty() { p.title.as_str() } else if !p.domain.is_empty() { p.domain.as_str() } else { "New page" };
-            st.g.fit(t, Font::Medium, 12.0 * ui, 150.0)
-        });
+        let label = (focused || other_max > 0.0).then(|| st.g.fit(&named(p), Font::Medium, 12.0 * ui, if focused { 150.0 } else { other_max }));
         let w = label.as_ref().map_or(it, |(_, tw)| it + if away { slash_w } else { 0.0 } + 6.0 + tw + 6.0);
         slots.push((w + 2.0, Slot::Tab(i, label, away)));
     }
     let more_w = it + 8.0;
     let plus_w = it + 2.0;
-    let avail = (hi - lo).max(0.0);
     let width = |a: usize, b: usize, more: bool| 2.0 + slots[a..b].iter().map(|s| s.0).sum::<f32>() + if more { more_w } else { 0.0 } + plus_w;
     // Too many to show: a run of them that keeps the page in front (the Mac's dock scrolls to it),
     // giving up the side farther from it first; "+N" for the rest.
@@ -885,6 +906,46 @@ fn bar(st: &mut State) {
         }
         close(st, &mut open, x);
     }
+    // The lens under the page in front's tab, gliding from the last one; tabs ease to their places.
+    {
+        let (dt, k) = (st.dt, 1.0 - (-st.dt * 22.0).exp());
+        let mut at = HashMap::new();
+        let mut to = None;
+        let mut x = dg.x + 2.0;
+        for (w, slot) in &slots[a..b] {
+            if let Slot::Tab(i, ..) = slot {
+                let p = &pages[*i];
+                let (mut px, mut pw) = st.dock_at.get(&p.id).copied().unwrap_or((x, w - 2.0));
+                px += (x - px) * k;
+                pw += (w - 2.0 - pw) * k;
+                if (px - x).abs() < 0.3 && (pw - w + 2.0).abs() < 0.3 {
+                    (px, pw) = (x, w - 2.0);
+                } else {
+                    st.drew_moving = true;
+                }
+                at.insert(p.id, (px, pw));
+                if p.has(PAGE_FOCUSED) {
+                    to = Some((p.id, px, px + pw));
+                }
+            }
+            x += w;
+        }
+        st.dock_at = at;
+        let mut lens = st.lens;
+        if lens.step(to, dt) {
+            st.drew_moving = true;
+        }
+        st.lens = lens;
+        if lens.alpha > 0.0 {
+            let base = to.map_or(lens.r - lens.l, |(_, l, r)| r - l);
+            let squash = ((lens.r - lens.l - base).max(0.0) * 0.025).min(2.5);
+            let r = R::new(lens.l, iy + squash, lens.r - lens.l, it - 2.0 * squash);
+            // Lit from above: brighter at its top, a hairline rim, a little shadow under it.
+            st.g.stroke_round(r.inset(-0.5, -0.5), ir + 0.5, C::black(0.14 * lens.alpha), 1.5);
+            st.g.round_vgrad(r, ir, &[(0.0, C::white(0.25 * lens.alpha)), (1.0, C::white(0.14 * lens.alpha))]);
+            st.g.stroke_round(r.inset(0.25, 0.25), ir - 0.25, C::white(0.22 * lens.alpha), 0.5);
+        }
+    }
     let mut x = dg.x + 2.0;
     let mut drawn = 0;
     for (sw_, slot) in &slots[a..b] {
@@ -912,13 +973,14 @@ fn bar(st: &mut State) {
                 let r = R::new(x, iy, sw_ - 2.0, it);
                 let h = Hit::Dock(p.id);
                 hit(st, r, h);
+                let (ax, aw) = st.dock_at.get(&p.id).copied().unwrap_or((r.x, r.w));
+                let r = R::new(ax, r.y, aw, r.h);
                 let focused = p.has(PAGE_FOCUSED);
                 if st.picked.contains(&p.id) {
                     st.g.round(r, ir, C::rgb(look.accent, 0.22));
                     st.g.stroke_round(r.inset(1.0, 1.0), ir - 1.0, C::rgb(look.accent, 1.0), 2.0);
-                } else if focused || st.hover == h || st.hover == Hit::PinBack(p.id) {
-                    let a = if focused { if st.hover == h { 0.16 } else { 0.13 } } else { 0.10 };
-                    st.g.round(r, ir, C::white(a));
+                } else if st.hover == h || st.hover == Hit::PinBack(p.id) {
+                    st.g.round(r, ir, C::white(if focused { 0.04 } else { 0.10 }));
                 }
                 let alpha = if p.has(PAGE_ASLEEP) { 0.5 } else { 1.0 };
                 // Pinned and away from its address: "icon /" is a button back to it.
@@ -938,7 +1000,10 @@ fn bar(st: &mut State) {
                     st.g.circle(r.x + it - 6.0, r.y + 6.0, 2.5, C::rgb(look.accent, alpha));
                 }
                 if let Some((t, tw)) = label {
-                    st.g.text(t, R::new(tx, r.y, tw + 1.0, r.h), Font::Medium, 12.0 * ui, C::white(0.9 * alpha), Align::Left);
+                    let ink = C::white(if focused { 0.9 } else { 0.72 } * alpha);
+                    st.g.clip(R::new(tx, r.y, (r.right() - tx).max(0.0), r.h));
+                    st.g.text(t, R::new(tx, r.y, tw + 1.0, r.h), Font::Medium, 12.0 * ui, ink, Align::Left);
+                    st.g.unclip();
                 }
             }
         }
@@ -1387,7 +1452,15 @@ fn panel(st: &mut State) {
     let field = st.field.clone();
     let placeholder = if st.panel.addr != 0 { "Enter an address" } else if st.site.is_some() { "Search the site" } else { "Search pages, commands, or type an address" };
     let focused = st.focus == crate::win::Focus::Panel;
-    draw_field(st, &field, R::new(fx, py + 8.0, (scope_x - fx - 14.0).max(40.0), input_h - 16.0), 22.0, placeholder, focused, Hit::PanelField);
+    let fr = R::new(fx, py + 8.0, (scope_x - fx - 14.0).max(40.0), input_h - 16.0);
+    draw_field(st, &field, fr, 22.0, placeholder, focused, Hit::PanelField);
+    // The rest of the address, dim after what's typed.
+    if let Some(rest) = st.completion.as_ref().filter(|_| !field.has_selection()) {
+        let tw = st.g.text_w(&field.text(), Font::Ui, 22.0);
+        if tw + 30.0 < fr.w {
+            st.g.text(rest, R::new(fr.x + tw + 2.0, fr.y, fr.w - tw - 2.0, fr.h), Font::Ui, 22.0, C::white(0.32), Align::Left);
+        }
+    }
     st.g.fill(R::new(px + 22.0, py + input_h - 0.5, pw - 44.0, 1.0), C::white(0.08));
 
     // Pinned sites.
@@ -1459,6 +1532,7 @@ fn panel(st: &mut State) {
     let fy = pr.bottom() - footer_h;
     st.g.fill(R::new(px + 18.0, fy, pw - 36.0, 1.0), C::white(0.06));
     let hints = if st.panel.addr != 0 { "Enter to go  ·  Ctrl+Enter in a new page  ·  Esc to close" } else { "↑↓ to move  ·  Enter to open  ·  Ctrl+Enter in a new page  ·  Tab for scopes  ·  Esc to close" };
+    let hints = if st.completion.is_some() { "Tab to complete  ·  Enter to open  ·  Ctrl+Enter in a new page  ·  Esc to close" } else { hints };
     st.g.text(hints, R::new(px + 22.0, fy, pw - 44.0, footer_h), Font::Ui, 11.5, C::white(0.38), Align::Left);
 }
 
@@ -1667,8 +1741,10 @@ fn theme_popover(st: &mut State, space: u32) {
     // The wallpaper.
     st.g.text("Wallpaper", R::new(x, y, 120.0, 20.0), Font::Semi, 12.0, C::white(0.5), Align::Left);
     y += 24.0;
-    let src = th.source.min(4) as usize;
-    segments(st, R::new(x, y, inner, 30.0), &["Gradient", "Cumulus", "Aurora", "Dusk", "Image\u{2026}"], src, |i| Hit::PopSource(i as u32));
+    let sky = th.source == 4 && th.image == tsubasa_core::model::BUILTIN_SKY;
+    let order = [0u32, 1, 2, 3, 5, 4];
+    let src = order.iter().position(|v| *v == if sky { 5 } else { th.source.min(4) }).unwrap_or(0);
+    segments(st, R::new(x, y, inner, 30.0), &["Gradient", "Cumulus", "Aurora", "Dusk", "Sky", "Image\u{2026}"], src, |i| Hit::PopSource(order[i]));
     y += 40.0;
     slider(st, x, y, inner, "Colour", th.hue[0] / 360.0, 0);
     y += 30.0;
@@ -1703,7 +1779,7 @@ fn theme_popover(st: &mut State, space: u32) {
         st.g.text("Clear\u{2026}", cr, Font::Semi, 12.0, C::white(0.9), Align::Center);
     }
     y += 40.0;
-    if th.source == 4 && !th.image.is_empty() {
+    if th.source == 4 && !th.image.is_empty() && !sky {
         let name = th.image.rsplit(['\\', '/']).next().unwrap_or("").to_string();
         st.g.text(&name, R::new(x, y + 6.0, inner - 110.0, 22.0), Font::Ui, 12.0, C::white(0.55), Align::Left);
     }

@@ -294,3 +294,22 @@ rustup (pinned 1.99.1, `default-host x86_64-pc-windows-gnu`) and WinLibs MinGW-w
 bundled SQLite's C) from winget; `scripts/win.ps1` finds both. Build output: `tsubasa/target`
 (`.cargo/config.toml`'s target dir is the Mac's SSD; the script sets `CARGO_TARGET_DIR`).
 PowerShell's execution policy blocks scripts here: `powershell -ExecutionPolicy Bypass -File …`.
+
+## Catching up with the Mac (from 2026-12-22)
+
+The public repository (`aa-adibashraf/tsubasa`, remote `tsubasa` here) is the source now. The branch
+`windows` starts at its `main` (0ffad8d, 2026-12-21) with the Windows work on top; the archived
+repository's `windows-port` stays as it was. Nothing is pushed. The Mac is on Chromium 159; the
+Windows tree is still 158 (`H:/tsubasa-chromium-158`), rebuilt only for page-host changes.
+
+New browser-facing features go through **one optional call each way**, so the DLL still runs with a
+Chromium built before them: `tsubasa_win_set_extras` (the host's `ask(tab, kind, json)`, with the
+struct's size) and `tsubasa_win_info` / `tsubasa_win_image` (its answers). A feature whose host
+doesn't answer is hidden. The WebView2 test host implements the same calls, so the interface can be
+worked on without Chromium.
+
+Order: panel (completion, commands by name), folder colours, Sky, tab titles, the gliding lens,
+the settings window, fitted widths, the site card, Duplicate Page, What's New / About, search from
+anywhere, the mini window as a window, the player, page pictures, downloads and extensions in the
+bar, developer menu, import, watches, boosts, agents and the command line. Left out: Apple
+Passwords, Touch ID passkeys, Sign in with Apple, Apple Intelligence titles, Sparkle.

@@ -68,11 +68,19 @@ pub fn clipboard_link(hwnd: HWND) -> Option<String> {
 /// Decodes an image file to straight RGBA, scaled to fill about `w` × `h` (keeping its aspect, the
 /// overflow cropped by the core). Any thread.
 pub fn decode_image(path: &str, w: u32, h: u32) -> Option<(Vec<u8>, u32, u32)> {
+    // The built-in sky (the website's; tsubasa_core's BUILTIN_SKY).
+    static SKY: &[u8] = include_bytes!("../../../branding/wallpapers/sky.jpg");
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let wpath = wide(path);
-        let decoder = factory.CreateDecoderFromFilename(PCWSTR(wpath.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        let decoder = if path == tsubasa_core::model::BUILTIN_SKY {
+            let stream = factory.CreateStream().ok()?;
+            stream.InitializeFromMemory(SKY).ok()?;
+            factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?
+        } else {
+            let wpath = wide(path);
+            factory.CreateDecoderFromFilename(PCWSTR(wpath.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?
+        };
         let frame = decoder.GetFrame(0).ok()?;
         let (mut sw, mut sh) = (0u32, 0u32);
         frame.GetSize(&mut sw, &mut sh).ok()?;

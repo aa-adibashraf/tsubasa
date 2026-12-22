@@ -641,12 +641,19 @@ fn sample_page(title: &str, hue: &str, body: &str) -> String {
 /// The window as drawn (pages too), whatever covers it on screen: the in-browser test's capture.
 fn save_window_png(hwnd: HWND, path: &str) -> bool { tsubasa_win::probe::save_window_png(hwnd, path) }
 
+/// The self test's parts, by their steps: all of it; the strip, the panel and real input; cards,
+/// colours, prompts and full screen; the dock.
+const PARTS: [(u32, u32); 4] = [(1, 33), (1, 16), (17, 25), (26, 33)];
+
 struct SelfTest {
     out: String,
     step: Cell<u32>,
     log: RefCell<Vec<String>>,
     /// A page a step picked for a later one.
     other: Cell<u64>,
+    /// The first and last steps of the part this run does (the parts don't depend on each other:
+    /// scripts/win.ps1 selftest runs them side by side).
+    part: (u32, u32),
 }
 
 thread_local! {
@@ -776,6 +783,28 @@ fn self_test_step(t: &SelfTest, step: u32) -> Option<u32> {
         t.log.borrow_mut().push(format!("shot {name}: {}", if ok { "ok" } else { "failed" }));
     };
     let log = |s: String| t.log.borrow_mut().push(s);
+    if step == 1 && t.part.0 != 1 {
+        // What the skipped steps would have left for this part's first one.
+        press(VK_ESCAPE, false, false, false);
+        match t.part.0 {
+            17 => {
+                press(VK_O, true, false, true);
+            }
+            26 => {
+                let id = w.focused_tab()?;
+                w.test_core(|c| c.page_do(id, 1));
+                w.frame_now();
+                let folder = w.test_folds().first().map(|f| f.id)?;
+                w.test_core(|c| c.folder_rename(folder, "Research"));
+            }
+            _ => {}
+        }
+        t.step.set(t.part.0);
+        return Some(700);
+    }
+    if step > t.part.1 {
+        return None;
+    }
     match step {
         0 => {
             // An empty space opens the panel; the test starts from the strip.
@@ -1163,6 +1192,7 @@ pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut profile = std::env::var("LOCALAPPDATA").map(|d| format!("{d}\\Tsubasa\\TestHost")).unwrap_or_else(|_| ".tsubasa-profile".into());
     let mut selftest: Option<String> = None;
+    let mut part = 0usize;
     let mut urls = vec![];
     let mut i = 0;
     while i < args.len() {
@@ -1173,6 +1203,10 @@ pub fn main() {
             }
             "--selftest" if i + 1 < args.len() => {
                 selftest = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--part" if i + 1 < args.len() => {
+                part = args[i + 1].parse().unwrap_or(0);
                 i += 1;
             }
             u => urls.push(u.to_string()),
@@ -1221,7 +1255,8 @@ pub fn main() {
     if selftest.is_none() {
         window.open_store(&format!("{profile}\\Tsubasa.sqlite"));
     }
-    window.show(SW_SHOW);
+    // Only the part with real input (the first) needs to be in front.
+    window.show(if part > 1 { SW_SHOWNOACTIVATE } else { SW_SHOW });
     if selftest.is_none() {
         let any = !app.pages.borrow().is_empty();
         for u in &urls {
@@ -1233,7 +1268,7 @@ pub fn main() {
     }
 
     if let Some(out) = selftest {
-        TEST.with(|t| *t.borrow_mut() = Some(Rc::new(SelfTest { out, step: Cell::new(0), log: RefCell::new(vec![]), other: Cell::new(0) })));
+        TEST.with(|t| *t.borrow_mut() = Some(Rc::new(SelfTest { out, step: Cell::new(0), log: RefCell::new(vec![]), other: Cell::new(0), part: PARTS[part.min(PARTS.len() - 1)] })));
         unsafe {
             let cls = wide("TsubasaSelfTest");
             let inst = GetModuleHandleW(None).unwrap_or_default();
@@ -1245,7 +1280,9 @@ pub fn main() {
                 ..Default::default()
             });
             let t = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(cls.as_ptr()), PCWSTR::null(), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(inst.into()), None).unwrap_or_default();
-            let _ = SetForegroundWindow(window.hwnd);
+            if part <= 1 {
+                let _ = SetForegroundWindow(window.hwnd);
+            }
             let tt = t.0 as isize;
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(1500));

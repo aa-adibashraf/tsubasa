@@ -207,6 +207,58 @@ pub struct Prompt {
     pub quiet: bool,
 }
 
+/// The mark under the page in front's tab: each edge on a spring (the Mac's lens).
+#[derive(Clone, Copy, Default)]
+pub struct Lens {
+    pub tab: u64,
+    pub l: f32,
+    pub r: f32,
+    vl: f32,
+    vr: f32,
+    /// Which way it's going: 1 right, -1 left, 0 settling in place.
+    dir: i32,
+    pub alpha: f32,
+}
+
+impl Lens {
+    /// One frame towards `to` (the tab's edges; None: no tab to mark). True while it moves. The
+    /// edge ahead is quicker and a little bouncy, the one behind slower, so the lens stretches
+    /// towards the next tab and gathers itself into it.
+    pub fn step(&mut self, to: Option<(u64, f32, f32)>, dt: f32) -> bool {
+        let Some((tab, tl, tr)) = to else {
+            self.tab = 0;
+            self.alpha = (self.alpha - dt / 0.15).max(0.0);
+            return self.alpha > 0.0;
+        };
+        if self.tab == 0 {
+            *self = Lens { tab, l: tl, r: tr, alpha: self.alpha, ..Lens::default() };
+        } else if tab != self.tab {
+            self.tab = tab;
+            let d = (tl + tr) / 2.0 - (self.l + self.r) / 2.0;
+            self.dir = if d.abs() < 1.0 { 0 } else if d > 0.0 { 1 } else { -1 };
+        }
+        self.alpha = (self.alpha + dt / 0.18).min(1.0);
+        let spring = |x: &mut f32, v: &mut f32, target: f32, leads: bool| {
+            let (response, zeta) = if leads { (0.26f32, 0.72f32) } else { (0.4, 0.9) };
+            let k = (std::f32::consts::TAU / response).powi(2);
+            let c = 2.0 * std::f32::consts::TAU * zeta / response;
+            let h = dt / 4.0;
+            for _ in 0..4 {
+                *v += (k * (target - *x) - c * *v) * h;
+                *x += *v * h;
+            }
+        };
+        spring(&mut self.l, &mut self.vl, tl, self.dir <= 0);
+        spring(&mut self.r, &mut self.vr, tr, self.dir >= 0);
+        self.r = self.r.max(self.l + 4.0);
+        if (self.l - tl).abs() < 0.25 && (self.r - tr).abs() < 0.25 && self.vl.abs() < 2.0 && self.vr.abs() < 2.0 {
+            (self.l, self.r, self.vl, self.vr, self.dir) = (tl, tr, 0.0, 0.0, 0);
+            return self.alpha < 1.0;
+        }
+        true
+    }
+}
+
 pub struct Switcher {
     pub ids: Vec<u64>,
     pub idx: usize,
@@ -329,6 +381,14 @@ pub struct State {
     pub rows: Vec<Row>,
     pub pins: Vec<Pin>,
     pub site: Option<String>,
+    /// The rest of the address being typed (shown dim after the text; Tab or Right takes it).
+    pub completion: Option<String>,
+    pub lens: Lens,
+    /// Where each tab in the dock is drawn now (x, width), easing to its place.
+    pub dock_at: HashMap<u64, (f32, f32)>,
+    /// This frame's length, for what draws itself moving; `drew_moving`: it isn't there yet.
+    pub dt: f32,
+    pub drew_moving: bool,
     pub field: Field,
     pub focus: Focus,
     pub panel_scroll: f32,
@@ -553,6 +613,11 @@ impl Win {
                 wake_next: None,
                 float_next: None,
                 typeahead: None,
+                completion: None,
+                lens: Lens::default(),
+                dock_at: HashMap::new(),
+                dt: 0.0,
+                drew_moving: false,
                 saved_frozen: false,
                 high_surrogate: None,
                 peek_raised: None,
@@ -1062,6 +1127,8 @@ impl State {
         }
         let dt = (((now - self.last) as f64 / self.freq as f64) as f32).clamp(0.0, 1.0 / 20.0);
         self.last = now;
+        self.dt = dt;
+        self.drew_moving = false;
         let bits = self.core.tick(dt);
         self.pump();
         self.read();
@@ -1074,7 +1141,7 @@ impl State {
             let _ = self.g.dcomp.Commit();
         }
         self.place_hits();
-        if bits & 1 != 0 || local {
+        if bits & 1 != 0 || local || self.drew_moving {
             self.want_frame();
         }
         if let Some(path) = debug_frames() {
@@ -1106,6 +1173,7 @@ impl State {
             self.rows = self.core.panel_rows();
             self.pins = if self.panel.show_pins { self.core.pins() } else { vec![] };
             self.site = self.core.panel_site();
+            self.completion = self.core.panel_completion();
             if !was_open {
                 // Opened (⌘T, ⌘L, ⌘Y, a click): the field takes the keyboard.
                 self.field.set(&self.panel.query, self.panel.addr != 0);
@@ -1986,7 +2054,7 @@ impl State {
         let field = if find { self.find.as_ref().map(|f| &f.field) } else { Some(&self.field) };
         let Some(field) = field else { return 0 };
         let text = field.text();
-        let size = if find { 13.0 } else { 20.0 };
+        let size = if find { 13.0 } else { 22.0 };
         let l = self.g.layout(&text, crate::gfx::Font::Ui, size, 100_000.0, r.h);
         let mut trailing = BOOL(0);
         let mut inside = BOOL(0);
@@ -2137,7 +2205,13 @@ impl State {
                 }
             }
             Hit::PopSource(v) => {
-                if v == 4 {
+                if v == 5 {
+                    // The website's sky, dithered as the first launch has it.
+                    self.edit_theme(|t| {
+                        t.source = 4;
+                        t.image = tsubasa_core::model::BUILTIN_SKY.to_string();
+                    });
+                } else if v == 4 {
                     self.choose_image();
                 } else {
                     self.edit_theme(|t| t.source = v);
@@ -2375,6 +2449,7 @@ impl State {
             }
             VK_DELETE => self.field.delete(ctrl),
             VK_LEFT => self.field.step(-1, ctrl, shift),
+            VK_RIGHT if !shift && !self.field.has_selection() && self.field.caret == self.field.chars.len() && self.core.panel_complete() => return true,
             VK_RIGHT => self.field.step(1, ctrl, shift),
             VK_HOME => self.field.home(shift),
             VK_END => self.field.end(shift),
@@ -2581,11 +2656,25 @@ impl State {
                 let w = sys::wide(text);
                 let _ = AppendMenuW(menu, MF_STRING, cmd, PCWSTR(w.as_ptr()));
             }
+            let colours = self.core.folder_colours(id);
+            if let Ok(sub) = CreatePopupMenu() {
+                for (i, (name, _, _, current)) in colours.iter().enumerate() {
+                    let w = sys::wide(name);
+                    let _ = AppendMenuW(sub, if *current { MF_STRING | MF_CHECKED } else { MF_STRING }, 10 + i, PCWSTR(w.as_ptr()));
+                }
+                let w = sys::wide("Colour");
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr()));
+            }
             let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, Some(0), self.hwnd, None).0;
             let _ = DestroyMenu(menu);
             match cmd {
                 1 => self.open_folder(id),
                 2 => self.core.toggle_folder(id),
+                c if c >= 10 => {
+                    if let Some((_, hue, ..)) = colours.get(c as usize - 10) {
+                        self.core.folder_set_hue(id, *hue);
+                    }
+                }
                 _ => {}
             }
         }

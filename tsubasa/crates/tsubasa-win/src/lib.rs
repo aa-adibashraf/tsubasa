@@ -16,6 +16,7 @@ pub mod gfx;
 pub mod host;
 pub mod probe;
 pub mod sys;
+pub mod titles;
 pub mod win;
 
 pub use host::Host;
