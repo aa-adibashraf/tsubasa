@@ -2077,7 +2077,9 @@ impl State {
                 let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
                 let _ = GetWindowPlacement(self.hwnd, &mut wp);
                 let style = GetWindowLongW(self.hwnd, GWL_STYLE);
-                let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                // From the mini window: full screen on its screen, in front.
+                let mini = self.mini_hwnd().filter(|_| tab == self.mini_tab());
+                let mon = MonitorFromWindow(mini.unwrap_or(self.hwnd), MONITOR_DEFAULTTONEAREST);
                 let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
                 let _ = GetMonitorInfoW(mon, &mut mi);
                 self.fullscreen = Some((tab, wp, style));
@@ -2085,6 +2087,12 @@ impl State {
                 self.core.panel_close();
                 SetWindowLongW(self.hwnd, GWL_STYLE, ((style as u32 & !WS_OVERLAPPEDWINDOW.0) | WS_POPUP.0) as i32);
                 let r = mi.rcMonitor;
+                if mini.is_some() {
+                    if IsIconic(self.hwnd).as_bool() {
+                        let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(self.hwnd);
+                }
                 let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
             } else if let Some((_, wp, style)) = self.fullscreen.take() {
                 SetWindowLongW(self.hwnd, GWL_STYLE, style);

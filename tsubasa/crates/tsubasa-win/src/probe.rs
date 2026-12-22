@@ -427,6 +427,7 @@ fn geometry(w: &Win, p: &Probe) -> bool {
 /// TSUBASA_SELFTEST_SCRIPT=<file>: its lines instead, one a step (`#`: not one), for what the browser
 /// gives beyond pages. `open <url>`, `wait <ms>`, `shot <name>`, `act <control>`, `ask <what>
 /// [json]` (about the page in front), `key [ctrl+][alt+][shift+]<vk in hex>`, `site`, `downloads`,
+/// `mini <url>`, `minikey [ctrl+]<vk>`, `minitype <text>`, `minishot <name>` (the mini window's),
 /// `extensions`, `settings [page]`, `import`, `developer <n>`, `said` (what the browser last told).
 fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&str), log: &dyn Fn(String)) -> Option<u32> {
     let text = std::fs::read_to_string(file).unwrap_or_default();
@@ -440,6 +441,20 @@ fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&str), log: &dyn Fn(Str
         "open" => {
             w.with(|st| st.out.push_back(crate::win::Out::Open(rest.into(), 0, 0)));
             wait = 3000;
+        }
+        "mini" => {
+            w.with(|st| st.core.open_mini(rest));
+            wait = 3000;
+        }
+        "minikey" => log(format!("  taken: {}", u16::from_str_radix(rest.trim_start_matches("ctrl+"), 16).is_ok_and(|vk| w.test_mini_key(vk, rest.starts_with("ctrl+"), false, false)))),
+        "minitype" => {
+            w.with(|st| rest.encode_utf16().for_each(|c| st.wm_char(c)));
+        }
+        "minishot" => {
+            w.frame_now();
+            let h = w.test_with(|st| st.mini_hwnd()).flatten().unwrap_or_default();
+            let dir = std::env::var("TSUBASA_SELFTEST").unwrap_or_default();
+            log(format!("  mini {}: {} {}", rest, save_window_png(h, &format!("{dir}\\{rest}.png")), w.test_with(|st| st.mini_state().to_string()).unwrap_or_default()));
         }
         "wait" => wait = rest.parse().unwrap_or(1000),
         "shot" => shot(rest),
