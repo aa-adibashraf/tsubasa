@@ -24,7 +24,7 @@ some of them (`src/bin/test_host`).
 | `downloads`, `download` | `download {id, action}` | `downloads` `[{id, name, progress, state, detail, url, mime, page}]` |
 | `extensions`, `extension` | `extension {id, action}` | `extensions` `[{id, name, pinned}]`; image `extensions`/id |
 | `engines`, `engine` | `engines {}`; `engine {index}` | `engines` `{names, current, version}` |
-| `developer` | `{action}`: 0 DevTools, 1 console, 2 inspect, 3 close, 4 reload without cache, 5 source, 10/11 cache off/on, 20-24 network speed, 30-32 colour scheme, 40/41 motion | `{errors, cacheOff, network, scheme, reduceMotion}` |
+| `developer` | `{action}`: 0 DevTools, 1 console, 2 inspect, 3 close, 4 reload without cache, 5 source, 10/11 cache off/on, 20-24 network speed, 30-32 colour scheme, 40/41 motion | `{errors, cacheOff, network, scheme, reduceMotion}`; pushed `devtools` `{window}`: the window of the DevTools docked to this page (0 when they close), which the interface puts in a drawer beside it |
 | `import-sources`, `import` | `import-sources {}`; `import {id, bookmarks, history}` | `import-sources` `[{id, browser, profile, bookmarks, history, arc}]` (`arc`: Arc's sidebar file, read by the interface); `imported` `{bookmarks, pages, error}` |
 | `icon` | `{url}` | image `icon`/url |
 | `snapshot` | `{w, h}` | image `snapshot`/tab |

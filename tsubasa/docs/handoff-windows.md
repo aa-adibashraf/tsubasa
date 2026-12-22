@@ -282,11 +282,7 @@ real-input steps fail as they do on 157 (SendInput is refused on this PC).
   window.
 - Windows branding beyond `BRANDING`: the user-data folder and installer names come from
   `chrome/install_static` (still "Chromium" there).
-- Mac features not on Windows yet: the developer drawer, media player, file picker, agents,
-  translation, page watches, import, Apple Passwords (macOS only), drawings over the wallpaper, page
-  snapshots (the switcher and overview show favicons). Peek and the mini window show as cards
-  inside the window.
-- `tsubasa-cli` uses Unix sockets: Windows needs a named-pipe transport before it builds there.
+- Mac features not on Windows: see "Catching up with the Mac" below.
 
 ## Toolchain on this machine
 
@@ -308,8 +304,40 @@ struct's size) and `tsubasa_win_info` / `tsubasa_win_image` (its answers). A fea
 doesn't answer is hidden. The WebView2 test host implements the same calls, so the interface can be
 worked on without Chromium.
 
-Order: panel (completion, commands by name), folder colours, Sky, tab titles, the gliding lens,
-the settings window, fitted widths, the site card, Duplicate Page, What's New / About, search from
-anywhere, the mini window as a window, the player, page pictures, downloads and extensions in the
-bar, developer menu, import, watches, boosts, agents and the command line. Left out: Apple
-Passwords, Touch ID passkeys, Sign in with Apple, Apple Intelligence titles, Sparkle.
+Done: the panel (completion, commands by name), folder colours, Sky, tab titles, the gliding lens, the
+settings window, fitted widths, the site card, Duplicate Page, What's New and About in the settings, search from
+anywhere (`search.rs`: the panel in a window of its own on the pointer's screen, Alt+Shift+Space), the
+player, pages' pictures (switcher, overview, dock, sleeping pages), downloads and extensions in the
+bar, the developer menu and DevTools beside their page, import, page watches, boosts, the agent chat,
+and agents with `tsubasa-cli` over a named pipe.
+
+Left out: Apple Passwords, Touch ID passkeys, Sign in with Apple, Apple Intelligence titles, Sparkle.
+Still different: the mini window is a card inside the browser's window, not a window of its own with
+its own keys and find; the search-from-anywhere shortcut is fixed; there's no update check.
+
+### Checking it in the real browser
+
+`TSUBASA_SELFTEST=<dir>` with `TSUBASA_SELFTEST_SCRIPT=<file>` runs a script in the built browser, a
+line a step (its words are above `run_script` in `probe.rs`). Give it a fresh `--user-data-dir`, and
+for downloads set `download.prompt_for_download` to false in its `Default/Preferences`: ungoogled
+Chromium asks where to save every file, and that dialog also holds up quitting. The log says `BAD`
+where a page's window, or what Chromium draws in it, isn't where its column is.
+
+### What that found
+
+- **A dark band on top of pages, and pages going blank when another came to the front.** Chrome's
+  hidden window took a page's view back before the host had registered it. The page host now answers
+  "Tsubasa owns this view" for any tab of a Tsubasa browser, found through `tabs::TabInterface`.
+- **An agent's clicks missed in background pages.** A page never shown was 1 by 1 pixel; `place` now
+  gives such pages a column's size, hidden.
+- **The shield's lists were never fetched.** The extras arrive before the profile's folder is known;
+  both the lists and agents now wait for the two (`folder_ready`).
+- **A link opened from an agent's background page landed in the person's space.** The opener is looked
+  up as the tab that asked, not the one in front (`RealOpenerOf`).
+
+### The patch
+
+`python chromium/sync-windows-patch.py <src>` rewrites `windows-host.patch` from the build tree and
+picks up new `chrome/browser/tsubasa/*_win.*` files by itself. Before editing another of Chromium's
+own files run it with `--save-base <file>`. The patches shared with the Mac come from
+`chromium/patches/series` and must not end up in this one.
