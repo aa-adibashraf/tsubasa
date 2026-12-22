@@ -290,6 +290,7 @@ BOOL TsubasaCanNameDownloads(void) {
   NSString* _favDir;
   BOOL _private;  // a private window: nothing of its pages is kept
   __weak TsubasaWindowController* _mainController;  // for it: the window whose settings it follows
+  NSMutableDictionary<NSNumber*, NSArray*>* _favOf;  // tab → the site its icon came with, and the icon
   NSMutableDictionary<NSString*, id>* _favKept;  // site → NSImage, or NSNull (none kept)
   NSMutableSet<NSString*>* _favSaved;            // sites written this run
   TsubasaTab _focused;
@@ -367,6 +368,7 @@ static void TsubasaSilenceChromeTooltips(NSWindow* host) {
   _initStart = CACurrentMediaTime();
   _favicons = [NSMutableDictionary dictionary];
   _favKept = [NSMutableDictionary dictionary];
+  _favOf = [NSMutableDictionary dictionary];
   _favSaved = [NSMutableSet set];
   _snapshots = [NSMutableDictionary dictionary];
   _sleepPictures = [NSMutableDictionary dictionary];
@@ -2616,6 +2618,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   [_developer removeObjectForKey:@(tab)];
   [_strip removeTab:tab];
   [_favicons removeObjectForKey:@(tab)];
+  [_favOf removeObjectForKey:@(tab)];
   [_snapshots removeObjectForKey:@(tab)];
   [_sleepPictures removeObjectForKey:@(tab)];
   [_asleep removeObject:@(tab)];
@@ -2713,7 +2716,15 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
 - (void)setFavicon:(NSImage*)image forTab:(TsubasaTab)tab {
   if (image) {
     _favicons[@(tab)] = image;
-    [self keepFavicon:image site:TsubasaFavSite([self addressOfTab:tab])];
+    // Going from one site to another, the first one's icon is still there when the address has
+    // changed: the same picture on another site isn't that site's.
+    NSString* site = TsubasaFavSite([self addressOfTab:tab]);
+    NSData* bytes = image.TIFFRepresentation;
+    NSArray* was = _favOf[@(tab)];
+    if (site && bytes && !(was && ![was[0] isEqual:site] && [was[1] isEqual:bytes])) {
+      _favOf[@(tab)] = @[ site, bytes ];
+      [self keepFavicon:image site:site];
+    }
   } else {
     [_favicons removeObjectForKey:@(tab)];
   }
@@ -2726,6 +2737,9 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   if (!_favDir || !site || [_favSaved containsObject:site]) return;
   [_favSaved addObject:site];
   _favKept[site] = image;
+  for (NSString* url in _siteIcons.allKeys) {
+    if ([TsubasaFavSite(url) isEqual:site]) [_siteIcons removeObjectForKey:url];
+  }
   NSString* path = [_favDir stringByAppendingPathComponent:[site stringByAppendingString:@".png"]];
   NSString* dir = _favDir;
   NSImage* source = image;
