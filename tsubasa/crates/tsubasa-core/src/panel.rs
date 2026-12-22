@@ -117,6 +117,8 @@ pub enum Cmd {
     Reader,
     Print,
     PrivateWindow,
+    Rewind,
+    NextChange,
 }
 
 pub struct CmdInfo {
@@ -149,6 +151,8 @@ pub const COMMANDS: &[CmdInfo] = &[
     CmdInfo { cmd: Cmd::Archive, name: "Archive", about: "Pages swept from the strip. Searchable here; open one to bring it back." },
     CmdInfo { cmd: Cmd::NewSpace, name: "New space", about: "A new space with its own pages, colours and wallpaper." },
     CmdInfo { cmd: Cmd::History, name: "History", about: "Pages you’ve visited, by day. Open one, look in Peek, or delete it from history." },
+    CmdInfo { cmd: Cmd::Rewind, name: "Rewind", about: "Your pages as they were: scroll back through the day, or search what you read. Also hold ⌥⌘ and scroll." },
+    CmdInfo { cmd: Cmd::NextChange, name: "Next change", about: "On a page that changed since you were last there: goes to the next thing that’s new." },
     CmdInfo { cmd: Cmd::Bookmark, name: "Bookmark page", about: "Bookmarks the focused page, or takes its bookmark away." },
     CmdInfo { cmd: Cmd::Bookmarks, name: "Bookmarks", about: "Your bookmarks, by folder. Open one, look in Peek, or remove it." },
     CmdInfo { cmd: Cmd::Reader, name: "Reader", about: "Shows just the page’s article, in a size and theme you choose (from the button at the page’s top). Again, or esc, for the page." },

@@ -544,6 +544,8 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
                 Show::Reader => 24,
                 Show::Print => 25,
                 Show::PrivateWindow => 26,
+                Show::Rewind => 27,
+                Show::NextChange => 28,
             },
             std::ptr::null(),
         ),
@@ -2114,6 +2116,68 @@ pub extern "C" fn tsubasa_wallpaper_free(job: *mut TsubasaWallpaperJob) {
     if !job.is_null() {
         // SAFETY: the pointer came from tsubasa_wallpaper_job and isn't used again.
         drop(unsafe { Box::from_raw(job) });
+    }
+}
+
+/// What was read (memory.rs), behind a lock: one thread at a time works in it.
+pub struct TsubasaMemory(std::sync::Mutex<crate::memory::Memory>);
+
+/// # Safety
+/// `key` is 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_memory_open(path: *const c_char, key: *const u8) -> *mut TsubasaMemory {
+    let Some(path) = cstr(path) else { return std::ptr::null_mut() };
+    if key.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut k = [0u8; 32];
+    // SAFETY: as documented.
+    unsafe { std::ptr::copy_nonoverlapping(key, k.as_mut_ptr(), 32) };
+    crate::memory::Memory::open(path, &k).map_or(std::ptr::null_mut(), |m| Box::into_raw(Box::new(TsubasaMemory(std::sync::Mutex::new(m)))))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_memory_close(m: *mut TsubasaMemory) {
+    if !m.is_null() {
+        // SAFETY: the pointer came from tsubasa_memory_open and isn't used again.
+        drop(unsafe { Box::from_raw(m) });
+    }
+}
+
+/// # Safety
+/// `picture` has `length` bytes (or is null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_memory_call(m: *mut TsubasaMemory, op: *const c_char, args: *const c_char, picture: *const u8, length: usize) -> *mut c_char {
+    // SAFETY: a pointer from tsubasa_memory_open, not closed yet.
+    let (Some(m), Some(op)) = (unsafe { m.as_ref() }, cstr(op)) else { return std::ptr::null_mut() };
+    let args = cstr(args).and_then(|a| serde_json::from_str(a).ok()).unwrap_or(serde_json::Value::Null);
+    // SAFETY: as documented.
+    let picture = (!picture.is_null() && length > 0).then(|| unsafe { std::slice::from_raw_parts(picture, length) });
+    let Ok(mut m) = m.0.lock() else { return std::ptr::null_mut() };
+    m.call(op, &args, picture).map_or(std::ptr::null_mut(), |v| out_string(v.to_string()))
+}
+
+/// The picture of a visit, or null. Its length goes to `length`; free it with tsubasa_memory_free.
+///
+/// # Safety
+/// `length` can be written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_memory_picture(m: *mut TsubasaMemory, visit: i64, length: *mut usize) -> *mut u8 {
+    // SAFETY: a pointer from tsubasa_memory_open, not closed yet.
+    let Some(bytes) = unsafe { m.as_ref() }.and_then(|m| m.0.lock().ok()?.picture(visit)) else { return std::ptr::null_mut() };
+    let bytes = bytes.into_boxed_slice();
+    // SAFETY: as documented.
+    unsafe { length.write(bytes.len()) };
+    Box::into_raw(bytes).cast()
+}
+
+/// # Safety
+/// `bytes` and `length` came from tsubasa_memory_picture.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_memory_free(bytes: *mut u8, length: usize) {
+    if !bytes.is_null() {
+        // SAFETY: as documented: the boxed slice it was made from.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(bytes, length)) });
     }
 }
 

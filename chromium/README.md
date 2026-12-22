@@ -134,6 +134,15 @@ are best run in a terminal window of their own.
 - **The old local feed.** `publish-update.sh` and `updates-server.sh` (127.0.0.1:8790) served
   copies made before releases moved to GitHub.
 
+## Memory
+
+Off until the person turns it on (Settings › Memory). `tsubasa/host/tsubasa_memory.mm` decides what's
+kept and when, `tsubasa/host/memory/memory.js` is its side in the page, `tsubasa/host/tsubasa_rewind.mm`
+is Rewind, and the store is the core's `memory.rs`: a file in the profile, everything in it that says
+something about the person encrypted with a key in the keychain. `node tsubasa/host/memory/test.mjs`
+checks the page's side. For a run of the browser, `TSUBASA_MEMORY=1 TSUBASA_MEMORY_KEY=<any text>` turns
+it on without touching the person's setting or keychain.
+
 ## Checks off-screen
 
 `tsubasa/scripts/checks.sh OUT_DIR sidetest griptest axtest …` runs the test host's checks five at a

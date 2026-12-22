@@ -10,6 +10,7 @@
 #import "tsubasa_views.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 
@@ -52,9 +53,68 @@ NSColor* PermissionColour(int setting) {
 - (void)checkReader;
 @end
 
+// The card's two moving parts while Reader's look comes or goes: the rows under it, and the card's
+// height, moved together (NSPopover's own resize moves its edge only, and the rows jumped).
+@interface TsubasaCardGrowth : NSObject
+@property(weak) NSPopover* popover;
+@property(weak) NSView* rows;
+@property(weak) NSView* options;  // coming in, or going
+@property CGFloat from, to, slide, width;
+@property BOOL opening;
+- (void)start;
+- (void)finish;
+@end
+
 static TsubasaSiteCard* gSiteCard;  // the one showing
 
-@implementation TsubasaSiteCard
+@implementation TsubasaCardGrowth {
+  CADisplayLink* _link;
+  CFTimeInterval _began;
+}
+- (void)start {
+  [self at:0];
+  if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion || !self.popover.contentViewController.view.window) {
+    [self finish];
+    return;
+  }
+  _link = [self.popover.contentViewController.view displayLinkWithTarget:self selector:@selector(tick:)];
+  [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+- (void)tick:(CADisplayLink*)link {
+  if (!_began) _began = link.timestamp;
+  const CGFloat t = (link.targetTimestamp - _began) / 0.34;
+  if (t >= 1) {
+    [self finish];
+  } else {
+    [self at:1 - std::pow(1 - t, 4)];
+  }
+}
+- (void)at:(CGFloat)k {
+  NSView* rows = self.rows;
+  rows.frameOrigin = NSMakePoint(0, self.slide * (1 - k));
+  const CGFloat seen = self.opening ? std::clamp<CGFloat>((k - 0.35) / 0.65, 0, 1) : std::clamp<CGFloat>(1 - k * 2.2, 0, 1);
+  self.options.alphaValue = seen;
+  NSView* root = self.popover.contentViewController.view;
+  const NSSize size = NSMakeSize(self.width, round(self.from + (self.to - self.from) * k));
+  root.frameSize = size;
+  self.popover.contentSize = size;
+}
+- (void)finish {
+  [_link invalidate];
+  _link = nil;
+  if (!self.rows) return;
+  [self at:1];
+  if (!self.opening) [self.options removeFromSuperview];
+  self.popover.animates = YES;
+  self.rows = nil;
+}
+@end
+
+@implementation TsubasaSiteCard {
+  NSView* _options;  // Reader's look, while it's on
+  CGFloat _optionsHeight;
+  TsubasaCardGrowth* _growth;
+}
 
 - (void)close {
   [self.popover close];
@@ -139,6 +199,11 @@ static TsubasaSiteCard* gSiteCard;  // the one showing
   id<TsubasaViewsHost> host = self.host;
   NSView* root = self.popover.contentViewController.view;
   if (!host || !root) return;
+  [_growth finish];
+  NSView* oldOptions = _options;
+  const CGFloat oldOptionsHeight = _optionsHeight, oldHeight = root.frame.size.height;
+  _options = nil;
+  _optionsHeight = 0;
   for (NSView* v in [root.subviews copy]) [v removeFromSuperview];
   const TsubasaTab tab = self.tab;
   TsubasaCore* core = host.core;
@@ -242,10 +307,13 @@ static TsubasaSiteCard* gSiteCard;  // the one showing
   }
   if ([url hasPrefix:@"http"]) {
     tiles.push_back({@"doc.plaintext", @"Reader", self.reading, ^{
-                       id<TsubasaViewsHost> h = weak.host;
-                       [h toggleReaderForTab:tab];
-                       // Its look shows here once it's on (nothing to read: the grip says so).
-                       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                       TsubasaSiteCard* card = weak;
+                       if (!card) return;
+                       [card.host toggleReaderForTab:tab];
+                       // The card follows at once; if there was nothing to read (the grip says so), it goes back.
+                       card.reading = !card.reading;
+                       [card fill];
+                       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                          [weak checkReader];
                        });
                      }});
@@ -281,52 +349,69 @@ static TsubasaSiteCard* gSiteCard;  // the one showing
   y += ((count + perRow - 1) / std::max<size_t>(perRow, 1)) * (th + gap) + 6;
 
   if (self.reading) {
-    // Reader's look: its theme, then its size and typeface.
-    NSDictionary* look = TsubasaReaderLook();
+    // Reader's look: its theme, then its size and typeface. Each changes in place (the card isn't
+    // made again, so the lens glides).
+    const CGFloat top = y;
+    TsubasaPassView* options = [[TsubasaPassView alloc] initWithFrame:NSMakeRect(0, 0, W, y)];
+    [root addSubview:options];
     void (^set)(NSString*, id) = ^(NSString* key, id value) {
       NSMutableDictionary* next = [TsubasaReaderLook() mutableCopy];
       next[key] = value;
       [weak.host setReaderLook:next forTab:tab];
-      refill();
     };
+    NSDictionary* look = TsubasaReaderLook();
     NSArray<NSString*>* themes = @[ @"auto", @"light", @"sepia", @"dark" ];
     TsubasaSegments* theme = [[TsubasaSegments alloc] initWithLabels:@[ @"Auto", @"Light", @"Sepia", @"Dark" ] height:28 width:W - 32];
     [theme select:static_cast<NSInteger>([themes indexOfObject:look[@"theme"]]) animated:NO];
     theme.onPick = ^(NSInteger i) { set(@"theme", themes[i]); };
     theme.frameOrigin = NSMakePoint(16, y);
-    [root addSubview:theme];
+    [options addSubview:theme];
     y += 36;
     TsubasaSegments* face = [[TsubasaSegments alloc] initWithLabels:@[ @"Sans", @"Serif" ] height:28 width:130];
     [face select:[look[@"serif"] boolValue] ? 1 : 0 animated:NO];
     face.onPick = ^(NSInteger i) { set(@"serif", @(i == 1)); };
     face.frameOrigin = NSMakePoint(16, y);
-    [root addSubview:face];
-    const int size = [look[@"size"] intValue];
-    [root addSubview:[self button:@"textformat.size.larger" symbol:YES frame:NSMakeRect(W - 16 - 28, y, 28, 28) act:^{ set(@"size", @(size + 1)); }]];
-    NSTextField* pt = TsubasaLabel([NSString stringWithFormat:@"%d", size], TsubasaMono(12, NSFontWeightSemibold), NSColor.whiteColor);
+    [options addSubview:face];
+    NSTextField* pt = TsubasaLabel([look[@"size"] stringValue], TsubasaMono(12, NSFontWeightSemibold), NSColor.whiteColor);
     pt.alignment = NSTextAlignmentCenter;
     pt.frame = NSMakeRect(W - 16 - 28 - 40, y + 6, 40, 16);
-    [root addSubview:pt];
-    [root addSubview:[self button:@"textformat.size.smaller" symbol:YES frame:NSMakeRect(W - 16 - 28 - 40 - 28, y, 28, 28) act:^{ set(@"size", @(size - 1)); }]];
+    [options addSubview:pt];
+    __weak NSTextField* weakPt = pt;
+    void (^bySize)(int) = ^(int step) {
+      set(@"size", @([TsubasaReaderLook()[@"size"] intValue] + step));
+      weakPt.stringValue = [TsubasaReaderLook()[@"size"] stringValue];
+    };
+    TsubasaControl* larger = [self button:@"textformat.size.larger" symbol:YES frame:NSMakeRect(W - 16 - 28, y, 28, 28) act:^{ bySize(1); }];
+    TsubasaControl* smaller = [self button:@"textformat.size.smaller" symbol:YES frame:NSMakeRect(W - 16 - 28 - 40 - 28, y, 28, 28) act:^{ bySize(-1); }];
+    larger.accessibilityLabel = @"Larger text";
+    smaller.accessibilityLabel = @"Smaller text";
+    [options addSubview:larger];
+    [options addSubview:smaller];
     y += 40;
+    options.frameSize = NSMakeSize(W, y);
+    _options = options;
+    _optionsHeight = y - top;
   }
 
+  // Everything under it, in one view: it slides as Reader's look comes and goes.
+  TsubasaPassView* rows = [[TsubasaPassView alloc] initWithFrame:NSMakeRect(0, 0, W, y)];
+  [root addSubview:rows];
   if (info) {
     // Zoom: − 100% +, Reset when it isn't 100%.
     NSView* sep = [[NSView alloc] initWithFrame:NSMakeRect(16, y, W - 32, 1)];
     sep.wantsLayer = YES;
     sep.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.08].CGColor;
-    [root addSubview:sep];
+    [rows addSubview:sep];
     y += 12;
     NSImageView* zi = TsubasaSymbolView(@"plus.magnifyingglass", 12, NSFontWeightSemibold, [NSColor colorWithWhite:1 alpha:0.7]);
     zi.frame = NSMakeRect(16, y + 3, 26, 22);
     NSTextField* zl = TsubasaLabel(@"Zoom", TsubasaFont(12.5, NSFontWeightMedium), NSColor.whiteColor);
     zl.frame = NSMakeRect(48, y + 6, 80, 16);
-    [root addSubview:zi];
-    [root addSubview:zl];
+    [rows addSubview:zi];
+    [rows addSubview:zl];
     const int zoom = [info[@"zoom"] intValue] ?: 100;
     CGFloat x = W - 16 - 28;
-    [root addSubview:[self button:@"plus" symbol:YES frame:NSMakeRect(x, y, 28, 28) act:^{
+    [rows addSubview:[self button:@"plus" symbol:YES frame:NSMakeRect(x, y, 28, 28) act:^{
             [weak.host site:tab zoom:1];
             refill();
           }]];
@@ -334,14 +419,14 @@ static TsubasaSiteCard* gSiteCard;  // the one showing
     pct.alignment = NSTextAlignmentCenter;
     x -= 50;
     pct.frame = NSMakeRect(x, y + 6, 50, 16);
-    [root addSubview:pct];
+    [rows addSubview:pct];
     x -= 28;
-    [root addSubview:[self button:@"minus" symbol:YES frame:NSMakeRect(x, y, 28, 28) act:^{
+    [rows addSubview:[self button:@"minus" symbol:YES frame:NSMakeRect(x, y, 28, 28) act:^{
             [weak.host site:tab zoom:-1];
             refill();
           }]];
     if (zoom != 100) {
-      [root addSubview:[self button:@"Reset" symbol:NO frame:NSMakeRect(x - 60, y, 52, 28) act:^{
+      [rows addSubview:[self button:@"Reset" symbol:NO frame:NSMakeRect(x - 60, y, 52, 28) act:^{
               [weak.host site:tab zoom:0];
               refill();
             }]];
@@ -351,7 +436,7 @@ static TsubasaSiteCard* gSiteCard;  // the one showing
     // What the site may do.
     NSArray<NSDictionary*>* perms = info[@"permissions"];
     if (perms.count) {
-      [self heading:[NSString stringWithFormat:@"%@ MAY USE", domain.length ? domain.uppercaseString : @"THIS SITE"] y:y in:root width:W];
+      [self heading:[NSString stringWithFormat:@"%@ MAY USE", domain.length ? domain.uppercaseString : @"THIS SITE"] y:y in:rows width:W];
       y += 22;
     }
     for (NSDictionary* p in perms) {
@@ -364,10 +449,10 @@ static TsubasaSiteCard* gSiteCard;  // the one showing
       NSImageView* icon = TsubasaSymbolView(PermissionSymbol(p[@"key"]), 11.5, NSFontWeightSemibold, NSColor.whiteColor);
       icon.frame = well.bounds;
       [well addSubview:icon];
-      [root addSubview:well];
+      [rows addSubview:well];
       NSTextField* l = TsubasaLabel(p[@"name"] ?: @"", TsubasaFont(12.5, NSFontWeightMedium), NSColor.whiteColor);
       l.frame = NSMakeRect(50, y + 6, 100, 16);
-      [root addSubview:l];
+      [rows addSubview:l];
       TsubasaSegments* seg = [[TsubasaSegments alloc] initWithLabels:@[ @"Ask", @"Allow", @"Block" ] height:28 width:150];
       [seg select:setting animated:NO];
       NSString* key = p[@"key"];
@@ -376,14 +461,54 @@ static TsubasaSiteCard* gSiteCard;  // the one showing
         refill();
       };
       seg.frameOrigin = NSMakePoint(W - 16 - seg.frame.size.width, y);
-      [root addSubview:seg];
+      [rows addSubview:seg];
       y += 36;
     }
   }
+  // Memory: whether the site is remembered (its past goes with Never).
+  if (TsubasaMemoryRunning() && domain.length) {
+    const int remembered = TsubasaMemorySite(url);
+    NSImageView* mi = TsubasaSymbolView(@"clock.arrow.circlepath", 12, NSFontWeightSemibold, [NSColor colorWithWhite:1 alpha:0.7]);
+    mi.frame = NSMakeRect(16, y + 3, 26, 22);
+    NSTextField* ml = TsubasaLabel(@"Memory", TsubasaFont(12.5, NSFontWeightMedium), NSColor.whiteColor);
+    ml.frame = NSMakeRect(48, y + 6, 90, 16);
+    [rows addSubview:mi];
+    [rows addSubview:ml];
+    if (remembered >= 0) {
+      TsubasaSegments* seg = [[TsubasaSegments alloc] initWithLabels:@[ @"Remember", @"Never" ] height:28 width:150];
+      [seg select:remembered ? 0 : 1 animated:NO];
+      seg.onPick = ^(NSInteger i) { TsubasaMemoryNever(domain, i == 1, nil); };
+      seg.frameOrigin = NSMakePoint(W - 16 - seg.frame.size.width, y);
+      [rows addSubview:seg];
+    } else {
+      NSTextField* no = TsubasaLabel(@"Not kept", TsubasaFont(12, NSFontWeightRegular), [NSColor colorWithWhite:1 alpha:0.5]);
+      no.alignment = NSTextAlignmentRight;
+      no.frame = NSMakeRect(W - 16 - 120, y + 6, 120, 16);
+      [rows addSubview:no];
+    }
+    y += 36;
+  }
   y += 8;
   const NSSize size = NSMakeSize(W, y);
-  root.frameSize = size;
-  self.popover.contentSize = size;
+  rows.frameSize = size;
+  const BOOL grows = self.popover.shown && _optionsHeight != oldOptionsHeight;
+  if (grows) {
+    if (oldOptions) [root addSubview:oldOptions positioned:NSWindowBelow relativeTo:rows];  // while it fades
+    self.popover.animates = NO;
+    _growth = [[TsubasaCardGrowth alloc] init];
+    _growth.popover = self.popover;
+    _growth.rows = rows;
+    _growth.options = _options ?: oldOptions;
+    _growth.opening = _options != nil;
+    _growth.from = oldHeight;
+    _growth.to = y;
+    _growth.width = W;
+    _growth.slide = oldOptionsHeight - _optionsHeight;
+    [_growth start];
+  } else {
+    root.frameSize = size;
+    self.popover.contentSize = size;
+  }
   root.wantsLayer = YES;
   root.layer.backgroundColor = [NSColor colorWithWhite:0.06 alpha:0.5].CGColor;
 }
@@ -422,4 +547,24 @@ BOOL TsubasaSiteCardShownFor(TsubasaTab tab) {
 
 void TsubasaCloseSiteCard(void) {
   [gSiteCard close];
+}
+
+NSString* TsubasaSiteCardTest(NSString* word) {
+  NSView* root = gSiteCard.popover.contentViewController.view;
+  if (!root) return @"no card";
+  __block __weak BOOL (^weakPress)(NSView*);
+  BOOL (^press)(NSView*) = ^BOOL(NSView* v) {
+    for (NSView* sub in v.subviews) {
+      if ([sub isKindOfClass:TsubasaControl.class] && [sub.accessibilityLabel isEqualToString:word]) return [sub accessibilityPerformPress];
+      if (weakPress(sub)) return YES;
+    }
+    return NO;
+  };
+  weakPress = press;
+  const BOOL pressed = word.length && press(root);
+  NSMutableArray* ys = [NSMutableArray array];
+  for (NSView* v in root.subviews) {
+    if ([v isKindOfClass:TsubasaPassView.class] && v.subviews.count) [ys addObject:[NSString stringWithFormat:@"%.0f", v.frame.origin.y]];
+  }
+  return [NSString stringWithFormat:@"%s, height %.0f, parts at %@", pressed ? "pressed" : "-", root.frame.size.height, [ys componentsJoinedByString:@" "]];
 }

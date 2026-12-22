@@ -164,7 +164,7 @@ static NSString* HostOrURL(NSString* url) {
   _history = [NSMutableArray array];
   _sections = [self makeSections];
   // General, Spaces and Layout; then what Tsubasa does on the web; About on its own at the end.
-  _sideRows = @[ @0, @1, @2, @"On the web", @3, @4, @5, @6, @"", @7 ];
+  _sideRows = @[ @0, @1, @2, @"On the web", @3, @4, @8, @5, @6, @"", @7 ];
   return self;
 }
 
@@ -341,6 +341,7 @@ static NSString* HostOrURL(NSString* url) {
     @"Passwords" : @"Your passwords from Apple's Passwords app: macOS's own AutoFill, and iCloud Passwords.",
     @"Boosts" : @"Your own changes to sites, seen only in your Tsubasa. Each keeps what it's for, so an agent can repair it when the site changes.",
     @"Agents" : @"Your coding agents can use Tsubasa: they work in their own space, in the background, signed in as you.",
+    @"Memory" : @"What you read, kept on this Mac for you: go back to it, search it, see what changed.",
     @"About" : @"Pages side by side on a strip. Built on ungoogled-chromium.",
   };
 
@@ -1122,7 +1123,106 @@ static NSString* HostOrURL(NSString* url) {
                    ]] ];
     return updates.count ? [@[ [me group:@"Updates" rows:updates] ] arrayByAddingObjectsFromArray:groups] : groups;
   });
-  NSArray<TsubasaSettingSection*>* all = @[ general, spaces, layout, links, passwords, boosts, agents, about ];
+  // Memory (tsubasa_memory.mm). After About, whose place in the list others know; the sidebar puts it
+  // with what Tsubasa does on the web.
+  TsubasaSettingSection* memory = section(@"Memory", @"clock.arrow.circlepath", NSColor.systemOrangeColor, ^NSArray* {
+    TsubasaSettingsWindow* me = weak;
+    const BOOL on = TsubasaMemoryRunning();
+    NSMutableArray* groups = [NSMutableArray array];
+    [groups addObject:[me group:nil
+                           rows:@[ [me row:@"Remember what I read"
+                                    detail:@"The text and a picture of the pages on your screen, so you can go back to them (⌥⌘Y). Only on this Mac, encrypted with a key in your keychain. "
+                                           @"Left out: private windows, pages with a password or card field, sign-in and payment pages, and banks Tsubasa recognises by name."
+                                     words:@"memory rewind remember history read record privacy recall time"
+                                   control:^NSView* {
+                                     return [me toggle:on change:^(BOOL to) {
+                                       if (!TsubasaSetMemoryOn(to)) NSBeep();
+                                       [weak rebuild];
+                                     }];
+                                   }] ]]];
+    if (!on) return groups;
+    static const int kDays[] = {7, 30, 90, 365};
+    NSInteger days = 2;
+    for (NSInteger i = 0; i < 4; ++i) {
+      if (kDays[i] == TsubasaMemoryDays()) days = i;
+    }
+    [groups addObject:[me group:@"What it does"
+                           rows:@[
+                             [me row:@"Rewind"
+                                  detail:@"Your pages as they were: hold ⌥⌘ and scroll, or press ⌥⌘Y. Type there to search what you read."
+                                   words:@"memory rewind time back search"
+                                 control:nil],
+                             [me row:@"Show what changed"
+                                  detail:@"Back on a page, what’s new since you were last there glows, and the page’s grip says how much."
+                                   words:@"memory changes new highlight changed since diff"
+                                 control:^NSView* { return [me toggle:TsubasaMemoryChangesOn() change:^(BOOL to) { TsubasaSetMemoryChanges(to); }]; }],
+                             [me row:@"Mark where a feed ends"
+                                  detail:@"A line above the first post you’ve already seen: below it, there’s nothing new."
+                                   words:@"memory feed end seen caught up line infinite scroll"
+                                 control:^NSView* { return [me toggle:TsubasaMemoryFeedsOn() change:^(BOOL to) { TsubasaSetMemoryFeeds(to); }]; }],
+                             [me row:@"Keep for"
+                                  detail:nil
+                                   words:@"memory keep days week month year how long"
+                                 control:^NSView* {
+                                   return [me choice:@[ @"A week", @"A month", @"3 months", @"A year" ] selected:days change:^(NSInteger i) { TsubasaSetMemoryDays(kDays[i]); }];
+                                 }],
+                           ]]];
+    NSMutableArray* sites = [NSMutableArray array];
+    for (NSString* site in TsubasaMemoryNeverSites()) {
+      [sites addObject:[me row:site detail:nil words:[@"memory never site " stringByAppendingString:site] control:^NSView* {
+               return [me button:@"Remember Again" press:^(NSButton*) { TsubasaMemoryNever(site, NO, ^{ [weak rebuild]; }); }];
+             }]];
+    }
+    [sites addObject:[me row:@"Never remember a site"
+                      detail:@"What’s kept of it is forgotten too. Also in the card under a page’s grip."
+                       words:@"memory never forget site exclude add"
+                     control:^NSView* {
+                       NSTextField* field = [NSTextField textFieldWithString:@""];
+                       field.controlSize = NSControlSizeSmall;
+                       field.font = TsubasaFont(12.5, NSFontWeightRegular);
+                       field.bezelStyle = NSTextFieldRoundedBezel;
+                       field.placeholderString = @"example.com";
+                       field.frameSize = NSMakeSize(170, 22);
+                       field.target = [me action:^(NSTextField* from) {
+                         NSString* t = [from.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].lowercaseString;
+                         NSString* host = [NSURL URLWithString:[t containsString:@"://"] ? t : [@"https://" stringByAppendingString:t]].host;
+                         if ([host hasPrefix:@"www."]) host = [host substringFromIndex:4];
+                         if (!t.length) return;
+                         if (![host containsString:@"."]) return NSBeep();
+                         TsubasaMemoryNever(host, YES, ^{ [weak rebuild]; });
+                       }];
+                       field.action = @selector(fire:);
+                       return field;
+                     }]];
+    [groups addObject:[me group:@"Never remembered" rows:sites]];
+    void (^forget)(NSString*, NSDictionary*) = ^(NSString* what, NSDictionary* args) {
+      TsubasaSettingsWindow* me2 = weak;
+      if (!me2) return;
+      NSAlert* a = [[NSAlert alloc] init];
+      a.messageText = [NSString stringWithFormat:@"Forget %@?", what];
+      a.informativeText = @"It can’t be brought back. Your browsing history isn’t touched.";
+      [a addButtonWithTitle:@"Forget"].hasDestructiveAction = YES;
+      [a addButtonWithTitle:@"Cancel"];
+      [a beginSheetModalForWindow:me2->_window completionHandler:^(NSModalResponse r) {
+        if (r == NSAlertFirstButtonReturn) TsubasaMemoryForget(args, ^{ [weak rebuild]; });
+      }];
+    };
+    [groups addObject:[me group:@"Forget"
+                           rows:@[ [me row:@"What’s remembered"
+                                    detail:@"The last hour, today, or all of it."
+                                     words:@"memory forget delete clear erase everything hour today"
+                                   control:^NSView* {
+                                     const double now = NSDate.date.timeIntervalSince1970;
+                                     const double today = [NSCalendar.currentCalendar startOfDayForDate:NSDate.date].timeIntervalSince1970;
+                                     return HStack(@[
+                                       [me button:@"Last Hour" press:^(NSButton*) { forget(@"the last hour", @{@"since" : @(now - 3600)}); }],
+                                       [me button:@"Today" press:^(NSButton*) { forget(@"today", @{@"since" : @(today)}); }],
+                                       [me button:@"Everything…" press:^(NSButton*) { forget(@"everything Tsubasa remembers", @{}); }],
+                                     ]);
+                                   }] ]]];
+    return groups;
+  });
+  NSArray<TsubasaSettingSection*>* all = @[ general, spaces, layout, links, passwords, boosts, agents, about, memory ];
   for (TsubasaSettingSection* x in all) x.detail = details[x.name];
   return all;
 }
@@ -1970,10 +2070,10 @@ static NSString* HostOrURL(NSString* url) {
 
 - (void)show:(int)tab {
   if (!_window) [self build];
-  // 0 this space, 1 layout, 2 behaviour (the old tabs' numbers), 3 passwords, 4 boosts, 5 about.
-  const NSInteger sections[] = {1, 2, 0, 4, 5, 7};
+  // 0 this space, 1 layout, 2 behaviour (the old tabs' numbers), 3 passwords, 4 boosts, 5 about, 6 memory.
+  const NSInteger sections[] = {1, 2, 0, 4, 5, 7, 8};
   _search.stringValue = @"";
-  [self select:sections[std::clamp(tab, 0, 5)]];
+  [self select:sections[std::clamp(tab, 0, 6)]];
   NSWindow* host = _host.window;
   const NSRect hf = host.frame;
   if (!_window.visible) {

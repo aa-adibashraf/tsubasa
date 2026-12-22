@@ -1553,6 +1553,9 @@ static const CGFloat kDevRing = 6;
 - (void)setPip:(int)state;
 // The boosts on the page (TsubasaBoostsTabState; nil: none): a wand, red when one broke.
 - (void)setBoosts:(nullable NSDictionary*)state;
+// How much on the page is new since it was last read (Memory): a spark with the count, and a warm
+// dot on the closed pill.
+- (void)setNews:(int)count;
 // The page loading (0–1; < 0: not): a small ring beside the pill spins and fills, then fades.
 - (void)setLoading:(float)progress;
 // A word from Tsubasa about the page (⌘⇧C's "Copied without trackers"): the pill widens into a
@@ -1651,6 +1654,10 @@ static const CGFloat kDevRing = 6;
   BOOL _pinnedNow;
   int _pipState;
   TsubasaControl* _boost;
+  TsubasaControl* _news;
+  NSTextField* _newsLabel;
+  CALayer* _newsDot;
+  int _newsCount;
   int _boostCount;
   BOOL _boostBroken, _boostPeek;
   NSTextField* _shieldCount;
@@ -1776,6 +1783,17 @@ static const CGFloat kDevRing = 6;
     _pip = [self control:^(TsubasaGrip* g) { [g.host togglePipForTab:g.tab]; }];
     _boost = [self control:^(TsubasaGrip* g) { [g showBoostMenu]; }];
     _boost.hidden = YES;
+    _news = [self control:^(TsubasaGrip* g) { TsubasaMemoryNext(g.tab); }];
+    _news.hidden = YES;
+    _newsLabel = TsubasaLabel(@"", TsubasaMono(9.5, NSFontWeightSemibold), NSColor.labelColor);
+    [_news addSubview:_newsLabel];
+    _newsDot = [CALayer layer];
+    _newsDot.backgroundColor = [NSColor colorWithSRGBRed:1.0 green:0.78 blue:0.3 alpha:1].CGColor;
+    _newsDot.shadowColor = _newsDot.backgroundColor;
+    _newsDot.shadowOpacity = 0.9;
+    _newsDot.shadowRadius = 4;
+    _newsDot.shadowOffset = CGSizeZero;
+    _newsDot.opacity = 0;
     _pinButton = [self control:^(TsubasaGrip* g) {
       tsubasa_core_page_do(g.host.core, g.tab, 0);  // pin or unpin (the tab bar moves it)
       [g.host wake];
@@ -2179,6 +2197,7 @@ static const CGFloat kDevRing = 6;
   } buttons[] = {{_back, @"chevron.left"}, {_forward, @"chevron.right"}, {_reload, @"arrow.clockwise"},
                  {_shield, _shieldOn ? @"shield.lefthalf.filled" : @"shield.slash"},
                  {_pip, _pipState == 2 ? @"pip.remove" : @"pip.enter"},
+                 {_news, @"sparkle"},
                  {_boost, _boostPeek ? @"eye" : _boostBroken ? @"wand.and.rays" : @"wand.and.stars"},
                  {_pinButton, _pinnedNow ? @"pin.slash" : @"pin"},
                  {_devButton, @"chevron.left.forwardslash.chevron.right"}, {_close, @"xmark"},
@@ -2195,7 +2214,7 @@ static const CGFloat kDevRing = 6;
     }
     iv.contentTintColor = b.c == _devButton && _developer ? TsubasaDeveloperColor() : b.c == _boost && _boostBroken ? NSColor.systemRedColor : ink;
   }
-  for (TsubasaControl* c in @[ _address, _site, _back, _forward, _reload, _shield, _pip, _boost, _pinButton, _width, _devButton, _close ]) {
+  for (TsubasaControl* c in @[ _address, _site, _back, _forward, _reload, _shield, _pip, _boost, _news, _pinButton, _width, _devButton, _close ]) {
     c.hoverFill = TsubasaFg(look, 0.10);
   }
   _shieldCount.font = TsubasaMono(9.5 * ui, NSFontWeightSemibold);
@@ -2234,6 +2253,14 @@ static const CGFloat kDevRing = 6;
   _boost.hidden = _boostCount == 0;
   _boost.frame = NSMakeRect(x, 3, _boostCount ? h : 0, h);
   if (_boostCount) x += h;
+  _news.hidden = _newsCount == 0;
+  _newsLabel.font = TsubasaMono(9.5 * ui, NSFontWeightSemibold);
+  _newsLabel.textColor = TsubasaFg(look, 0.8);
+  _newsLabel.stringValue = _newsCount ? [NSString stringWithFormat:@"%d", _newsCount] : @"";
+  const CGFloat nw = _newsCount ? h + std::ceil(TsubasaTextWidth(_newsLabel)) + 4 : 0, nh = _newsLabel.intrinsicContentSize.height;
+  _news.frame = NSMakeRect(x, 3, nw, h);
+  _newsLabel.frame = NSMakeRect(h - 5, (h - nh) / 2, std::max<CGFloat>(0, nw - h + 4), nh);
+  x += nw;
   x += 2;
   const CGFloat ww = round(34 * ui);
   _width.frame = NSMakeRect(x, 3, ww, h);
@@ -2246,7 +2273,7 @@ static const CGFloat kDevRing = 6;
   x += h;
   _close.frame = NSMakeRect(x, 3, h, h);
   x += h + pad;
-  for (TsubasaControl* c in @[ _site, _back, _forward, _reload, _shield, _pip, _boost, _pinButton, _devButton, _close ]) {
+  for (TsubasaControl* c in @[ _site, _back, _forward, _reload, _shield, _pip, _boost, _news, _pinButton, _devButton, _close ]) {
     NSImageView* iv = c.subviews.firstObject;
     iv.frame = NSMakeRect(0, 0, h, h);
   }
@@ -2294,6 +2321,16 @@ static const CGFloat kDevRing = 6;
   }
   _findWidth = fx + pad;
   [self layoutPill:NO];
+}
+
+- (void)setNews:(int)count {
+  if (count == _newsCount) return;
+  _newsCount = count;
+  _news.toolTip = [NSString stringWithFormat:@"%d new since you were last here: click for the next", count];
+  if (!_newsDot.superlayer) [self.layer addSublayer:_newsDot];
+  _key = nil;  // laid out again with it
+  [self.host relist];
+  [self layoutPill:YES];
 }
 
 - (void)toast:(NSString*)text symbol:(NSString*)symbol {
@@ -2468,6 +2505,12 @@ static const CGFloat kDevRing = 6;
   const NSRect ringFrame = NSMakeRect(NSMaxX(pill) - kGripClosedH / 2 - ring / 2, (kGripClosedH - ring) / 2, ring, ring);
   const BOOL ringShown = _loading && !_open && !_finding && !toast;
   _controls.frame = controls;
+  if (_newsDot.superlayer) {
+    const CGFloat d = round(7 * _ui);
+    _newsDot.frame = CGRectMake(kGripClosedW + pinExtra + lead + trail - d + round((W - (kGripClosedW + pinExtra + lead + trail)) / 2) + 2, -2, d, d);
+    _newsDot.cornerRadius = d / 2;
+    _newsDot.opacity = _newsCount && !_open && !_finding && !toast ? 1 : 0;
+  }
   if (!animated) {
     _pill.frame = pill;
     if (_loadRing) {
@@ -2989,6 +3032,14 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
 
 - (void)endFindIn:(TsubasaTab)tab {
   [_grips[@(tab)] endFind];
+}
+
+- (void)setNews:(int)count forTab:(TsubasaTab)tab {
+  [_grips[@(tab)] setNews:count];
+}
+
+- (nullable NSView*)gripOf:(TsubasaTab)tab {
+  return _grips[@(tab)];
 }
 
 - (BOOL)toastIn:(TsubasaTab)tab text:(NSString*)text symbol:(NSString*)symbol {

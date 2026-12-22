@@ -105,6 +105,10 @@ pub enum Show {
     Print,
     /// A new private window.
     PrivateWindow,
+    /// The strip as it was, and searching what was read.
+    Rewind,
+    /// The next thing on the focused page that's new since it was last read.
+    NextChange,
 }
 
 /// Seconds since the Unix epoch.
@@ -1918,14 +1922,16 @@ impl Tsubasa {
                 None => return false,
             },
             Cmd::RecentPages => self.commands.push(Command::Show(Show::Switcher(1))),
+            Cmd::Rewind => self.commands.push(Command::Show(Show::Rewind)),
             Cmd::PrivateWindow => self.commands.push(Command::Show(Show::PrivateWindow)),
-            Cmd::Bookmark | Cmd::Reader | Cmd::Print => {
+            Cmd::Bookmark | Cmd::Reader | Cmd::Print | Cmd::NextChange => {
                 if focus.is_none() {
                     return false;
                 }
                 self.commands.push(Command::Show(match c {
                     Cmd::Bookmark => Show::Bookmark,
                     Cmd::Reader => Show::Reader,
+                    Cmd::NextChange => Show::NextChange,
                     _ => Show::Print,
                 }));
             }

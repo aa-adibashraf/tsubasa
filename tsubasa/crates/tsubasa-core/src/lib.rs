@@ -9,6 +9,7 @@ pub mod cleanlink;
 pub mod import;
 pub mod keymap;
 pub mod layout;
+pub mod memory;
 pub mod model;
 pub mod panel;
 pub mod sample;

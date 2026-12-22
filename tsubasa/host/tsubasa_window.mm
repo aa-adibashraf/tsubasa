@@ -1257,7 +1257,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   const BOOL lost = r == nil || r == _window || r == content ||
                     ([r isKindOfClass:NSView.class] && content != _root && ![(NSView*)r isDescendantOf:_root] &&
                      [(NSView*)r isDescendantOf:content]);
-  if (!lost || _panel.shown || _files.shown || _bar.renaming) return;
+  if (!lost || _panel.shown || _files.shown || _bar.renaming || TsubasaRewindShown()) return;
   NSView* page = TsubasaKeyViewIn([_strip columnOf:_focused]);
   if (!page) return;
   if (getenv("TSUBASA_DEBUG_KEYS")) {
@@ -1679,6 +1679,29 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
 - (void)boostsChanged {
   _needsLists = YES;
   [self wake];
+}
+
+- (void)setNews:(int)count forTab:(TsubasaTab)tab {
+  [_strip setNews:count forTab:tab];
+}
+
+- (void)pictureOfTab:(TsubasaTab)tab size:(NSSize)size done:(void (^)(NSImage*))done {
+  [self captureTab:tab size:size done:done];
+}
+
+// Rewind, over everything (not in a private window: nothing in it is kept).
+- (void)rewind {
+  if (_private) {
+    [self privateBeep];
+    return;
+  }
+  [_bar closePopover];
+  // Once the panel or menu it came from has gone.
+  __weak TsubasaWindowController* weak = self;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    TsubasaWindowController* me = weak;
+    if (me) TsubasaRewindToggle(me, me->_root);
+  });
 }
 
 - (void)boostToast:(NSString*)text symbol:(NSString*)symbol tab:(TsubasaTab)tab {
@@ -2179,6 +2202,47 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
           const NSRect f = v.window ? [v convertRect:v.bounds toView:nil] : NSZeroRect;
           said = [said stringByAppendingFormat:@"[page %@ of %u: %@, page at %@]", t, [me tsubasaTestPageCount], NSStringFromRect(f), NSStringFromRect([me windowFrameOfTab:t.unsignedLongLongValue])];
         }
+      } else if ([what isEqualToString:@"rewind"]) {
+        said = TsubasaRewindTest();
+        [me rewind];
+      } else if ([what hasPrefix:@"go="]) {
+        // To the page whose address has this in it.
+        std::vector<TsubasaPageInfo> pages(256);
+        pages.resize(tsubasa_core_pages(me->_core, 0, pages.data(), 256));
+        for (const TsubasaPageInfo& p : pages) {
+          if (![@(p.url ?: "") containsString:[what substringFromIndex:3]]) continue;
+          tsubasa_core_focus(me->_core, p.id);
+          said = @(p.url);
+          break;
+        }
+        [me wake];
+      } else if ([what hasPrefix:@"settings="]) {
+        [me showSettings:[what substringFromIndex:9].intValue];
+      } else if ([what hasPrefix:@"snapkey="]) {
+        // The window in front of the others (Settings), as a picture.
+        for (NSWindow* w in NSApp.orderedWindows) {
+          if (w == me->_window || !w.visible || w.frame.size.width < 400) continue;
+          said = @([me snapshot:w to:[what substringFromIndex:8]]).stringValue;
+          break;
+        }
+      } else if ([what isEqualToString:@"rewound"]) {
+        said = TsubasaRewindTest();
+      } else if ([what isEqualToString:@"news"]) {
+        TsubasaMemoryNext(tab);
+      } else if ([what isEqualToString:@"card"]) {
+        TsubasaShowSiteCard(me, tab, [me->_strip gripOf:tab]);
+      } else if ([what hasPrefix:@"cardpress="]) {
+        said = TsubasaSiteCardTest([what substringFromIndex:10]);
+      } else if ([what hasPrefix:@"type="] || [what hasPrefix:@"code="]) {
+        // Characters, or a key by its code, sent to the window.
+        const BOOL code = [what hasPrefix:@"code="];
+        NSString* t = [what substringFromIndex:5];
+        for (NSUInteger i = 0; i < (code ? 1 : t.length); ++i) {
+          NSString* ch = code ? @"" : [t substringWithRange:NSMakeRange(i, 1)];
+          [NSApp sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+                                                 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:me->_window.windowNumber context:nil
+                                                characters:ch charactersIgnoringModifiers:ch isARepeat:NO keyCode:code ? (unsigned short)t.intValue : 0]];
+        }
       } else if ([what isEqualToString:@"title"]) {
         said = me->_window.title;
       } else if ([what isEqualToString:@"peek"]) {
@@ -2224,6 +2288,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   // Once per launch, with the real browser (not tests or benches, which have no store).
   TsubasaStartUpdates();
   TsubasaStartCrashReports();
+  TsubasaStartMemory(path.stringByDeletingLastPathComponent, self, self.delegate);
   {
     // Unseen pages go to sleep: a look every 5 minutes. TSUBASA_TEST_AUTOSLEEP=<s> looks every 2 s,
     // for pages out of sight that long, and says how many.
@@ -3065,6 +3130,8 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
     case 23: _focused ? [self toggleBookmarkForTab:_focused] : NSBeep(); return;
     case 24: _focused ? [self toggleReaderForTab:_focused] : NSBeep(); return;
     case 25: _focused ? [self printTab:_focused] : NSBeep(); return;
+    case 27: [self rewind]; return;
+    case 28: _focused ? TsubasaMemoryNext(_focused) : NSBeep(); return;
     case 26: {
       id<TsubasaWindowDelegate> d = self.delegate;
       if ([d respondsToSelector:@selector(tsubasaNewPrivateWindow)]) [d tsubasaNewPrivateWindow];
@@ -3952,10 +4019,14 @@ static NSString* TsubasaClipboardText(void) {
 }
 
 - (BOOL)snapshotTo:(NSString*)path {
+  return [self snapshot:_window to:path];
+}
+
+- (BOOL)snapshot:(NSWindow*)window to:(NSString*)path {
   auto create = reinterpret_cast<CreateWindowImageFn>(dlsym(RTLD_DEFAULT, "CGWindowListCreateImage"));
   if (!create) return NO;
   // kCGWindowListOptionIncludingWindow; bounds ignore framing, best resolution.
-  CGImageRef image = create(CGRectNull, 1 << 3, static_cast<uint32_t>(_window.windowNumber), 1 | (1 << 3));
+  CGImageRef image = create(CGRectNull, 1 << 3, static_cast<uint32_t>(window.windowNumber), 1 | (1 << 3));
   if (!image) return NO;
   NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
   CGImageRelease(image);
@@ -3982,6 +4053,7 @@ static NSString* TsubasaClipboardText(void) {
             r ? NSStringFromClass(r.class).UTF8String : "(none)", _panel.shown, _files.shown, _overlays.peekShown,
             _strip.overviewShown, _overlays.switcherShown);
   }
+  if (const int rewind = TsubasaRewindKey(event)) return rewind == 1;
   // The file picker has the keyboard: its field gets keys; Tsubasa's and Chrome's shortcuts
   // wait (but the field's editing keys work).
   if (_files.shown) {
@@ -4108,6 +4180,19 @@ static NSString* TsubasaClipboardText(void) {
   if (!_core) return NO;
   const BOOL momentum = event.momentumPhase != NSEventPhaseNone;
   const NSEventPhase phase = event.phase;
+  // ⌥⌘ and a scroll goes back in time; once there, any scroll does (its results scroll themselves).
+  if (!TsubasaRewindShown() && !_private && !_panel.shown && !_files.shown && !momentum && (event.scrollingDeltaX || event.scrollingDeltaY) &&
+      (event.modifierFlags & (NSEventModifierFlagOption | NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagShift)) ==
+          (NSEventModifierFlagOption | NSEventModifierFlagCommand)) {
+    TsubasaRewindToggle(self, _root);
+    _scrollGestureOver = YES;
+    return YES;
+  }
+  if (TsubasaRewindShown()) {
+    if ([self hitAt:event.locationInWindow].enclosingScrollView) return NO;
+    TsubasaRewindScroll(event);
+    return YES;
+  }
   const BOOL phaseless = !momentum && phase == NSEventPhaseNone;
   const BOOL starts =
       !momentum && ((phase & NSEventPhaseMayBegin) || ((phase & NSEventPhaseBegan) && _scrollGestureOver));

@@ -17,6 +17,7 @@
 #ifndef TSUBASA_CORE_H_
 #define TSUBASA_CORE_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -140,7 +141,8 @@ enum {
                          // focused page already in its field), 21 the agent chats' list,
                          // 22 picture in picture on/off for the focused page,
                          // 23 bookmark the focused page (or take it away), 24 Reader
-                         // on/off for it, 25 print it, 26 a new private window
+                         // on/off for it, 25 print it, 26 a new private window,
+                         // 27 Rewind, 28 the next change on it
   kTsubasaCmdOpenMini = 11, // text (may be empty): a new tab for the mini window
   // The History scope: pages from history matching text (empty: all), newest first, visited
   // before id (milliseconds since the Unix epoch; 0: now). Answer with tsubasa_core_panel_history
@@ -642,6 +644,30 @@ const char* tsubasa_applepw_logins(TsubasaApplePasswords*, const char* host);
 const char* tsubasa_applepw_password(TsubasaApplePasswords*, const char* site, const char* user);
 const char* tsubasa_applepw_save(TsubasaApplePasswords*, const char* host, const char* user, const char* password);
 uint32_t tsubasa_applepw_paired(TsubasaApplePasswords*);
+
+// What was read (memory.rs): the pages visited, the strip through the day, what was seen of feeds. A
+// file of its own, encrypted with `key` (32 bytes; another key than it was made with: it starts
+// empty). NULL if it can't be opened. Any thread, one call at a time.
+typedef struct TsubasaMemory TsubasaMemory;
+TsubasaMemory* tsubasa_memory_open(const char* path, const uint8_t* key);
+void tsubasa_memory_close(TsubasaMemory*);
+// A request with JSON arguments, answered in JSON (NULL: it failed), freed with tsubasa_shield_free.
+// Times are seconds since 1970.
+//   visit    {id?, url, title, text, marks, space, at} + picture → {id}: a new visit, or more of one
+//   before   {url, at} → {last, marks} | null: how the page was the last time, before `at`
+//   feed     {feed, items} → {last, seen: [when, 0: never]}
+//   seen     {feed, items, at}
+//   moment   {at, space, pages: [{url, title, w, focus} | {hidden, w}]}: the strip changed
+//   timeline → [at]: when it changed, oldest first
+//   at       {at} → {at, space, pages: [{…, visit}]} | null: the strip then
+//   search   {q, at, limit} → [{id, at, url, title, snippet}]
+//   forget   {visit} | {site} | {since} | {}: everything
+//   never    {add?, remove?} → [site]: never remembered
+//   prune    {before}
+//   stats    → {visits, first, bytes}
+char* tsubasa_memory_call(TsubasaMemory*, const char* op, const char* args, const uint8_t* picture, size_t length);
+uint8_t* tsubasa_memory_picture(TsubasaMemory*, int64_t visit, size_t* length);
+void tsubasa_memory_free(uint8_t* bytes, size_t length);
 
 #ifdef __cplusplus
 }

@@ -34,11 +34,12 @@ NSString* Library() {
 // Closes Reader if it's open ("off"); says whether Defuddle is in this page already ("ready", "need").
 NSString* const kToggle = @R"JS((() => {
   const open = globalThis.__tsubasaReader;
-  if (open && open.isConnected) { open.remove(); return 'off'; }
+  if (open && open.isConnected && !open.leaving) { open.leave(); return 'off'; }
+  if (open && open.isConnected) open.remove();
   return typeof Defuddle === 'undefined' ? 'need' : 'ready';
 })())JS";
 
-NSString* const kIsOpen = @"!!(globalThis.__tsubasaReader && globalThis.__tsubasaReader.isConnected)";
+NSString* const kIsOpen = @"!!(globalThis.__tsubasaReader && globalThis.__tsubasaReader.isConnected && !globalThis.__tsubasaReader.leaving)";
 
 // Shows the article; "none" when there's nothing to read. LOOK is the look as JSON.
 NSString* const kShow = @R"JS(((look) => {
@@ -74,7 +75,8 @@ NSString* const kShow = @R"JS(((look) => {
       padding: 64px 28px 120px; box-sizing: border-box; overflow: auto; overscroll-behavior: contain; outline: none;
       background: var(--bg); color: var(--fg); font: var(--size)/1.62 -apple-system, system-ui, sans-serif;
       overflow-wrap: break-word; -webkit-font-smoothing: antialiased; }
-    dialog::backdrop { background: var(--bg); }
+    dialog::backdrop { background: transparent; }
+    dialog { transition: background-color .3s, color .3s; }
     dialog, dialog::backdrop { --bg: #fbfbfa; --fg: #1d1d1f; color-scheme: light; }
     dialog.sepia, dialog.sepia::backdrop { --bg: #f6eedd; --fg: #40331f; }
     dialog.dark, dialog.dark::backdrop { --bg: #1b1b1d; --fg: #e3e3e6; color-scheme: dark; }
@@ -121,17 +123,101 @@ NSString* const kShow = @R"JS(((look) => {
   const sheets = document.adoptedStyleSheets;
   document.adoptedStyleSheets = [...sheets, page];
   const gone = host.remove.bind(host);
-  host.remove = () => { document.adoptedStyleSheets = [...document.adoptedStyleSheets].filter((s) => s !== page); gone(); };
+  host.remove = () => { if (!host.isConnected) return; document.adoptedStyleSheets = [...document.adoptedStyleSheets].filter((s) => s !== page); gone(); };
   d.addEventListener('close', () => host.remove());
   // A link to a place in the page: the page has it, not the article.
   d.addEventListener('click', (e) => {
     const a = e.composedPath().find((n) => n.tagName === 'A');
     if (a && a.hash && a.href.split('#')[0] === location.href.split('#')[0]) host.remove();
   });
+  // Where the article is in the page now: Reader grows out of it, and folds back into it.
+  const same = (a, b) => a && b && a === b;
+  const plain = (e) => (e.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const start = (e) => plain(e).slice(0, 80);
+  const samples = [...box.querySelectorAll('p,li,h2,h3,blockquote')].filter((e) => plain(e).length > 30);
+  const wanted = new Map(samples.map((e) => [start(e), e]));
+  const found = [];
+  for (const e of document.querySelectorAll('p,li,h2,h3,blockquote')) {
+    const mine = wanted.get(start(e));
+    if (mine) found.push([e, mine]);
+    if (found.length > 400) break;
+  }
+  const heading = [...document.querySelectorAll('h1,h2')].find((e) => same(plain(e), plain(head.querySelector('h1'))) && e.getBoundingClientRect().width > 0);
+  const place = () => {
+    let l = innerWidth, t = innerHeight, rr = 0, b = 0;
+    for (const e of [heading, ...found.map(([e]) => e)]) {
+      const q = e && e.getBoundingClientRect();
+      if (!q || !q.width || !q.height) continue;
+      l = Math.min(l, q.left); t = Math.min(t, q.top); rr = Math.max(rr, q.right); b = Math.max(b, q.bottom);
+    }
+    if (rr <= l || b <= 0 || t >= innerHeight) { l = innerWidth * .2; rr = innerWidth * .8; t = innerHeight * .12; b = innerHeight; }
+    const pad = 24;
+    return `inset(${Math.max(0, t - pad)}px ${Math.max(0, innerWidth - rr - pad)}px ${Math.max(0, innerHeight - b - pad)}px ${Math.max(0, l - pad)}px round 18px)`;
+  };
+  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  // The paragraph being read (the first one whole on the screen) stays in sight.
+  const reading = scrollY > 200 && found.find(([e]) => { const q = e.getBoundingClientRect(); return q.top >= 40 && q.top < innerHeight * .7; });
   document.documentElement.append(host);
+  const from = place();
   d.showModal();
-  d.focus();
-  d.scrollTop = 0;
+  d.focus({ preventScroll: true });
+  d.scrollTop = reading ? Math.max(0, reading[1].getBoundingClientRect().top - reading[0].getBoundingClientRect().top + d.scrollTop) : 0;
+  const ease = 'cubic-bezier(.22,.9,.24,1)';
+  const title = head.querySelector('h1');
+  const letters = (e) => { const r = document.createRange(); r.selectNodeContents(e); return r.getBoundingClientRect(); };
+  // The title's flight, from the page's own to Reader's (or back): the same words, laid exactly over
+  // the page's at its end of it, in their colour. The page's own hides meanwhile.
+  const flight = () => {
+    const a = heading && letters(heading), z = letters(title);
+    if (!a || !a.width || !z.width || a.bottom < 0 || a.top > innerHeight || z.bottom < 0) return null;
+    const k = Math.min(4, Math.max(.3, a.width / z.width));
+    // Set over different lines, the words can't lie on each other.
+    if (Math.abs(a.height / k - z.height) > z.height * .45) return null;
+    return { transform: `translate(${a.left - z.left}px, ${a.top + a.height / 2 - z.top - (z.height * k) / 2 + (z.top - title.getBoundingClientRect().top) * (1 - k)}px) scale(${k})`, transformOrigin: '0 0', color: getComputedStyle(heading).color };
+  };
+  const hide = (e, ms) => e.animate([{ opacity: 0, outlineOffset: '0px' }, { opacity: 0, outlineOffset: '1px' }], { duration: ms });
+  const paper = () => getComputedStyle(d).backgroundColor;
+  const clear = (c) => c.replace(/^rgb\(([^)]*)\)$/, (_, v) => `rgba(${v.replace(/\s+/g, ',').replace(/,+/g, ',')},0)`);
+  const texts = () => [...head.querySelectorAll('p'), ...box.children].filter((e) => { const q = e.getBoundingClientRect(); return q.bottom > 0 && q.top < innerHeight; }).slice(0, 24);
+  if (calm) {
+    d.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160 });
+  } else {
+    // The article's own place turns to paper at once, and the paper opens out over the page.
+    const full = 'inset(0px 0px 0px 0px round 0px)', c = paper(), ms = 520;
+    d.animate([{ backgroundColor: clear(c) }, { backgroundColor: c }], { duration: 130, easing: 'ease-out' });
+    d.animate([{ clipPath: from }, { clipPath: full }], { duration: ms, easing: 'cubic-bezier(.3,.7,.15,1)' });
+    const f = flight();
+    if (f) hide(heading, ms);
+    title.animate([f || { transform: 'translateY(14px)', opacity: 0 }, { transform: 'none', transformOrigin: '0 0' }], { duration: ms, easing: 'cubic-bezier(.3,.7,.15,1)' });
+    // The text settles onto it, a line after another. (The outline, which there isn't, keeps this in
+    // step with the paper: with only what the compositor can animate, it would run ahead of it.)
+    texts().forEach((e, n) => e.animate([{ transform: 'translateY(16px)', opacity: 0, outlineOffset: '0px' }, { transform: 'none', opacity: getComputedStyle(e).opacity, outlineOffset: '1px' }],
+                                        { duration: 420, delay: 130 + 26 * n, easing: ease, fill: 'backwards' }));
+  }
+  host.leave = () => {
+    if (host.leaving) return;
+    host.leaving = true;
+    const end = () => host.remove();
+    d.style.pointerEvents = 'none';
+    let a;
+    if (calm) {
+      a = d.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 140, fill: 'forwards' });
+    } else {
+      // Back the same way: the text goes, the paper folds to the article's place, and the page is there.
+      const c = paper(), ms = 340, back = 'cubic-bezier(.45,0,.2,1)';
+      const f = flight();
+      for (const e of texts()) e.animate([{ outlineOffset: '0px' }, { opacity: 0, outlineOffset: '1px' }], { duration: 110, fill: 'forwards' });
+      if (f) hide(heading, ms);
+      title.animate(f ? [{ transform: 'none', transformOrigin: '0 0' }, f] : [{}, { opacity: 0 }], { duration: f ? ms : 110, easing: back, fill: 'forwards' });
+      d.animate([{ backgroundColor: c }, { backgroundColor: c, offset: .5 }, { backgroundColor: clear(c) }], { duration: ms, fill: 'forwards' });
+      a = d.animate([{ clipPath: 'inset(0px 0px 0px 0px round 0px)' }, { clipPath: place() }], { duration: ms, easing: back, fill: 'forwards' });
+    }
+    a.onfinish = a.oncancel = end;
+    // Off screen nothing animates: it goes all the same.
+    setTimeout(end, 700);
+  };
+  // Esc folds it back too, rather than cutting.
+  d.addEventListener('cancel', (e) => { e.preventDefault(); host.leave(); });
   globalThis.__tsubasaReader = host;
   return 'on';
 })(LOOK))JS";

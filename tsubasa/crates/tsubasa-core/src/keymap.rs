@@ -119,6 +119,8 @@ pub const KEYMAP: &[Binding] = &[
     b(K::Text("d"), true, false, Action::Cmd(Cmd::Bookmark), R),
     b(K::Text("b"), true, true, Action::Cmd(Cmd::Bookmarks), R),
     b(K::Text("r"), true, true, Action::Cmd(Cmd::Reader), R),
+    // Beside ⌘Y, history.
+    b(K::Text("y"), true, true, Action::Cmd(Cmd::Rewind), R),
     ctrl(K::Tab, Action::Switcher(1)),
     Binding { key: K::Tab, cmd: false, alt: false, ctrl: true, shift: true, action: Action::Switcher(-1), owner: R, shown: false },
     ctrl(K::Text("1"), Action::Space(0)),

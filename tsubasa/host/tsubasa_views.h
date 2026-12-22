@@ -99,6 +99,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setAgentTaskTab:(TsubasaTab)tab;
 // The page an agent is on now (its ring, inner glow and named pointer); 0: none.
 - (TsubasaTab)agentInUseTab;
+// Memory (tsubasa_memory.mm): how many things on a page are new since it was last read (its grip
+// says so), and a picture of a page, fitted in `size` points (drawn at 2x).
+- (void)setNews:(int)count forTab:(TsubasaTab)tab;
+- (void)pictureOfTab:(TsubasaTab)tab size:(NSSize)size done:(void (^)(NSImage* _Nullable image))done;
 // The agent chat changed what its capsule (in the bar) shows.
 - (void)agentChatChanged;
 // Page watches changed (the bar's dots on watched pages).
@@ -245,6 +249,7 @@ void TsubasaSetReaderLook(NSDictionary<NSString*, id>* look, id<TsubasaWindowDel
 
 void TsubasaShowSiteCard(id<TsubasaViewsHost> host, TsubasaTab tab, NSView* anchor);
 BOOL TsubasaSiteCardShownFor(TsubasaTab tab);
+NSString* TsubasaSiteCardTest(NSString* word);  // presses the card's control of that name; its size
 void TsubasaCloseSiteCard(void);
 // A page's Developer menu (the grip's </> button, the page menu's Developer submenu).
 NSMenu* TsubasaDeveloperMenu(id<TsubasaViewsHost> host, TsubasaTab tab);
@@ -314,6 +319,8 @@ struct TsubasaLists {
 - (void)closePromptForTab:(TsubasaTab)tab;
 - (void)endFindIn:(TsubasaTab)tab;
 // A short word in a page's grip (it widens into a toast and settles back); NO if it has none showing.
+- (void)setNews:(int)count forTab:(TsubasaTab)tab;
+- (nullable NSView*)gripOf:(TsubasaTab)tab;
 - (BOOL)toastIn:(TsubasaTab)tab text:(NSString*)text symbol:(NSString*)symbol;
 - (void)setFindResultIn:(TsubasaTab)tab ordinal:(int)ordinal count:(int)count;
 - (nullable NSString*)findTextIn:(TsubasaTab)tab;
@@ -506,6 +513,34 @@ void TsubasaStartCrashReports(void);
 NSDictionary* _Nullable TsubasaCrash(void);
 void TsubasaShowCrashReport(NSWindow* _Nullable window, void (^open)(NSString* url));
 void TsubasaForgetCrash(void);
+
+// Memory: what was read, kept on this Mac (tsubasa_memory.mm). Off until the person turns it on.
+void TsubasaStartMemory(NSString* folder, id<TsubasaViewsHost> host, id<TsubasaWindowDelegate> _Nullable browser);
+BOOL TsubasaMemoryOn(void);       // the setting
+BOOL TsubasaMemoryRunning(void);  // and whether it is (its key could be had)
+BOOL TsubasaSetMemoryOn(BOOL on);  // NO: it couldn't
+BOOL TsubasaMemoryChangesOn(void);
+void TsubasaSetMemoryChanges(BOOL on);
+BOOL TsubasaMemoryFeedsOn(void);
+void TsubasaSetMemoryFeeds(BOOL on);
+int TsubasaMemoryDays(void);  // how long it's kept
+void TsubasaSetMemoryDays(int days);
+// A request to the store (tsubasa_memory_call's), a visit's picture, the next new thing on a page.
+void TsubasaMemoryAsk(NSString* op, NSDictionary* _Nullable args, void (^done)(id _Nullable answer));
+void TsubasaMemoryPicture(long long visit, void (^done)(NSImage* _Nullable image));
+void TsubasaMemoryNext(TsubasaTab tab);
+void TsubasaMemoryForget(NSDictionary* what, void (^_Nullable done)(void));
+NSArray<NSString*>* TsubasaMemoryNeverSites(void);
+void TsubasaMemoryNever(NSString* site, BOOL add, void (^_Nullable done)(void));
+int TsubasaMemorySite(NSString* url);  // 1 remembered, 0 never (the person's word), -1 Tsubasa won't
+NSString* TsubasaMemoryWhen(double at);  // "yesterday, 21:04"
+// Rewind: the strip as it was, over the window (tsubasa_rewind.mm).
+void TsubasaRewindToggle(id<TsubasaViewsHost> host, NSView* root);
+BOOL TsubasaRewindShown(void);
+int TsubasaRewindKey(NSEvent* event);  // 0: not showing, 1: taken, -1: its field's
+void TsubasaRewindScroll(NSEvent* event);
+BOOL TsubasaRewindContains(NSView* view);
+NSString* TsubasaRewindTest(void);
 NSString* TsubasaCrashIssueURL(NSString* text);
 
 // Search from anywhere (tsubasa_anywhere.mm): the person's shortcut opens ⌘T over any app.
