@@ -435,7 +435,7 @@ int main(int argc, const char** argv) {
       BOOL folderTest = NO, peekTest = NO, spacesPopTest = NO, unreadTest = NO, pinAwayTest = NO;
       BOOL anywhereTest = NO, settingsTest = NO, manyTabsTest = NO, tabWidthTest = NO, fullscreenTest = NO, cornerTest = NO;
       BOOL completeTest = NO, bookmarkTest = NO, privateTest = NO;
-      BOOL onMain = NO, script = NO, clicks = NO, typing = NO, m5 = NO, sleeps = NO, spaces = NO, themes = NO, panelKeys = NO, segments = NO, overviewSpaces = NO, historyTest = NO, moveTest = NO, findTest = NO, downloadTest = NO, mediaTest = NO, passwordsTest = NO, popupTest = NO, linkTest = NO, pickerTest = NO, renameTest = NO, loginsTest = NO, devTest = NO, closeTest = NO, edgeTest = NO, themeType = NO, deleteSpace = NO, pickFolders = NO, copyLink = NO, appIcons = NO, miniKeys = NO, sideTest = NO, gripTest = NO, axTest = NO, crashTest = NO;
+      BOOL onMain = NO, script = NO, clicks = NO, typing = NO, m5 = NO, sleeps = NO, spaces = NO, themes = NO, panelKeys = NO, segments = NO, overviewSpaces = NO, historyTest = NO, moveTest = NO, findTest = NO, downloadTest = NO, mediaTest = NO, passwordsTest = NO, popupTest = NO, linkTest = NO, pickerTest = NO, renameTest = NO, loginsTest = NO, devTest = NO, closeTest = NO, edgeTest = NO, themeType = NO, deleteSpace = NO, pickFolders = NO, copyLink = NO, appIcons = NO, miniKeys = NO, sideTest = NO, gripTest = NO, axTest = NO, crashTest = NO, rewindTest = NO;
       for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--snap") && i + 1 < argc) snap = @(argv[++i]);
         else if (!strcmp(argv[i], "--main")) onMain = YES;
@@ -475,6 +475,7 @@ int main(int argc, const char** argv) {
         else if (!strcmp(argv[i], "--sidetest")) sideTest = YES;
         else if (!strcmp(argv[i], "--griptest")) gripTest = YES;
         else if (!strcmp(argv[i], "--axtest")) axTest = YES;
+        else if (!strcmp(argv[i], "--rewindtest")) rewindTest = YES;
         else if (!strcmp(argv[i], "--crashtest")) crashTest = YES;
         else if (!strcmp(argv[i], "--closetest")) closeTest = YES;
         else if (!strcmp(argv[i], "--edgetest")) edgeTest = YES;
@@ -1864,6 +1865,53 @@ int main(int argc, const char** argv) {
           check([order() componentsSeparatedByString:@" "].count + 1 == (NSUInteger)before.integerValue, "a tab's Close page closes it");
           fprintf(stderr, "test_host: axtest %s\n", failures ? "FAILED" : "passed");
           exit(failures ? 1 : 0);
+        });
+      } else if (rewindTest) {
+        // Rewind opened and closed every way there is, again and again. checks.sh runs this with
+        // NSZombieEnabled: anything used after it has gone stops the check.
+        auto at = ^(double secs, dispatch_block_t b) {
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), b);
+        };
+        void* lib = dlopen(dylib.fileSystemRepresentation, RTLD_NOW | RTLD_NOLOAD);
+        auto shown = reinterpret_cast<BOOL (*)()>(dlsym(lib, "_Z18TsubasaRewindShownv"));
+        __block int failures = 0, opened = 0;
+        auto key = ^(unsigned short code, NSString* c, NSEventModifierFlags m) {
+          [tsubasa.window sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:m
+                                                    timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:tsubasa.window.windowNumber context:nil
+                                                   characters:c charactersIgnoringModifiers:c isARepeat:NO keyCode:code]];
+        };
+        const NSEventModifierFlags both = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+        __block __weak BOOL (^weakPress)(NSView*, NSString*);
+        BOOL (^press)(NSView*, NSString*) = ^BOOL(NSView* v, NSString* word) {
+          for (NSView* sub in v.subviews) {
+            if ([sub.accessibilityLabel isEqualToString:word] && [sub accessibilityPerformPress]) return YES;
+            if (weakPress(sub, word)) return YES;
+          }
+          return NO;
+        };
+        weakPress = press;
+        for (int i = 0; i < 6; ++i) {
+          at(1.0 + i * 0.9, ^{ key(16, @"y", both); });
+          at(1.4 + i * 0.9, ^{
+            if (shown()) ++opened;
+            // Esc, the shortcut again, its own button, a click on the empty part.
+            if (i % 4 == 0) key(53, @"\x1b", 0);
+            else if (i % 4 == 1) key(16, @"y", both);
+            else if (i % 4 == 2) press(tsubasa.window.contentView, @"Not Now");
+            else {
+              const NSPoint p = NSMakePoint(30, 60);
+              for (NSEventType t : {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp}) {
+                [tsubasa.window sendEvent:[NSEvent mouseEventWithType:t location:p modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                                         windowNumber:tsubasa.window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+              }
+            }
+            if (shown()) ++failures;
+          });
+        }
+        at(6.8, ^{
+          const BOOL ok = opened == 6 && !failures;
+          fprintf(stderr, "test_host: rewindtest opened %d of 6, %d not closed\ntest_host: rewindtest %s\n", opened, failures, ok ? "passed" : "FAILED");
+          exit(ok ? 0 : 1);
         });
       } else if (crashTest && snap) {
         auto at = ^(double secs, dispatch_block_t b) {

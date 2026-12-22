@@ -13,7 +13,8 @@ H=$CARGO_TARGET_DIR/host; B=$R/spike/tools/bench-display.sh
   clang -fobjc-arc -framework AppKit -o $H/offscreen-watch $R/tsubasa/scripts/offscreen-watch.m
 $B start >/dev/null; trap "$B stop >/dev/null" EXIT
 $H/offscreen-watch host/test_host > $O/watch.log & W=$!
-one() { perl -e 'alarm 60; exec @ARGV' $H/test_host $H/libtsubasa_mac.dylib --$1 --snap $O/$1 > $O/$1.log 2>&1; local e=$?
+# Zombies: a thing used after it has gone stops the check, instead of now and then the browser.
+one() { NSZombieEnabled=YES perl -e 'alarm 60; exec @ARGV' $H/test_host $H/libtsubasa_mac.dylib --$1 --snap $O/$1 > $O/$1.log 2>&1; local e=$?
   local bad=$(grep -E "FAIL( |ED)" $O/$1.log | head -5); echo "$1 exit $e${bad:+ $bad}"; [[ $e == 0 && -z $bad ]] || touch $O/failed; }
 rm -f $O/failed; i=0; jobs=()
 for t in $@; do one $t & jobs+=$!; (( ++i % 5 == 0 )) && { wait $jobs; jobs=() }; done; (( $#jobs )) && wait $jobs

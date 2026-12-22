@@ -49,6 +49,10 @@ impl Memory {
         hk.expand(b"tsubasa memory lookup", &mut lookup).map_err(|_| "hkdf")?;
         let db = Connection::open(path)?;
         db.execute_batch(SCHEMA)?;
+        // Marks have a place of their own: a search reads every page's words, and has no use for them.
+        if db.prepare("SELECT marks FROM visits LIMIT 0").is_err() {
+            db.execute_batch("ALTER TABLE visits ADD COLUMN marks BLOB")?;
+        }
         let m = Memory { db, aead: Aes256Gcm::new_from_slice(&seal).map_err(|_| "key")?, lookup };
         let check: Option<Vec<u8>> = m.db.query_row("SELECT v FROM meta WHERE k = 'check'", [], |r| r.get(0)).optional()?;
         if check.is_none_or(|c| m.unseal(&c, "check").is_none()) {
@@ -65,13 +69,7 @@ impl Memory {
         [&nonce[..], &sealed].concat()
     }
 
-    fn unseal(&self, sealed: &[u8], what: &str) -> Option<Vec<u8>> {
-        if sealed.len() < 12 {
-            return None;
-        }
-        let (nonce, rest) = sealed.split_at(12);
-        self.aead.decrypt(Nonce::from_slice(nonce), Payload { msg: rest, aad: what.as_bytes() }).ok()
-    }
+    fn unseal(&self, sealed: &[u8], what: &str) -> Option<Vec<u8>> { unseal(&self.aead, sealed, what) }
 
     fn unseal_json(&self, sealed: &[u8], what: &str) -> Option<Value> { serde_json::from_slice(&self.unseal(sealed, what)?).ok() }
 
@@ -114,27 +112,33 @@ impl Memory {
             return Err("no address".into());
         }
         let at = num(a, "at");
-        let body = json!({"url": url, "title": text(a, "title"), "text": text(a, "text"), "marks": a["marks"], "space": text(a, "space")});
+        let body = json!({"url": url, "title": text(a, "title"), "text": text(a, "text"), "space": text(a, "space")});
         let body = self.seal(body.to_string().as_bytes(), "visit");
+        let marks = self.seal(a["marks"].to_string().as_bytes(), "marks");
         let pic = pic.filter(|p| !p.is_empty()).map(|p| self.seal(p, "pic"));
         let key = self.key("url", &url);
         let id = a["id"].as_i64().unwrap_or(0);
-        if id > 0 && self.db.execute("UPDATE visits SET last = ?2, body = ?3, pic = COALESCE(?4, pic) WHERE id = ?1 AND url = ?5", params![id, at, body, pic, key])? > 0 {
+        if id > 0 && self.db.execute("UPDATE visits SET last = ?2, body = ?3, pic = COALESCE(?4, pic), marks = ?6 WHERE id = ?1 AND url = ?5", params![id, at, body, pic, key, marks])? > 0 {
             return Ok(json!({"id": id}));
         }
-        self.db.execute("INSERT INTO visits (url, first, last, body, pic) VALUES (?1, ?2, ?2, ?3, ?4)", params![key, at, body, pic])?;
+        self.db.execute("INSERT INTO visits (url, first, last, body, pic, marks) VALUES (?1, ?2, ?2, ?3, ?4, ?5)", params![key, at, body, pic, marks])?;
         Ok(json!({"id": self.db.last_insert_rowid()}))
     }
 
     /// How the page was the last time it was left, before `at`: when, and its text's marks.
     fn before(&self, a: &Value) -> Res<Value> {
-        let row: Option<(f64, Vec<u8>)> = self
+        let row: Option<(f64, Vec<u8>, Option<Vec<u8>>)> = self
             .db
-            .query_row("SELECT last, body FROM visits WHERE url = ?1 AND last < ?2 ORDER BY last DESC LIMIT 1", params![self.key("url", &text(a, "url")), num(a, "at")], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+            .query_row("SELECT last, body, marks FROM visits WHERE url = ?1 AND last < ?2 ORDER BY last DESC LIMIT 1", params![self.key("url", &text(a, "url")), num(a, "at")], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .optional()?;
-        Ok(row.and_then(|(last, body)| Some(json!({"last": last, "marks": self.unseal_json(&body, "visit")?["marks"]}))).unwrap_or(Value::Null))
+        // (The first build with Memory kept them in the body.)
+        let marks = |body: &[u8], marks: Option<Vec<u8>>| match marks {
+            Some(m) => self.unseal_json(&m, "marks"),
+            None => Some(self.unseal_json(body, "visit")?["marks"].clone()),
+        };
+        Ok(row.and_then(|(last, body, m)| Some(json!({"last": last, "marks": marks(&body, m)?}))).unwrap_or(Value::Null))
     }
 
     /// Which of a feed's `items` were seen before, and when (0: not), and when it was last open.
@@ -221,37 +225,42 @@ impl Memory {
         let mut q = self.db.prepare("SELECT id, first, body FROM visits ORDER BY first DESC")?;
         let mut rows = q.query([])?;
         let mut best: HashMap<String, (f64, Value)> = HashMap::new();
-        while let Some(r) = rows.next()? {
-            let (id, first): (i64, f64) = (r.get(0)?, r.get(1)?);
-            let Some(v) = self.unseal_json(&r.get::<_, Vec<u8>>(2)?, "visit") else { continue };
-            let (url, title, body) = (text(&v, "url"), text(&v, "title"), text(&v, "text"));
-            let (t, b, u) = (fold(&title), fold(&body), fold(&url));
-            let (mut found, mut score) = (0, 0.0);
-            for w in &words {
-                let n = b.matches(w.as_str()).take(12).count() as f64;
-                let s = f64::from(u8::from(t.contains(w.as_str()))) * 8.0 + f64::from(u8::from(u.contains(w.as_str()))) * 3.0 + (1.0 + n).ln() * 2.0;
-                if s > 0.0 {
-                    found += 1;
-                    score += s;
+        // A few thousand at a time, shared out between the processor's cores.
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+        loop {
+            let mut some: Vec<(i64, f64, Vec<u8>)> = Vec::new();
+            while some.len() < 2000 {
+                let Some(r) = rows.next()? else { break };
+                some.push((r.get(0)?, r.get(1)?, r.get(2)?));
+            }
+            if some.is_empty() {
+                break;
+            }
+            let (words, aead) = (&words, &self.aead);
+            let found: Vec<Hit> = std::thread::scope(|s| {
+                let parts: Vec<_> = some.chunks(some.len().div_ceil(cores)).map(|part| s.spawn(move || part.iter().filter_map(|v| score(aead, v, words, now)).collect::<Vec<_>>())).collect();
+                parts.into_iter().flat_map(|p| p.join().unwrap_or_default()).collect()
+            });
+            for (url, score, hit) in found {
+                if best.get(&url).is_none_or(|(s, _)| *s < score) {
+                    best.insert(url, (score, hit));
                 }
             }
-            if found == 0 || found * 2 < words.len() {
-                continue;
-            }
-            // Pages with every word come before any without; a newer one a little before an older.
-            score += if found == words.len() { 1000.0 } else { found as f64 * 20.0 };
-            score -= ((now - first).max(0.0) / 86_400.0 + 1.0).ln();
-            if best.get(&url).is_some_and(|(s, _)| *s >= score) {
-                continue;
-            }
-            let hit = json!({"id": id, "at": first, "url": url, "title": title, "snippet": snippet(&body, &b, &words)});
-            best.insert(url, (score, hit));
         }
         let mut hits: Vec<(f64, Value)> = best.into_values().collect();
         hits.sort_by(|x, y| y.0.total_cmp(&x.0));
         let all = hits.first().is_some_and(|h| h.0 > 500.0);
         let limit = a["limit"].as_u64().unwrap_or(24) as usize;
-        Ok(json!(hits.into_iter().filter(|h| !all || h.0 > 500.0).take(limit).map(|h| h.1).collect::<Vec<_>>()))
+        // What each said, for the ones that are shown.
+        let mut said = self.db.prepare("SELECT body FROM visits WHERE id = ?1")?;
+        let mut out = Vec::new();
+        for (_, mut hit) in hits.into_iter().filter(|h| !all || h.0 > 500.0).take(limit) {
+            let body: Vec<u8> = said.query_row(params![hit["id"].as_i64()], |r| r.get(0))?;
+            let body = self.unseal_json(&body, "visit").map(|v| text(&v, "text")).unwrap_or_default();
+            hit["snippet"] = json!(snippet(&body, &fold(&body), &words));
+            out.push(hit);
+        }
+        Ok(json!(out))
     }
 
     /// Forgets one `visit`, a `site` (and its subdomains), what's from `since` on, or, with neither, everything.
@@ -377,6 +386,41 @@ impl Memory {
     }
 }
 
+/// An address, how well its page answers, and what to say of it.
+type Hit = (String, f64, Value);
+
+/// How well a visit answers a search; None: it doesn't.
+fn score(aead: &Aes256Gcm, (id, first, body): &(i64, f64, Vec<u8>), words: &[String], now: f64) -> Option<Hit> {
+    let v: Value = serde_json::from_slice(&unseal(aead, body, "visit")?).ok()?;
+    let (url, title) = (text(&v, "url"), text(&v, "title"));
+    let (t, b, u) = (fold(&title), fold(v["text"].as_str().unwrap_or("")), fold(&url));
+    let (mut found, mut score) = (0, 0.0);
+    for w in words {
+        let n = b.matches(w.as_str()).take(12).count() as f64;
+        let s = f64::from(u8::from(t.contains(w.as_str()))) * 8.0 + f64::from(u8::from(u.contains(w.as_str()))) * 3.0 + (1.0 + n).ln() * 2.0;
+        if s > 0.0 {
+            found += 1;
+            score += s;
+        }
+    }
+    if found == 0 || found * 2 < words.len() {
+        return None;
+    }
+    // Pages with every word come before any without; a newer one a little before an older.
+    score += if found == words.len() { 1000.0 } else { found as f64 * 20.0 };
+    score -= ((now - first).max(0.0) / 86_400.0 + 1.0).ln();
+    let hit = json!({"id": id, "at": first, "url": url, "title": title});
+    Some((url, score, hit))
+}
+
+fn unseal(aead: &Aes256Gcm, sealed: &[u8], what: &str) -> Option<Vec<u8>> {
+    if sealed.len() < 12 {
+        return None;
+    }
+    let (nonce, rest) = sealed.split_at(12);
+    aead.decrypt(Nonce::from_slice(nonce), Payload { msg: rest, aad: what.as_bytes() }).ok()
+}
+
 fn text(v: &Value, k: &str) -> String { v[k].as_str().unwrap_or("").to_string() }
 fn num(v: &Value, k: &str) -> f64 { v[k].as_f64().unwrap_or(0.0) }
 
@@ -496,6 +540,21 @@ mod tests {
     }
 
     #[test]
+    fn a_store_from_the_first_build_goes_on() {
+        let (m, path) = fresh("old");
+        // As it was: no marks column, and the marks in the body.
+        let body = m.seal(json!({"url": "https://a.example/", "title": "A", "text": "old words", "marks": [5, 6]}).to_string().as_bytes(), "visit");
+        m.db.execute_batch("ALTER TABLE visits DROP COLUMN marks").unwrap();
+        m.db.execute("INSERT INTO visits (url, first, last, body) VALUES (?1, 1, 2, ?2)", params![m.key("url", "https://a.example/"), body]).unwrap();
+        drop(m);
+        let mut m = Memory::open(&path, &[7; 32]).unwrap();
+        assert_eq!(m.call("before", &json!({"url": "https://a.example/", "at": 9.0}), None).unwrap()["marks"], json!([5, 6]));
+        assert_eq!(m.call("search", &json!({"q": "old words"}), None).unwrap().as_array().unwrap().len(), 1);
+        visit(&mut m, "https://a.example/", "A", "new words", 20.0);
+        assert_eq!(m.call("before", &json!({"url": "https://a.example/", "at": 99.0}), None).unwrap()["marks"], json!([1, 2]));
+    }
+
+    #[test]
     fn a_feed_knows_what_was_seen() {
         let (mut m, _) = fresh("feed");
         let f = "https://news.example/";
@@ -563,6 +622,27 @@ mod tests {
         assert_eq!(m.call("timeline", &Value::Null, None).unwrap(), json!([]));
         assert_eq!(m.call("never", &Value::Null, None).unwrap(), json!(["bank.example"]));
         assert_eq!(m.call("never", &json!({"remove": "bank.example"}), None).unwrap(), json!([]));
+    }
+
+    /// How long a search takes over three months' reading (100 pages a day): run with --release
+    /// --ignored --nocapture.
+    #[test]
+    #[ignore]
+    fn searches_three_months() {
+        let (mut m, path) = fresh("months");
+        let body = "the harbour was quiet that morning and rain came in from the west ".repeat(100);
+        let marks: Vec<u64> = (0..200).map(|i| 9_007_199_254_740_991 - i).collect();
+        m.db.execute_batch("PRAGMA synchronous = OFF; BEGIN").unwrap();
+        for i in 0..9000 {
+            let text = if i % 1000 == 7 { format!("{body} coffee {body}") } else { body.clone() };
+            m.call("visit", &json!({"url": format!("https://a.example/{i}"), "title": "A page", "text": text, "marks": marks, "at": f64::from(i)}), None).unwrap();
+        }
+        m.db.execute_batch("COMMIT").unwrap();
+        let t = std::time::Instant::now();
+        let n = m.call("search", &json!({"q": "coffee harbour", "at": 9000.0}), None).unwrap().as_array().unwrap().len();
+        eprintln!("{n} found in {:?}", t.elapsed());
+        assert_eq!(n, 9);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

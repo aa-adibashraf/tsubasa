@@ -369,6 +369,10 @@ static TsubasaRewind* gRewind;
   _link = nil;
   NSView* v = self.view;
   self.view = nil;
+  // gRewind is all that keeps this alive, and what closed it (a key, a click, the lines below) isn't
+  // done with it yet: it goes once they are.
+  TsubasaRewind* me = self;
+  dispatch_async(dispatch_get_main_queue(), ^{ (void)me.view; });
   if (gRewind == self) gRewind = nil;
   [NSAnimationContext runAnimationGroup:^(NSAnimationContext* c) {
     c.duration = 0.18;

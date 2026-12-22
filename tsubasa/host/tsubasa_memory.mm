@@ -249,8 +249,8 @@ static TsubasaMemoryKeeper* gKeeper;
     if (done) done(nil);
     return;
   }
-  NSString* json = args ? Json(args) : @"null";
   dispatch_async(_queue, ^{
+    NSString* json = args ? Json(args) : @"null";
     char* out = tsubasa_memory_call(store, op.UTF8String, json.UTF8String, static_cast<const uint8_t*>(picture.bytes), picture.length);
     id answer = out ? [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:out length:strlen(out)] options:NSJSONReadingFragmentsAllowed error:nil] : nil;
     if (out) tsubasa_shield_free(out);
@@ -462,9 +462,18 @@ static TsubasaMemoryKeeper* gKeeper;
       [me.host pictureOfTab:tab size:NSMakeSize(560, 620) done:^(NSImage* image) {
         TsubasaMemoryKeeper* me2 = weak;
         if (!me2) return;
-        [me2 ask:@"visit" args:visit picture:image ? Heic(image) : nil done:^(NSDictionary* kept) {
-          page.visit = (long long)Number([kept isKindOfClass:NSDictionary.class] ? kept[@"id"] : nil);
-        }];
+        // Made smaller off the main thread: it's tens of milliseconds, several frames' worth.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+          NSData* small = image ? Heic(image) : nil;
+          dispatch_async(dispatch_get_main_queue(), ^{
+            TsubasaMemoryKeeper* me3 = weak;
+            // Gone, or not to be remembered after all, while it was made.
+            if (!me3 || me3->_pages[@(tab)] != page || page.skip) return;
+            [me3 ask:@"visit" args:visit picture:small done:^(NSDictionary* kept) {
+              page.visit = (long long)Number([kept isKindOfClass:NSDictionary.class] ? kept[@"id"] : nil);
+            }];
+          });
+        });
       }];
     }];
   }
