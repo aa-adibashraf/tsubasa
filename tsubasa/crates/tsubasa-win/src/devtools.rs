@@ -72,6 +72,7 @@ impl State {
         let had = d.open();
         d.let_go();
         d.page = page;
+        d.shown = false;
         adopt_page(page, d.column);
         if !had {
             self.core.tab_devtools(tab, self.dev_width);
@@ -108,6 +109,7 @@ impl State {
             return;
         }
         let ids: Vec<u64> = self.devtools.keys().copied().collect();
+        let mut said: Vec<(u64, bool)> = vec![];
         for id in ids {
             let p = self.pages.iter().find(|p| p.id == id).cloned();
             let r = p.as_ref().and_then(|p| self.drawer(p));
@@ -124,6 +126,7 @@ impl State {
             let Some(r) = r.filter(|_| d.open()) else {
                 if d.shown {
                     d.shown = false;
+                    said.push((id, false));
                     unsafe {
                         let _ = ShowWindow(d.column, SW_HIDE);
                     }
@@ -137,6 +140,9 @@ impl State {
             let full = px(d.full).max(w);
             unsafe {
                 if d.placed != Some((x, y, w, h)) || !d.shown {
+                    if !d.shown {
+                        said.push((id, true));
+                    }
                     d.placed = Some((x, y, w, h));
                     d.shown = true;
                     let _ = SetWindowPos(d.column, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
@@ -146,6 +152,10 @@ impl State {
                     let _ = SetWindowPos(d.page, None, w - full, 0, full, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS);
                 }
             }
+        }
+        // Chromium draws the tools only while it knows they're seen, as it does pages.
+        for (id, on) in said {
+            self.ask_host("developer", id, serde_json::json!({"action": if on { 6 } else { 7 }}));
         }
     }
 

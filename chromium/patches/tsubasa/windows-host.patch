@@ -109,7 +109,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/page_host_win.cc
-@@ -0,0 +1,1547 @@
+@@ -0,0 +1,1554 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +//
@@ -846,13 +846,16 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +    api_.set_extras(win_, &x);
 +  }
 +
-+  // Links from other apps (none: only Tsubasa asked for): Tsubasa's window forward, each link in
-+  // its mini window (or as a page, for a library that hasn't one).
++  // Links from other apps, each in the mini window, which comes forward by itself (or as a page, for
++  // a library that hasn't one). None: only Tsubasa was asked for, so its window comes forward.
 +  bool External(const std::vector<GURL>& urls) {
 +    if (!win_ || !browser_) {
 +      return false;
 +    }
-+    if (const HWND top = api_.hwnd(win_)) {
++    const bool all_mini = !urls.empty() && api_.open_external && std::ranges::all_of(urls, [](const GURL& url) {
++      return url.is_valid() && url.SchemeIsHTTPOrHTTPS();
++    });
++    if (const HWND top = api_.hwnd(win_); top && !all_mini) {
 +      if (::IsIconic(top)) {
 +        ::ShowWindow(top, SW_RESTORE);
 +      }
@@ -962,7 +965,11 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +    if (index != TabStripModel::kNoTab && model_->active_index() != index) {
 +      model_->ActivateTabAt(index);
 +    }
-+    const HWND top = api_.hwnd(win_);
++    // The window the page is in: Tsubasa's, or its mini window.
++    HWND top = api_.hwnd(win_);
++    if (auto it = pages_.find(contents); it != pages_.end() && ::IsWindowVisible(it->second->hwnd())) {
++      top = ::GetAncestor(it->second->hwnd(), GA_ROOT);
++    }
 +    if (top && ::GetForegroundWindow() != top) {
 +      ::SetForegroundWindow(top);
 +    }
@@ -1897,17 +1904,15 @@ Index: src/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_
 ===================================================================
 --- src.orig/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
 +++ src/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
-@@ -738,6 +738,10 @@
+@@ -848,7 +848,7 @@
  
- void BrowserWebContentsDelegate::ActivateContents(
-     content::WebContents* contents) {
-+  if (tsubasa::g_activate_contents_hook &&
-+      tsubasa::g_activate_contents_hook(contents)) {
-+    return;
-+  }
-   // A WebContents can ask to activate after it's been removed from the
-   // TabStripModel. See https://crbug.com/40679349
-   int index = browser_->GetTabStripModel()->GetIndexOfWebContents(contents);
+ void BrowserWebContentsDelegate::UpdateTargetURL(content::WebContents* source,
+                                                  const GURL& url) {
+-#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+   if (tsubasa::g_target_url_hook && tsubasa::g_target_url_hook(source, url)) {
+     return;
+   }
 Index: src/ui/views/controls/webview/webview.cc
 ===================================================================
 --- src.orig/ui/views/controls/webview/webview.cc
@@ -2043,7 +2048,7 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/extras_win.cc
-@@ -0,0 +1,990 @@
+@@ -0,0 +1,997 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +
@@ -2852,7 +2857,7 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +}
 +
 +// 0 DevTools, 1 the console, 2 inspect an element, 3 close DevTools, 4 reload without the cache,
-+// 5 view source; the rest are the page's developer settings.
++// 5 view source, 6 and 7 the tools are seen or not; the rest are the page's developer settings.
 +void ExtrasWin::DeveloperAction(content::WebContents* contents, uint64_t tab, int action) {
 +  if (!contents) {
 +    return;
@@ -2886,6 +2891,13 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +    case 5:
 +      if (const GURL url = contents->GetLastCommittedURL(); url.is_valid()) {
 +        ui_.open.Run(GURL("view-source:" + url.spec()), false);
++      }
++      return;
++    case 6:
++    case 7:
++      // The drawer they're in came on screen, or went (as PageHost's Shown for a page).
++      if (devtools) {
++        action == 6 ? devtools->WasShown() : devtools->WasHidden();
 +      }
 +      return;
 +    default: {

@@ -313,8 +313,7 @@ bar, the developer menu and DevTools beside their page, import, page watches, bo
 and agents with `tsubasa-cli` over a named pipe.
 
 Left out: Apple Passwords, Touch ID passkeys, Sign in with Apple, Apple Intelligence titles, Sparkle.
-Still different: there's no update check; a link from another app brings the browser's window forward before its mini window opens (`External` in
-`page_host_win.cc`).
+Still different: there's no update check.
 
 The panel's own window (`search.rs`) and the mini window (`mini.rs`) are each a `Pane`: a topmost
 window with a layer and hits of its own. `State::through` puts its size and hits in the browser
@@ -340,6 +339,13 @@ where a page's window, or what Chromium draws in it, isn't where its column is.
   both the lists and agents now wait for the two (`folder_ready`).
 - **A link opened from an agent's background page landed in the person's space.** The opener is looked
   up as the tab that asked, not the one in front (`RealOpenerOf`).
+
+- **Docked DevTools were blank.** They loaded at the right size, but Chromium thought them hidden and
+  never drew them. The interface now says when a drawer is on screen (`developer` 6 and 7), as it does
+  for pages.
+- **Hovered links had no address.** The shared patch calls `g_target_url_hook` on the Mac only; it's
+  called on Windows too now (in `windows-host.patch`). The other Mac-only uses in the shared patches are
+  Mac features, and the picture-in-picture window's button shapes, which stay Chrome's on Windows.
 
 ### The patch
 
