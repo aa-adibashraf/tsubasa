@@ -49,11 +49,11 @@ let failed = 0;
 const check = (name, ok, more) => { if (!ok) failed++; console.log(`${ok ? '  ok ' : 'FAIL '} ${name}${ok ? '' : `: ${more}`}`); };
 const last = (r, what) => r.said.filter((l) => l.includes(`act ${what}`)).at(-1) || '(nothing)';
 
-const a = await run('3:isolate=1,5:go=/buses,7.5:cut=#dep,10:cuttings,10.5:drag=438 200 538 230,11:cuttings,13:cuttings=update,18:isolate=0,20:cuttings=update,24:cuttings=update,36:cuttings', 37, {},
+const a = await run('3:isolate=1,5:go=/buses,7.5:cut=#dep,10:cuttings,10.5:drag=458 198 558 228,11:cuttings,13:cuttings=update,18:isolate=0,20:cuttings=update,24:cuttings=update,36:cuttings', 37, {},
   [[12, () => (phase = 'own')], [18.5, () => (phase = 'between')], [20.5, () => (phase = 'everyone')], [23.5, () => { gone = true; phase = 'gone'; }]]);
 check('ran to the end', !a.early, `died ${a.early}`);
 const cards = a.said.filter((l) => /act cuttings: /.test(l));
-check('cut out, with its place on the board', /at the board, 1: Next departures 420x120 at \{\{16, 52\}, \{420, 146\}\}/.test(cards[0]), cards[0]);
+check('cut out, with its place on the board and room around it', /at the board, 1: Next departures 420x120 at \{\{16, 52\}, \{440, 1[45]\d\}\}/.test(cards[0]), cards[0]);
 check('resized by its corner, where it was', /at \{\{16, 52\}, \{5\d\d, 1\d\d\}\}/.test(cards[1]), cards[1]);
 const who = (p) => asked.find(([when, path, cookie]) => when === p && path === '/buses' && cookie)?.[2];
 check('brought up to date with the space’s logins', !!who('own'), 'never asked for');

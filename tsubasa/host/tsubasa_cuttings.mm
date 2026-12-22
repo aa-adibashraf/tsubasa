@@ -20,7 +20,9 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <unordered_map>
 #include <vector>
 
 #import "tsubasa_style.h"
@@ -34,7 +36,8 @@ NSString* const kOff = @"TsubasaCuttingsOff";
 constexpr double kFresh = 60;        // seconds a picture is as good as new
 constexpr double kAgainWhile = 300;  // and while the board stays on the screen
 constexpr int kAtOnce = 2;           // pages loaded at a time
-constexpr CGFloat kCaption = 26;
+constexpr CGFloat kCaption = 28;
+constexpr CGFloat kRoom = 16;        // around what was cut tight
 constexpr CGFloat kTop = 52;         // under the board's name
 
 NSString* Library() {
@@ -92,6 +95,86 @@ NSShadow* Shade() {
   return s;
 }
 
+// How a picture's edges are: the colour that's most of them, and how far in from each side something
+// else begins (points, up to 24). So what was cut tight gets some of its page's own colour around
+// it, and what has room already, or runs to its edges (a photo), gets none (nil).
+NSDictionary* EdgesOf(NSImage* image) {
+  CGImageRef cg = [image CGImageForProposedRect:nullptr context:nil hints:nil];
+  const int w = static_cast<int>(image.size.width), h = static_cast<int>(image.size.height);
+  if (!cg || w < 40 || h < 24 || w > 4000 || h > 4000) return nil;
+  std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4);
+  CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGContextRef c = CGBitmapContextCreate(px.data(), w, h, 8, w * 4, rgb, static_cast<uint32_t>(kCGImageAlphaPremultipliedLast));
+  CGColorSpaceRelease(rgb);
+  if (!c) return nil;
+  CGContextDrawImage(c, CGRectMake(0, 0, w, h), cg);
+  CGContextRelease(c);
+  auto at = [&](int x, int y) { return &px[(static_cast<size_t>(y) * w + x) * 4]; };
+  // The commonest colour of the ring `d` points in, and its share of it.
+  auto ring = [&](int d, int out[3]) {
+    std::unordered_map<int, std::array<long, 4>> seen;
+    long n = 0;
+    auto add = [&](int x, int y) {
+      const uint8_t* p = at(x, y);
+      auto& s = seen[(p[0] >> 4) << 8 | (p[1] >> 4) << 4 | p[2] >> 4];
+      s[0] += p[0], s[1] += p[1], s[2] += p[2], ++s[3], ++n;
+    };
+    for (int x = d; x < w - d; ++x) add(x, d), add(x, h - 1 - d);
+    for (int y = d + 1; y < h - 1 - d; ++y) add(d, y), add(w - 1 - d, y);
+    const std::array<long, 4>* most = nullptr;
+    for (const auto& [k, s] : seen) {
+      if (!most || s[3] > (*most)[3]) most = &s;
+    }
+    if (!most || !n) return 0.0;
+    for (int i = 0; i < 3; ++i) out[i] = static_cast<int>((*most)[i] / (*most)[3]);
+    return static_cast<double>((*most)[3]) / n;
+  };
+  auto apart = [](const int a[3], const int b[3]) { return std::abs(a[0] - b[0]) + std::abs(a[1] - b[1]) + std::abs(a[2] - b[2]); };
+  int bg[3] = {}, in[3] = {};
+  double share = ring(0, bg);
+  int from = 0;
+  // A line around it: what counts is inside that.
+  if (const double inner = ring(5, in); share > 0.8 && inner > 0.5 && apart(bg, in) > 14) {
+    std::copy(in, in + 3, bg);
+    share = inner;
+    from = 5;
+  }
+  if (share < 0.45) return nil;
+  auto line = [&](BOOL across, int k) {  // how much of a line isn't the colour
+    const int n = across ? w : h;
+    int other = 0;
+    for (int i = from; i < n - from; ++i) {
+      const uint8_t* p = across ? at(i, k) : at(k, i);
+      const int q[3] = {p[0], p[1], p[2]};
+      if (apart(q, bg) > 40) ++other;
+    }
+    return static_cast<double>(other) / std::max(1, n - 2 * from);
+  };
+  auto room = [&](BOOL across, BOOL far) {
+    const int n = across ? h : w;
+    for (int k = from; k < std::min(24, n / 2); ++k) {
+      const double o = line(across, far ? n - 1 - k : k);
+      if (o > 0.9 && k < from + 3) return -1;  // runs to the edge all along it
+      if (o > 0.004) return k;
+    }
+    return 24;
+  };
+  const int t = room(YES, NO), b = room(YES, YES), l = room(NO, NO), r = room(NO, YES);
+  if (t < 0 || b < 0 || l < 0 || r < 0) return nil;
+  return @{@"bg" : @[ @(bg[0]), @(bg[1]), @(bg[2]) ], @"t" : @(t), @"b" : @(b), @"x" : @(std::min(l, r))};
+}
+
+// A card's picture for its width: where it goes (from the card's top left), and how tall that makes
+// the card above its caption.
+CGFloat Layout(NSDictionary* c, CGFloat width, NSRect* picture) {
+  const CGFloat w = std::max(1.0, Number(c[@"w"])), h = std::max(1.0, Number(c[@"h"]));
+  NSDictionary* e = [c[@"edge"] isKindOfClass:NSDictionary.class] ? c[@"edge"] : nil;
+  const CGFloat x = e ? std::max<CGFloat>(0, kRoom - Number(e[@"x"]) * width / w) : 0, k = (width - 2 * x) / w;
+  const CGFloat t = e ? std::max<CGFloat>(0, kRoom - Number(e[@"t"]) * k) : 0, b = e ? std::max<CGFloat>(0, kRoom - 2 - Number(e[@"b"]) * k) : 0;
+  if (picture) *picture = NSMakeRect(x, t, width - 2 * x, h * k);
+  return round(t + h * k + b);
+}
+
 BOOL Calm() {
   return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
 }
@@ -105,7 +188,7 @@ BOOL Calm() {
 @interface TsubasaCuttingCard : TsubasaControl <TsubasaCursorView>
 @property(copy) NSString* cutting;
 @property(weak) TsubasaCuttings* owner;
-- (void)setPicture:(NSImage*)image animated:(BOOL)animated;
+- (void)setPicture:(NSImage*)image of:(NSDictionary*)c animated:(BOOL)animated;
 - (void)setIcon:(nullable NSImage*)icon letter:(NSString*)letter title:(NSString*)title when:(NSString*)when lost:(BOOL)lost busy:(BOOL)busy look:(const TsubasaLook&)look;
 - (void)fit;  // its parts to its size
 @end
@@ -123,7 +206,8 @@ BOOL Calm() {
   CALayer* _picture;
   TsubasaFavicon* _icon;
   NSTextField *_title, *_when;
-  CGFloat _shape;  // the picture's height for its width
+  CALayer* _foot;  // under the caption
+  NSDictionary* _c;
   NSPoint _down;
   NSRect _was;
   int _drag;  // 0 no, 1 moving, 2 resizing
@@ -132,7 +216,6 @@ BOOL Calm() {
   if ((self = [super initWithFrame:frame])) {
     self.pressScale = 1;
     self.layer.masksToBounds = NO;
-    _shape = 0.6;
     _paper = [[NSView alloc] initWithFrame:NSZeroRect];
     _paper.wantsLayer = YES;
     _paper.layer.cornerRadius = 12;
@@ -145,7 +228,12 @@ BOOL Calm() {
     _picture = [CALayer layer];
     _picture.actions = @{@"bounds" : NSNull.null, @"position" : NSNull.null, @"contents" : NSNull.null};
     _picture.contentsGravity = kCAGravityResizeAspectFill;
+    _picture.masksToBounds = YES;
     [_paper.layer addSublayer:_picture];
+    _foot = [CALayer layer];
+    _foot.actions = @{@"bounds" : NSNull.null, @"position" : NSNull.null};
+    _foot.backgroundColor = [NSColor colorWithWhite:0.12 alpha:0.96].CGColor;
+    [_paper.layer addSublayer:_foot];
     [self addSubview:_paper];
     self.layer.shadowColor = NSColor.blackColor.CGColor;
     self.layer.shadowOpacity = 0.32;
@@ -163,22 +251,29 @@ BOOL Calm() {
   const NSSize s = self.bounds.size;
   _paper.frame = self.bounds;
   // (The paper isn't flipped: its top is its height.)
-  _picture.frame = CGRectMake(0, _paper.layer.contentsAreFlipped ? 0 : kCaption, s.width, s.height - kCaption);
+  const BOOL down = _paper.layer.contentsAreFlipped;
+  NSRect p = NSMakeRect(0, 0, s.width, s.height - kCaption);
+  if (_c) Layout(_c, s.width, &p);
+  _picture.frame = CGRectMake(p.origin.x, down ? p.origin.y : s.height - NSMaxY(p), p.size.width, p.size.height);
+  _foot.frame = CGRectMake(0, down ? s.height - kCaption : 0, s.width, kCaption);
   CGPathRef path = CGPathCreateWithRoundedRect(_paper.frame, std::min<CGFloat>(12, s.width / 2), std::min<CGFloat>(12, std::max<CGFloat>(1, _paper.frame.size.height / 2)), nullptr);
   self.layer.shadowPath = path;
   CGPathRelease(path);
   const CGFloat ww = std::min<CGFloat>(TsubasaTextWidth(_when) + 2, s.width * 0.62);
-  _icon.frame = NSMakeRect(10, 6, 14, 14);
-  _title.frame = NSMakeRect(30, 5, std::max<CGFloat>(0, s.width - 30 - ww - 18), 16);
-  _when.frame = NSMakeRect(s.width - ww - 10, 5, ww, 16);
+  _icon.frame = NSMakeRect(12, 7, 14, 14);
+  _title.frame = NSMakeRect(32, 6, std::max<CGFloat>(0, s.width - 32 - ww - 20), 16);
+  _when.frame = NSMakeRect(s.width - ww - 12, 6, ww, 16);
 }
 - (void)setFrameSize:(NSSize)size {
   [super setFrameSize:size];
   if (_paper) [self fit];
 }
-- (void)setPicture:(NSImage*)image animated:(BOOL)animated {
+- (void)setPicture:(NSImage*)image of:(NSDictionary*)c animated:(BOOL)animated {
   if (!image || image.size.width < 1) return;
-  _shape = image.size.height / image.size.width;
+  _c = c;
+  NSArray* bg = [c[@"edge"] isKindOfClass:NSDictionary.class] ? c[@"edge"][@"bg"] : nil;
+  _paper.layer.backgroundColor = (bg.count == 3 ? [NSColor colorWithSRGBRed:Number(bg[0]) / 255 green:Number(bg[1]) / 255 blue:Number(bg[2]) / 255 alpha:1] : [NSColor colorWithWhite:0.12 alpha:0.94]).CGColor;
+  [self fit];
   if (animated && !Calm()) {
     CATransition* t = [CATransition animation];
     t.type = kCATransitionFade;
@@ -239,8 +334,9 @@ BOOL Calm() {
     f.origin.y += dy;
   } else {
     // Its own shape, by whichever way it's pulled further.
-    f.size.width = std::max<CGFloat>(120, _was.size.width + std::max(dx, dy / std::max<CGFloat>(0.1, _shape)));
-    f.size.height = round(f.size.width * _shape) + kCaption;
+    const CGFloat shape = std::max<CGFloat>(0.1, (_was.size.height - kCaption) / std::max<CGFloat>(1, _was.size.width));
+    f.size.width = std::max<CGFloat>(120, _was.size.width + std::max(dx, dy / shape));
+    f.size.height = (_c ? Layout(_c, f.size.width, nullptr) : round(f.size.width * shape)) + kCaption;
   }
   [self.owner moved:self to:f done:NO snap:NO];
 }
@@ -361,6 +457,7 @@ static TsubasaCuttings* gCuttings;
 }
 - (void)keepPicture:(NSImage*)image of:(NSString*)cutting {
   _pictures[cutting] = image;
+  [self cutting:cutting][@"edge"] = EdgesOf(image) ?: @0;
   NSString *path = [self picturePath:cutting], *folder = _folder;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions : @0700} error:nil];
@@ -452,7 +549,11 @@ static TsubasaCuttings* gCuttings;
     __weak TsubasaCuttings* weak = self;
     card.action = ^(TsubasaControl*) { [weak openCutting:cid]; };
     card.menuProvider = ^NSMenu* { return [weak menuFor:cid]; };
-    [card setPicture:[self pictureOf:cid] animated:NO];
+    // One from before edges were looked at.
+    if (NSMutableDictionary* one = [self cutting:cid]; !one[@"edge"]) {
+      if (NSImage* p = [self pictureOf:cid]) one[@"edge"] = EdgesOf(p) ?: @0;
+    }
+    [card setPicture:[self pictureOf:cid] of:c animated:NO];
     card.hidden = [cid isEqualToString:_landing];
     _cards[cid] = card;
     [_board addSubview:card];
@@ -476,11 +577,11 @@ static TsubasaCuttings* gCuttings;
 
 - (NSRect)frameOf:(NSDictionary*)c {
   const NSSize b = [self room];
-  const CGFloat shape = Number(c[@"h"]) / std::max(1.0, Number(c[@"w"]));
   CGFloat w = std::clamp<CGFloat>(Number(c[@"size"]), 120, std::max<CGFloat>(120, b.width - 24));
   // Never taller than the board has room for.
-  w = std::min<CGFloat>(w, std::max<CGFloat>(120, (b.height - kTop - kCaption - 12) / std::max<CGFloat>(0.05, shape)));
-  const CGFloat h = round(w * shape) + kCaption;
+  const CGFloat most = std::max<CGFloat>(60, b.height - kTop - kCaption - 12);
+  for (int i = 0; i < 8 && w > 120 && Layout(c, w, nullptr) > most; ++i) w = std::max<CGFloat>(120, w * std::min<CGFloat>(0.99, most / Layout(c, w, nullptr)));
+  const CGFloat h = Layout(c, w, nullptr) + kCaption;
   const CGFloat x = std::clamp<CGFloat>(Number(c[@"x"]), 12, std::max<CGFloat>(12, b.width - 12 - w));
   const CGFloat y = std::clamp<CGFloat>(Number(c[@"y"]), kTop, std::max<CGFloat>(kTop, b.height - 8 - h));
   return NSMakeRect(round(x), round(y), round(w), h);
@@ -537,15 +638,21 @@ static TsubasaCuttings* gCuttings;
   for (NSDictionary* o in _all) {
     if (o != c && [o[@"space"] isEqual:c[@"space"]]) taken.push_back(NSInsetRect([self frameOf:o], -14, -10));
   }
-  for (CGFloat y = kTop; y < b.height - 80; y += 16) {
-    for (CGFloat x = 16; x < b.width - 80; x += 16) {
-      c[@"x"] = @(x);
-      c[@"y"] = @(y);
-      const NSRect f = [self frameOf:c];
-      if (f.origin.x != x || f.origin.y != y) continue;
-      if (std::none_of(taken.begin(), taken.end(), [&](NSRect t) { return NSIntersectsRect(t, f); })) return;
+  // A little smaller if that's what it takes, rather than on top of another.
+  const CGFloat full = Number(c[@"size"]);
+  for (const CGFloat part : {1.0, 0.88, 0.76, 0.64}) {
+    c[@"size"] = @(std::max<CGFloat>(160, round(full * part)));
+    for (CGFloat y = kTop; y < b.height - 80; y += 16) {
+      for (CGFloat x = 16; x < b.width - 80; x += 16) {
+        c[@"x"] = @(x);
+        c[@"y"] = @(y);
+        const NSRect f = [self frameOf:c];
+        if (f.origin.x != x || f.origin.y != y) continue;
+        if (std::none_of(taken.begin(), taken.end(), [&](NSRect t) { return NSIntersectsRect(t, f); })) return;
+      }
     }
   }
+  c[@"size"] = @(full);
   // Full: over the others, a little lower than the last.
   c[@"x"] = @(24 + (taken.size() % 6) * 28);
   c[@"y"] = @(kTop + 12 + (taken.size() % 6) * 28);
@@ -620,7 +727,7 @@ static TsubasaCuttings* gCuttings;
                            now[@"w"] = @(image.size.width);
                            now[@"h"] = @(image.size.height);
                            [me keepPicture:image of:cid];
-                           [me->_cards[cid] setPicture:image animated:YES];
+                           [me->_cards[cid] setPicture:image of:now animated:YES];
                          } else {
                            now[@"state"] = error.length ? error : @"load";
                          }
@@ -714,7 +821,7 @@ static TsubasaCuttings* gCuttings;
   [c removeObjectForKey:@"logins"];  // the space's own
   c[@"url"] = Text(s[@"url"]);
   c[@"find"] = s[@"find"];
-  c[@"title"] = Text(s[@"title"]);
+  if (!c[@"named"]) c[@"title"] = Text(s[@"title"]);
   c[@"pageW"] = @(view.width);
   c[@"pageH"] = @(view.height);
   c[@"w"] = @(image.size.width);
@@ -725,7 +832,8 @@ static TsubasaCuttings* gCuttings;
   if (!again) {
     c[@"id"] = NSUUID.UUID.UUIDString;
     c[@"space"] = @(space);
-    c[@"size"] = @(std::clamp<CGFloat>(image.size.width, 160, 440));
+    c[@"size"] = @(std::clamp<CGFloat>(image.size.width + 2 * kRoom, 160, 440));
+    c[@"edge"] = EdgesOf(image) ?: @0;
     [self findPlaceFor:c];
     [_all addObject:c];
   }
@@ -736,7 +844,7 @@ static TsubasaCuttings* gCuttings;
   _landing = cid;
   [self boards];
   [self rebuild];
-  [_cards[cid] setPicture:image animated:NO];
+  [_cards[cid] setPicture:image of:c animated:NO];
   [self layout];
   [self fly:cid picture:image from:from];
 }
@@ -774,9 +882,9 @@ static TsubasaCuttings* gCuttings;
     TsubasaLook look;
     tsubasa_core_look(self.host.core, &look);
     NSRect to = [self frameOf:[self cutting:cid]];
-    to.size.height -= kCaption;
-    to.origin.x += look.pad;
-    to.origin.y += r.y;
+    NSRect in;
+    Layout([self cutting:cid], to.size.width, &in);
+    to = NSOffsetRect(in, to.origin.x + look.pad, to.origin.y + r.y);
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
       ctx.duration = calm ? 0 : 0.62;
       ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.3 :0.9 :0.2 :1];
@@ -836,6 +944,7 @@ static TsubasaCuttings* gCuttings;
   auto add = ^(NSString* title, NSString* symbol, void (^act)(void)) { [menu addItem:TsubasaMenuItem(title, symbol, act)]; };
   add(@"Open Its Page", @"arrow.up.right.square", ^{ [weak openCutting:cid]; });
   add(@"Update Now", @"arrow.clockwise", ^{ [weak update:cid]; });
+  add(@"Rename…", @"pencil", ^{ [weak rename:cid]; });
   add([Text(c[@"state"]) isEqualToString:@"lost"] ? @"Find It Again…" : @"Cut Out Another Piece Instead…", @"scissors", ^{
     TsubasaCuttings* me = weak;
     [me openPageOf:c then:^(TsubasaTab tab) { [weak cut:tab again:cid css:nil]; }];
@@ -843,6 +952,26 @@ static TsubasaCuttings* gCuttings;
   [menu addItem:NSMenuItem.separatorItem];
   add(@"Remove", @"trash", ^{ [weak remove:cid]; });
   return menu;
+}
+
+- (void)rename:(NSString*)cid {
+  NSAlert* alert = [[NSAlert alloc] init];
+  alert.messageText = @"Name this piece";
+  NSTextField* field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+  field.stringValue = Text([self cutting:cid][@"title"]);
+  alert.accessoryView = field;
+  [alert addButtonWithTitle:@"Rename"];
+  [alert addButtonWithTitle:@"Cancel"];
+  alert.window.initialFirstResponder = field;
+  [alert beginSheetModalForWindow:_root.window completionHandler:^(NSModalResponse r) {
+    NSString* name = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSMutableDictionary* c = [self cutting:cid];
+    if (r != NSAlertFirstButtonReturn || !name.length || !c) return;
+    c[@"title"] = name;
+    c[@"named"] = @YES;
+    [self save];
+    [self caption];
+  }];
 }
 
 - (void)remove:(NSString*)cid {
@@ -1009,7 +1138,8 @@ static TsubasaCuttings* gCuttings;
       c[@"w"] = @(image.size.width);
       c[@"h"] = @(image.size.height);
       if (!had) {
-        c[@"size"] = @(std::clamp<CGFloat>(image.size.width, 160, 440));
+        c[@"size"] = @(std::clamp<CGFloat>(image.size.width + 2 * kRoom, 160, 440));
+        c[@"edge"] = EdgesOf(image) ?: @0;
         [now findPlaceFor:c];
         [now->_all addObject:c];
       } else if (title.length && Text(c[@"by"]).length) {
@@ -1020,7 +1150,7 @@ static TsubasaCuttings* gCuttings;
       [now save];
       [now boards];
       [now rebuild];
-      [now->_cards[c[@"id"]] setPicture:image animated:had != nil];
+      [now->_cards[c[@"id"]] setPicture:image of:c animated:had != nil];
       NSString* board = [now spaceName:space];
       if (!had) [now say:[NSString stringWithFormat:@"%@ put “%@” on %@’s board", agent, c[@"title"], board]];
       NSMutableString* out = [NSMutableString stringWithFormat:@"%@ “%@” %@ “%@”’s board, %.0f×%.0f", name, c[@"title"], had ? @"was already there: brought up to date on" : @"is on", board, image.size.width, image.size.height];

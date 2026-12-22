@@ -64,6 +64,28 @@ try {
   for (const type of ['mousePressed', 'mouseReleased']) await call('Input.dispatchMouseEvent', { type, x: at[0], y: at[1], button: 'left', clickCount: 1 });
   const s = await run(`${C}.state`);
   check(s.done && s.find.css[0] === '#out' && !(await run(`!!document.querySelector('tsubasa-cut')`)), `a word pointed at, ↑, a click: what's around it (${s.find?.css[0]})`);
+  // Dragged across: whole rows of a list, all of the list, and no click for the page after it.
+  await page(`<table id=news style="width:600px;border-spacing:0">${Array.from({ length: 12 }, (_, i) => `<tr style="height:30px"><td style="width:30px">${i + 1}.<td><a href="#gone">Story number ${i + 1}</a>`).join('')}</table><p>Below</p>`);
+  const pull = async (x0, y0, x1, y1) => {
+    await run(`${C}.pick()`);
+    const o = await run(`(() => { const q = document.querySelector('#news').getBoundingClientRect(); return [q.left, q.top]; })()`);
+    const ev = (type, x, y, buttons = 1) => call('Input.dispatchMouseEvent', { type, x: o[0] + x, y: o[1] + y, button: 'left', buttons, clickCount: 1 });
+    await ev('mouseMoved', x0, y0, 0); await ev('mousePressed', x0, y0);
+    for (let i = 1; i <= 6; i++) await ev('mouseMoved', x0 + (x1 - x0) * i / 6, y0 + (y1 - y0) * i / 6);
+    await ev('mouseReleased', x1, y1, 0);
+    return run(`${C}.state`);
+  };
+  const some = await pull(60, 5, 300, 146);
+  check(some.find?.css[0] === '#news' && Math.abs(some.rect[3] - 150) < 3 && some.rect[2] > 590, `dragged over five rows: those five, whole (${some.find?.css[0]} ${some.rect})`);
+  const whole = await pull(5, 4, 590, 355);
+  check(whole.find?.css[0] === '#news' && !whole.find.part && Math.abs(whole.rect[3] - 360) < 3, `dragged over all of it: the list itself (${JSON.stringify(whole.find?.part)} ${whole.rect})`);
+  check((await run('location.hash')) === '', 'the page gets no click from it');
+  const five = await run(`(() => { const r = ${C}.take(${JSON.stringify(some.find)}, innerWidth); return [r.w, r.h]; })()`);
+  check(five[0] > 590 && Math.abs(five[1] - 150) < 3, `found again: the same five (${five})`);
+  // What it's called: words, not numbers marked up as a heading.
+  await page(`<title>weather - Google Search</title><div id=wob style="width:400px;height:200px"><div role=heading style="height:30px">20<span>68</span>°C°C°F °F</div><p>Partly cloudy</p></div>`);
+  const w = await run(`document.title = 'weather - Google Search', ${C}.of(null, '#wob').title`);
+  check(w === 'weather', `a row of numbers isn't its title (${w})`);
   // An agent's: a selector exactly, words with what they're the title of, a control with what it's in.
   await page(`<main><h1>Town</h1><p style="height:900px">Intro</p><h2>Next departures</h2><table id=dep style="width:400px;height:90px"><tr><td>Airport<td>3 min</table>
     <section id=wx style="width:300px;height:120px"><h3>Weather</h3><p>Rain, 24</p></section><div id=box style="width:320px;height:60px"><a href="#" style="font-size:9px">x</a></div><p style="height:1900px">End</p></main>`);

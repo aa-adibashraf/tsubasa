@@ -49,14 +49,24 @@
     }
     return `body > ${steps.join(' > ')}`;
   };
+  // Words, not a row of numbers marked up as a heading.
+  const named = (s) => { const w = plain(s), n = (w.match(/\p{L}/gu) || []).length; return n >= 3 && n / w.replace(/\s/g, '').length > 0.55 && !/[°%$€£৳]\p{L}?[°%$€£৳]/u.test(w); };
   const heading = (el) => {
-    const inside = el.querySelector('h1,h2,h3,h4,h5,h6,[role=heading],caption,legend');
-    if (inside && plain(inside.textContent)) return { text: plain(inside.textContent).slice(0, 80), inside: true };
+    const inside = [...el.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading],caption,legend')].find((h) => named(h.textContent));
+    if (inside) return { text: plain(inside.textContent).slice(0, 80), inside: true };
     let last = null;
     for (const h of all('h1,h2,h3,h4,h5,h6,[role=heading]')) {
       if (h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) last = h; else break;
     }
     return last && plain(last.textContent) ? { text: plain(last.textContent).slice(0, 80), inside: false } : null;
+  };
+  // What to call it: its own title or the one it's under, as they're seen, else the page's (without
+  // the site's name after it).
+  const called = (el) => {
+    const h = heading(el), e = h && all('h1,h2,h3,h4,h5,h6,[role=heading],caption,legend').find((e) => shown(e) && plain(e.textContent).slice(0, 80) === h.text);
+    const said = e ? e.innerText.split('\n').map(plain).find(named) || '' : '';
+    const label = plain(el.getAttribute('aria-label'));
+    return said || (named(label) && label.length < 60 ? label : '') || plain(document.title.replace(/\s+[-–—|·]\s+[^-–—|·]{2,30}$/, '')) || plain(document.title);
   };
   const words = (s) => new Set(plain(s).toLowerCase().split(/[^\p{L}]+/u).filter((w) => w.length > 2).slice(0, 60));
   const describe = (el) => {
@@ -96,6 +106,13 @@
 
   // --- Its picture, in a copy of the page nobody sees ---
 
+  // A part of an element (dragged across), or all of it: where it is now.
+  const partOf = (el, d) => {
+    const q = el.getBoundingClientRect(), p = d.part;
+    if (!p) return q;
+    return new DOMRect(q.left + p.x, q.top + p.y, Math.min(p.w, Math.max(8, q.width - p.x)), Math.min(p.h, Math.max(8, q.height - p.y)));
+  };
+
   let tries = 0;
   // Where it is ({x, y, w, h}) once it's there and drawn, in points for a page `wide` points wide;
   // null until then.
@@ -106,7 +123,8 @@
     el.scrollIntoView({ block: 'start', behavior: 'instant' });
     const waiting = [...el.querySelectorAll('img')].some((i) => i.src && !i.complete) || document.fonts.status === 'loading';
     if (waiting && ++tries < 8) return null;
-    const q = el.getBoundingClientRect(), k = wide / innerWidth;
+    if (d.part) scrollBy({ top: d.part.y, behavior: 'instant' });
+    const q = partOf(el, d), k = wide / innerWidth;
     // The card rounds its own corners.
     el.style.setProperty('border-radius', '0', 'important');
     // What floats over it (a header that stays, a cookie notice) isn't part of it.
@@ -127,6 +145,10 @@
   C.show = (d) => {
     const el = C.look(d);
     if (!el) return false;
+    if (d.part) {
+      scrollBy({ top: partOf(el, d).top - Math.max(40, (innerHeight - d.part.h) / 2), behavior: 'smooth' });
+      return true;
+    }
     const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
     el.scrollIntoView({ block: el.getBoundingClientRect().height > innerHeight * 0.8 ? 'start' : 'center', behavior: calm ? 'auto' : 'smooth' });
     const q = getComputedStyle(el).borderRadius;
@@ -175,7 +197,7 @@
     const q = el.getBoundingClientRect();
     if (q.height > 2400) return { error: `that is ${Math.round(q.height)} px tall: name a smaller part of it` };
     const find = describe(el);
-    return { find, title: plain(heading(el)?.text) || document.title, url: location.href, wide: innerWidth, tall: innerHeight, dpr: devicePixelRatio, w: q.width, h: q.height, many, says: plain(el.innerText).slice(0, 240) };
+    return { find, title: called(el), url: location.href, wide: innerWidth, tall: innerHeight, dpr: devicePixelRatio, w: q.width, h: q.height, many, says: plain(el.innerText).slice(0, 240) };
   };
 
   C.pick = () => {
@@ -191,7 +213,7 @@
     root.adoptedStyleSheets = [css];
     const box = document.createElement('i'), tip = document.createElement('p'), more = document.createElement('span');
     more.textContent = '  ↑ bigger · ↓ smaller · esc';
-    tip.append('Click the piece to keep', more);
+    tip.append('Click a piece, or drag across what you want', more);
     root.append(box, tip);
     document.documentElement.append(ui);
     let at = null, down = [];
@@ -202,20 +224,91 @@
       Object.assign(box.style, { opacity: 1, left: `${q.left}px`, top: `${q.top}px`, width: `${q.width}px`, height: `${q.height}px` });
     };
     const stop = (e) => (e.preventDefault(), e.stopPropagation(), e.stopImmediatePropagation());
-    const move = (e) => { down = []; const el = worth(document.elementFromPoint(e.clientX, e.clientY)); if (el && el !== at) show(el); };
-    const again = () => at && show(at);
+    // Dragged across: the smallest thing around all of it, and of that the parts the drag went over
+    // (rows of a list, whole), so ten stories can be taken out of thirty.
+    let from = null, last = null, area = null, pulling = 0;
+    const holds = (el, b) => {
+      const q = el.getBoundingClientRect();
+      const w = Math.min(q.right, b.right) - Math.max(q.left, b.left), h = Math.min(q.bottom, b.bottom) - Math.max(q.top, b.top);
+      return w > 0 && h > 0 && w * h >= 0.85 * b.width * b.height;
+    };
+    const across = () => {
+      const x = from.x - scrollX, y = from.y - scrollY;
+      const b = new DOMRect(Math.min(x, last.clientX), Math.min(y, last.clientY), Math.max(4, Math.abs(last.clientX - x)), Math.max(4, Math.abs(last.clientY - y)));
+      let el = from.el;
+      while (el !== document.body && el.parentElement && (!holds(el, b) || /^(tbody|thead|tr|path|g)$/.test(el.localName) || getComputedStyle(el).display === 'inline')) el = el.parentElement;
+      if (el === document.documentElement) el = document.body;
+      let u = null, left = 5000;
+      const go = (e) => {
+        for (const c of e.children) {
+          if (left-- < 0) return;
+          const q = c.getBoundingClientRect();
+          if (!q.width || !q.height) { go(c); continue; }
+          const w = Math.min(q.right, b.right) - Math.max(q.left, b.left), h = Math.min(q.bottom, b.bottom) - Math.max(q.top, b.top);
+          if (w <= 0 || h <= 0) continue;
+          const over = w / q.width, along = h / q.height;
+          if (over > 0.25 && along > 0.5) u = u ? { l: Math.min(u.l, q.left), t: Math.min(u.t, q.top), r: Math.max(u.r, q.right), b: Math.max(u.b, q.bottom) } : { l: q.left, t: q.top, r: q.right, b: q.bottom };
+          else go(c);
+        }
+      };
+      go(el);
+      u ||= { l: b.left, t: b.top, r: b.right, b: b.bottom };
+      const q = el.getBoundingClientRect();
+      const l = Math.max(q.left, u.l), t = Math.max(q.top, u.t), r = Math.min(q.right, u.r), bottom = Math.min(q.bottom, u.b);
+      const whole = el !== document.body && (r - l) * (bottom - t) > 0.93 * q.width * q.height;
+      area = { el, part: whole ? null : { x: l - q.left, y: t - q.top, w: r - l, h: bottom - t } };
+      const z = partOf(el, area);
+      Object.assign(box.style, { opacity: 1, left: `${z.left}px`, top: `${z.top}px`, width: `${z.width}px`, height: `${z.height}px` });
+    };
+    // At the window's top and bottom edges the page comes along.
+    const pull = () => {
+      if (!from || !area) return void (pulling = 0);
+      const y = last.clientY, by = y > innerHeight - 36 ? 14 : y < 36 ? -14 : 0;
+      if (by) { scrollBy({ top: by, behavior: 'instant' }); across(); }
+      pulling = requestAnimationFrame(pull);
+    };
+    const press = (e) => {
+      stop(e);
+      if (e.button) return;
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      if (el) from = { x: e.clientX + scrollX, y: e.clientY + scrollY, el };
+      area = null;
+    };
+    const release = (e) => {
+      stop(e);
+      const got = area;
+      from = area = null;
+      if (!got) return;
+      // The click that comes after it isn't the page's either.
+      const eat = (c) => stop(c);
+      addEventListener('click', eat, true);
+      setTimeout(() => removeEventListener('click', eat, true), 400);
+      keep(got.el, got.part);
+    };
+    const move = (e) => {
+      if (from) {
+        last = e;
+        if (!area && Math.hypot(e.clientX + scrollX - from.x, e.clientY + scrollY - from.y) < 7) return;
+        across();
+        if (!pulling) pulling = requestAnimationFrame(pull);
+        return;
+      }
+      down = []; const el = worth(document.elementFromPoint(e.clientX, e.clientY)); if (el && el !== at) show(el);
+    };
+    const again = () => (area ? across() : at && show(at));
     const off = () => {
       ui.remove();
       for (const [t, f] of on) removeEventListener(t, f, true);
     };
-    const keep = (el) => {
+    const keep = (el, part) => {
       off();
-      const q = el.getBoundingClientRect();
-      if (q.top < 0 || q.bottom > innerHeight) el.scrollIntoView({ block: q.height > innerHeight ? 'start' : 'nearest', behavior: 'instant' });
-      const z = el.getBoundingClientRect();
+      const d = { ...describe(el), ...(part && { part }) };
+      const q = partOf(el, d);
+      if (q.top < 0 || q.bottom > innerHeight) scrollBy({ top: q.top < 0 || q.height > innerHeight ? q.top : q.bottom - innerHeight, behavior: 'instant' });
+      const z = partOf(el, d);
       // Square while its picture's taken: the card rounds its own corners.
       el.animate([{ borderRadius: '0px' }, { borderRadius: '0px' }], { duration: 1200 });
-      Object.assign(S, { find: describe(el), rect: [z.left, z.top, z.width, z.height], wide: innerWidth, tall: innerHeight, title: plain(heading(el)?.text) || document.title, url: location.href, done: true });
+      Object.assign(S, { find: d, rect: [z.left, z.top, z.width, z.height], wide: innerWidth, tall: innerHeight, title: called(el), url: location.href, done: true });
     };
     C.keep = keep;
     const key = (e) => {
@@ -225,7 +318,7 @@
       else if (e.key === 'ArrowDown') { stop(e); if (down.length) show(down.pop()); }
     };
     const click = (e) => { stop(e); if (at) keep(at); };
-    const on = [['mousemove', move], ['click', click], ['keydown', key], ['scroll', again], ...['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'auxclick', 'contextmenu'].map((t) => [t, stop])];
+    const on = [['pointermove', move], ['click', click], ['keydown', key], ['scroll', again], ['pointerdown', press], ['pointerup', release], ...['mousedown', 'mouseup', 'auxclick', 'contextmenu', 'dragstart', 'selectstart'].map((t) => [t, stop])];
     for (const [t, f] of on) addEventListener(t, f, true);
     C.stopPicking = () => { off(); S.done = true; };
     return 'picking';
