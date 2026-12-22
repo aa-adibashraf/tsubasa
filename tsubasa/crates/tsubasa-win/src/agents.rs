@@ -271,6 +271,17 @@ impl State {
         self.agent_tab(tab, true);
     }
 
+    /// The browser's answer to `tsubasa history`: whether it was that (and not the panel's).
+    pub fn agent_history(&mut self, query: &str, items: &[Suggestion]) -> bool {
+        if self.agents.history.as_ref().is_none_or(|(q, _)| q != query) {
+            return false;
+        }
+        let Some((q, said)) = self.agents.history.take() else { return false };
+        let lines: Vec<String> = items.iter().take(40).map(|i| format!("{} \u{B7} {} \u{B7} {}", local_time(i.time), i.title, i.url)).collect();
+        said(self, Ok(if !lines.is_empty() { lines.join("\n") } else if q.is_empty() { "history is empty".into() } else { "nothing in history matches".into() }));
+        true
+    }
+
     pub fn agent_forget(&mut self, tab: u64) {
         let a = &mut self.agents;
         a.tabs.retain(|_, t| *t != tab);
@@ -1434,6 +1445,25 @@ pub fn pill(st: &mut State, at: Option<R>) -> f32 {
     st.g.text(&words, R::new(r.x + 30.0, r.y, tw + 2.0, r.h), Font::Medium, 12.0, ink, Align::Left);
     ui::tip(st, h, short(&n.needs.unwrap_or(n.title), 80));
     w
+}
+
+/// "2026-12-23 09:41", by this computer's clock ("" for no time).
+fn local_time(t: f64) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    if t <= 0.0 {
+        return String::new();
+    }
+    // Hundreds of nanoseconds since 1601.
+    let n = ((t + 11_644_473_600.0) * 1e7) as u64;
+    let ft = FILETIME { dwLowDateTime: n as u32, dwHighDateTime: (n >> 32) as u32 };
+    let (mut utc, mut at) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut at).is_err() {
+            return String::new();
+        }
+    }
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", at.wYear, at.wMonth, at.wDay, at.wHour, at.wMinute)
 }
 
 #[cfg(test)]

@@ -376,6 +376,12 @@ fn focus_info(w: &Win) -> String {
 
 /// Every page window against its column: placed at 0,0 and the column's height, at least its
 /// width (wider while the column animates).
+/// Chromium's window for a page's contents, and whether it shows (none in the WebView2 host).
+fn contents_window(page: HWND) -> Option<(HWND, bool)> {
+    let h = unsafe { FindWindowExW(Some(page), None, windows::core::w!("Chrome_RenderWidgetHostHWND"), PCWSTR::null()) }.ok()?;
+    Some((h, unsafe { IsWindowVisible(h) }.as_bool()))
+}
+
 fn geometry(w: &Win, p: &Probe) -> bool {
     let mut ok = true;
     for (id, column, page) in w.test_tab_windows() {
@@ -390,6 +396,17 @@ fn geometry(w: &Win, p: &Probe) -> bool {
             let _ = ScreenToClient(column, &mut tl);
             let visible = IsWindowVisible(column).as_bool();
             let good = !visible || (tl.x == 0 && tl.y == 0 && r.bottom - r.top == c.bottom && r.right - r.left >= c.right);
+            // And what's in it: Chromium's own window for the page's contents, where they are and
+            // showing (a page whose view something else moved or hid leaves a band, or a blank).
+            let inner = if visible { contents_window(page) } else { None };
+            if let Some((h, there)) = inner {
+                let mut i = RECT::default();
+                let _ = GetWindowRect(h, &mut i);
+                if !there || i.top != r.top || i.left != r.left {
+                    ok = false;
+                    p.log.borrow_mut().push(format!("  BAD contents of {id}: at {},{} in the page's window, showing {there}", i.left - r.left, i.top - r.top));
+                }
+            }
             if !good {
                 ok = false;
                 p.log.borrow_mut().push(format!(
@@ -405,6 +422,62 @@ fn geometry(w: &Win, p: &Probe) -> bool {
         }
     }
     ok
+}
+
+/// TSUBASA_SELFTEST_SCRIPT=<file>: its lines instead, one a step (`#`: not one), for what the browser
+/// gives beyond pages. `open <url>`, `wait <ms>`, `shot <name>`, `act <control>`, `ask <what>
+/// [json]` (about the page in front), `key [ctrl+][alt+][shift+]<vk in hex>`, `site`, `downloads`,
+/// `extensions`, `settings [page]`, `import`, `developer <n>`, `said` (what the browser last told).
+fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&str), log: &dyn Fn(String)) -> Option<u32> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let line = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).nth(n as usize)?;
+    let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let rest = rest.trim();
+    let front = w.test_pages().iter().find(|p| p.flags & crate::core::PAGE_FOCUSED != 0).map_or(0, |p| p.id);
+    log(format!("> {line} (page {front})"));
+    let mut wait = 700;
+    match verb {
+        "open" => {
+            w.with(|st| st.out.push_back(crate::win::Out::Open(rest.into(), 0, 0)));
+            wait = 3000;
+        }
+        "wait" => wait = rest.parse().unwrap_or(1000),
+        "shot" => shot(rest),
+        "act" => log(format!("  there: {}", w.test_act(rest))),
+        "ask" => {
+            let (what, json) = rest.split_once(' ').unwrap_or((rest, "{}"));
+            let what: &'static str = Box::leak(what.to_string().into_boxed_str());
+            w.with(|st| st.ask_host(what, front, serde_json::from_str(json).unwrap_or_default()));
+        }
+        "key" => {
+            let vk = u16::from_str_radix(rest.rsplit('+').next().unwrap_or(""), 16).unwrap_or(0);
+            log(format!("  taken: {}", w.test_key(vk, rest.contains("ctrl+"), rest.contains("alt+"), rest.contains("shift+"))));
+        }
+        "site" => drop(w.with(|st| st.open_site(front))),
+        "downloads" => drop(w.with(|st| st.open_downloads())),
+        "extensions" => drop(w.with(|st| st.open_extensions())),
+        "settings" => drop(w.with(|st| st.open_settings(rest))),
+        "import" => drop(w.with(|st| st.open_import())),
+        "developer" => drop(w.with(|st| st.developer(front, rest.parse().unwrap_or(0)))),
+        "said" => {
+            let s = w.with(|st| {
+                let ex = &st.ex;
+                let mut can: Vec<_> = ex.can.iter().cloned().collect();
+                can.sort();
+                let mut images: Vec<_> = ex.images.keys().cloned().collect();
+                images.sort();
+                serde_json::json!({
+                    "can": can, "site": ex.site.get(&front), "blocked": ex.blocked.get(&front), "media": ex.media, "downloads": ex.downloads,
+                    "extensions": ex.extensions, "engines": ex.engines, "developer": ex.developer.get(&front), "hover": ex.hover.as_ref().map(|h| &h.1),
+                    "images": images, "devtools": st.devtools_state(front), "import": st.import_state(),
+                })
+                .to_string()
+            });
+            log(format!("  {}", s.unwrap_or_default()));
+        }
+        _ => log(format!("  no such step: {verb}")),
+    }
+    Some(wait)
 }
 
 fn run_step(w: &Win, p: &Probe, n: u32) -> Option<u32> {
@@ -424,6 +497,9 @@ fn run_step(w: &Win, p: &Probe, n: u32) -> Option<u32> {
     };
     let log = |s: String| p.log.borrow_mut().push(s);
     let pages = |w: &Win| w.test_pages();
+    if let Ok(script) = std::env::var("TSUBASA_SELFTEST_SCRIPT") {
+        return run_script(w, &script, n, &shot, &log);
+    }
     match n {
         0 => {
             log(format!("front: {}", in_front(w)));

@@ -963,7 +963,7 @@ impl Win {
             st.boosts = crate::boosts::Boosts::open(st.prefs.folder());
             st.prefs_ready();
             st.watches_ready();
-            st.agents_listen();
+            st.folder_ready();
             // Windows draws circular corners: macOS's continuous ("squircle") radius is too round
             // for them.
             if st.core.look().continuous != 0 {
@@ -986,7 +986,11 @@ impl Win {
     }
     pub fn set_suggestions(&self, query: &str, items: &[Suggestion]) { self.with(|st| st.core.panel_suggest(query, items)); }
     pub fn set_history(&self, query: &str, items: &[Suggestion], append: bool, more: bool) {
-        self.with(|st| st.core.panel_history(query, items, append, more));
+        self.with(|st| {
+            if !st.agent_history(query, items) {
+                st.core.panel_history(query, items, append, more);
+            }
+        });
     }
     pub fn set_find_result(&self, tab: u64, ordinal: i32, count: i32) {
         self.with(|st| {
@@ -1196,6 +1200,12 @@ impl State {
         self.ask_host("engines", 0, serde_json::json!({}));
         self.ask_host("shield-off", 0, serde_json::json!({"sites": self.core.shield_off_sites(), "on": self.core.settings().0.shield != 0}));
         self.links_said();
+        self.folder_ready();
+    }
+
+    /// What needs both the browser's word on what it can do and the profile's folder (either may
+    /// come first): the shield's lists, agents.
+    fn folder_ready(&mut self) {
         if self.can("shield") {
             if let Some(f) = self.prefs.folder() {
                 crate::shield::start(f.join("Shield"));
@@ -1569,6 +1579,8 @@ impl State {
         // A page in Peek or the mini window sits over the strip's.
         let floating = self.fullscreen.as_ref().map(|f| f.0).or_else(|| self.pages.iter().find(|p| p.has(PAGE_PEEK) || p.has(PAGE_MINI)).map(|p| p.id));
         let scale = self.scale;
+        let gap = self.look.gap;
+        let unseen = (((self.w / 2.0 - 1.5 * gap) * scale).round() as i32, ((self.strip_h() - 2.0 * gap) * scale).round() as i32);
         let mut outs = vec![];
         let mut resize_pages: Vec<(HWND, (i32, i32))> = vec![];
         unsafe {
@@ -1613,6 +1625,16 @@ impl State {
                                 dwp = d;
                             }
                             outs.push(Out::Shown(*id, false));
+                        }
+                        // Never shown yet (an agent's, in a space behind): as big as a new page is,
+                        // or it would be laid out, read and clicked at one pixel square.
+                        if t.content == (0, 0) && unseen.0 > 1 && unseen.1 > 1 {
+                            t.content = unseen;
+                            let _ = SetWindowPos(t.column, None, 0, 0, unseen.0, unseen.1, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+                            if !t.page.is_invalid() {
+                                resize_pages.push((t.page, unseen));
+                            }
+                            outs.push(Out::Resized(*id, unseen.0, unseen.1));
                         }
                     }
                 }
