@@ -6,7 +6,7 @@ editing), gets its section rebuilt as the tree's file against that copy. Other s
     python chromium/sync-windows-patch.py <src> --save-base <file>...   copy files before editing
     python chromium/sync-windows-patch.py <src>                          rewrite the patch
 
-New files with a base copy are appended.
+Files with a base copy, and new `chrome/browser/tsubasa/*_win.*` files, are appended.
 """
 
 import difflib
@@ -80,6 +80,11 @@ def main():
         if path not in paths:
             base = (src / (path + '.tsubasa-base')).read_text(encoding='utf-8')
             out.append(diff(path, base, (src / path).read_text(encoding='utf-8')))
+    # Tsubasa's own Windows files, new since the patch was last made.
+    for f in sorted((src / 'chrome/browser/tsubasa').glob('*_win.*')):
+        path = f.relative_to(src).as_posix()
+        if path not in paths and f.suffix in ('.cc', '.h'):
+            out.append(created(path, f.read_text(encoding='utf-8')))
     PATCH.write_text(''.join(o if o.endswith('\n') else o + '\n' for o in out), encoding='utf-8', newline='\n')
     print(f'{PATCH.name}: {len(out)} files')
 
