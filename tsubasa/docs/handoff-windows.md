@@ -1,0 +1,296 @@
+# Handoff: Tsubasa on Windows (2026-11-27)
+
+The person asked for the Windows version: "like the Mac one, with fast UI; native or not, it needs
+to be fast". Chosen here: **Rust all the way down** for the interface (Direct2D, DirectWrite and
+DirectComposition through `windows-rs`), over the same `tsubasa-core` and its C ABI the AppKit host
+uses. No WinUI/XAML or web UI: one GPU-composited window, nothing between the core and the pixels.
+
+## What's here
+
+- `crates/tsubasa-win/` (new workspace member):
+  - `tsubasa_win.dll` (cdylib, C ABI in `include/tsubasa_win.h`, `src/abi.rs`): what Chromium
+    loads at run time, as macOS loads `libtsubasa_mac.dylib`. Imports only system DLLs (UCRT,
+    d2d1, dcomp, dwrite, d3d11, dwmapi, imm32), so an MSVC-built Chromium can load the GNU-built DLL.
+  - `tsubasa-win-test.exe` (`src/bin/test_host/`): the same window with **WebView2** pages, so the
+    interface can be used today without a Windows Chromium build. Real pages, titles, favicons,
+    loading, audio, new windows as tabs, find in page (script), an in-memory history for the
+    panel's suggestions, sleep (closes the WebView, wakes on activate), the store.
+  - `src/core.rs` safe wrapper over `tsubasa_core::ffi` (the same contract as `tsubasa_core.h`);
+    `src/win.rs` window, frame clock, page placement, input, the core's commands; `src/draw.rs`
+    every surface (immediate mode: controls register their rect + `Hit` as they draw);
+    `src/gfx.rs` D3D11 → D2D/DWrite → two DComp swap chains; `src/field.rs` the text field;
+    `src/sys.rs` clipboard, WIC decoding; `src/host.rs` the `Host` trait (the Mac delegate).
+- `scripts/win.ps1`: `build [-Release]`, `run [url…]`, `selftest [-Out dir]`, `test`.
+- `chromium/patches/tsubasa/windows-host.patch` (last in `series`): `page_host_win.{h,cc}`
+  (Windows' page host), `tsubasa_win.h`, Tsubasa's `BUILD.gn` split into mac/win source sets, and
+  two hooks: `chrome_browser_main.cc` (`PageHostWin::MaybeStart` in `PostProfileInit`) and
+  `ui/tabs/BUILD.gn` (`is_mac || is_win`).
+- `chromium/ungoogled-build-win.ps1`: ungoogled-chromium-windows at 157.0.8103.78 with Tsubasa's
+  series appended to its own, then the DLL beside `chrome.exe`.
+
+## How the window works
+
+Bottom to top in one top-level window (no caption: `WM_NCCALCSIZE` gives the client area the top
+edge; side/bottom frames stay for resizing, Windows 11 rounded corners and snap layouts via
+`HTMAXBUTTON` on the bar's maximize button):
+
+1. DComp swap chain **under** the children: wallpaper (core render, on a thread, at the plan's
+   divided size, nearest/linear), grain tile, folder boxes, page shadows.
+2. One **column** child window per tab, holding the browser's page window (Chromium: a frameless
+   widget's HWND; WebView2: its controller), clipped by it; content width kept while the column
+   animates, as on macOS.
+3. **Hit windows**: layered children at alpha 1 (invisible, still hit-testable) wherever the chrome
+   takes the pointer over a page (grips, sleeping covers, Peek's scrim), or one over everything
+   while a modal surface is up (panel, popover, switcher). They route mouse messages to the same
+   handler as the main window.
+4. DComp swap chain **over** every child (`CreateTargetForHwnd(topmost = TRUE)`): page corners
+   (the wallpaper drawn into each page's corner geometry), focus ring, grips, tab bar, Peek/mini
+   headers, toasts, popovers, the switcher, the Ctrl+T panel. Glass over the wallpaper is the
+   wallpaper blurred once (D2D Gaussian blur at quarter size) under a tint; over pages, a tint.
+
+A frame-clock thread waits on `DwmFlush` and posts one frame per refresh while something moves
+(core springs, grips opening, loading lines, toasts); idle, nothing runs.
+
+Keys: Ctrl is the Mac's ⌘ for Tsubasa's keys, Alt is ⌥; Ctrl+Tab stays ⌃⇥ (the switcher, commits on
+Ctrl up), Alt+1–9 is ⌃1–9 (spaces). Labels from the core are translated (`draw::win_keys`). Pages
+in this process get Tsubasa's keys first through a `WH_GETMESSAGE` hook (`tsubasa_win_hook_keys`,
+the event monitor's counterpart); WebView2 pages through `AcceleratorKeyPressed`.
+
+## Checked (2026-11-27, this machine: Ryzen 5 3600, RTX 3070, Windows 11, 1360×840 test window)
+
+`scripts/win.ps1 selftest` (on screen for ~20 s; writes PNGs and `selftest.txt`):
+strip with three pages, corners, ring, grips; Ctrl+Alt+← moves focus; hover opens a grip with its
+controls; Ctrl+T panel with pinned sites, results, preview, keycaps in Windows names; typing filters
+("second" → the page and a search); Settings popover; bar to the top and back; Spaces popover; a new
+space (empty: the panel opens, as on macOS); Alt+1 back; Ctrl+Tab switcher and commit on Ctrl up.
+Real input too: a click delivered to the window under the point (the main window for the dock), a
+real Ctrl+T through WebView2's accelerator path and real typed text into the field, a real pointer
+over a grip (its hit window takes it, it opens). Unit tests: core 55, the field's editing.
+
+Numbers (release): idle CPU **0 ms over 5 s** (it only wakes for changes); UI thread per frame while
+animating p50 **2.4 ms**, p95 4.7, p99 8.3, max 15 (first frames). Test host process 66 MB private
+(WebView2's own processes apart). DLL 43 MB with line tables (`debug = "line-tables-only"`).
+
+## Added (2026-11-27, second pass)
+
+- **Overview** (Ctrl+Alt+O): every page of a space as cards, the spaces along the top; a card
+  goes to its page.
+- **Dragging**: a dock tile to another place (`tsubasa_core_page_place`, a caret shows where);
+  a page's right edge, in the gap after it, to resize it (`tsubasa_core_page_drag_width`).
+- **A space's name, icon and colours** (the colour pad): the Spaces popover's pencil, a right-click
+  on the space button, or a new space. Name field, the Mac catalogue's first 48 icons (Fluent
+  glyphs, index for index), wallpaper source (gradient, cumulus, aurora, dusk, an image from a file
+  dialog), colour, vividness, lightness, 1–3 colours, light/dark/auto chrome, dither, grain,
+  darkness; delete (its pages move to the space before). Edits go straight to the core and the
+  wallpaper re-renders.
+- **Folder names**: a label on each folder box; right-click a folder (or a page in one) to rename.
+- **Permission prompts**: a card under the page's grip (Block, Allow this time, Allow). ABI
+  `tsubasa_win_show_permission` / `_close_permission`, delegate `permission_answer` (appended to
+  the struct). Test host: WebView2's `PermissionRequested` (deferred until answered). Chromium:
+  `PermissionCard` through `permission_hook.h`, as macOS does.
+- **Fullscreen pages**: `tsubasa_win_set_tab_fullscreen` makes the window a borderless popup on its
+  monitor with that page alone, and puts it back. Test host: `ContainsFullScreenElementChanged`;
+  Chromium: `DidToggleFullscreenModeForTab` (Chrome's own controller still targets the hidden
+  browser window: check it doesn't show it).
+
+All in `selftest` (steps 13–20): overview card → focus; dock drag [1,2,3] → [3,1,2]; edge drag
++140 pt; theme source/hue/dither changed and the space renamed; a folder made and renamed;
+a prompt answered; fullscreen in and out (3440×1440 here).
+
+## The Windows Chromium build (2026-11-28): built
+
+Installed here: Visual Studio Build Tools 2026 (`H:\VS\BuildTools`, C++ with ATL/MFC), Windows
+SDK 10.0.28000 with its Debugging Tools, 7-Zip, Python 3.12 (with httplib2 0.22.0, clang 21.1.7).
+`H:\tsubasa-chromium\ungoogled-chromium-windows` (tag 157.0.8103.78-1.1) has the source unpacked,
+pruned, patched (ungoogled's, Windows', then **all 16 of Tsubasa's, `windows-host.patch`
+included**) and domain-substituted, and is built: `out\Default\chrome.exe` with `tsubasa_win.dll`
+beside it starts with Tsubasa's window (first capture: `chromium-win-first-run.png`). 16 GB of RAM:
+`-Jobs 6` ran out of memory on Chromium's views tab-strip files near the end, `-Jobs 3` finished.
+To build again or resume (logs in `H:\tsubasa-chromium\logs`):
+
+    powershell -ExecutionPolicy Bypass -File chromium\ungoogled-build-win.ps1 -Resume -Jobs 3
+
+What it took, all in `chromium/ungoogled-build-win.{ps1,py}`:
+- The tarball, not a git clone (`--tarball`, as on macOS; `-Clone` for the other way).
+- 7-Zip can't make the archive's symbolic links without Developer Mode or an administrator and ends
+  with status 2; the wrapper takes that as a warning (the links are ChromeOS/Android/test/node
+  tooling) and reuses a tree already unpacked.
+- GitHub's connections here drop before any data now and then: every download retries
+  (`CURL_HOME` with a `.curlrc`).
+- Tsubasa's patches are made after ungoogled's domain substitution (macOS order); `build.py`
+  substitutes after its whole series, so the wrapper applies Tsubasa's series right after the
+  substitution instead (`TSUBASA_PATCHES`). `branding.patch`'s bundle-id context line is Windows'
+  (`org.chromium.Chromium`) in the copy.
+- `-PrepareOnly` stops before the first compiling step; `-Resume` (`build.py --ci`) continues, with
+  `--ci`'s 3.5-hour ninja limit lifted.
+- Visual Studio 2026 reports itself as "18": the script maps it to the year Chromium wants and sets
+  `vs2026_install`, `GYP_MSVS_VERSION`, `DEPOT_TOOLS_WIN_TOOLCHAIN=0`.
+
+## In the real browser (2026-11-28): what was broken, and fixed
+
+Found by running Chromium with the DLL (and `cdb` for the crashes):
+- **Pages drew in an 800×600 box** in each column's corner: the page windows were moved in the
+  same `DeferWindowPos` batch as the columns, but a batch's windows must share a parent (a page's
+  is its column), so Windows dropped it. Pages are sized on their own now, and put at the column's
+  corner when adopted (`adopt_page`), a restored tab's too.
+- **Crash on start with saved pages** (`TabStripModel::AddTab`'s re-entrancy CHECK): the DLL
+  called the host back from inside the host's own call (opening the next restored tab while
+  Chrome was adding one). Calls to the host now go out from a posted `WM_FLUSH`, never nested.
+- **Clicking a page gave the keyboard to the hidden browser window** (it became the foreground
+  window, invisible): Chrome's `ActivateContents` and the hidden browser's `WebView` focusing
+  activate their own window. `windows-host.patch` now has `tsubasa::g_activate_contents_hook`
+  (Tsubasa's window and tab instead) and `WebView::OnWebContentsFocused` leaving Tsubasa's pages
+  alone. The window hands the keyboard on to the focused page when activated, and back to the
+  page when the panel closes.
+- **Crash on closing the window** (`ui::Layer::ConvertPointToLayer` from
+  `ContentsWebView::CloneWebContentsLayer`): the hidden browser cloned the page's layers for its
+  closing animation, but they're in Tsubasa's tree. Skipped for Tsubasa's pages.
+- **The browser stayed running after the window closed**: the host's keep-alives held it; they let
+  go on close now, and the window hides at once.
+- Text typed straight after Ctrl+T waits for the panel (the new page comes from the browser a
+  moment later); the panel's body is opaque over pages; the overview covers the pages with the
+  blurred wallpaper; Peek and the mini window have a shadow and an outline.
+
+**Iterating** without rebuilding Chromium: `scripts\win.ps1 build -Release`, copy
+`target\release\tsubasa_win.dll` beside `chrome.exe`, start it again. `TSUBASA_SELFTEST=<dir>`
+makes the DLL drive the real browser once its store opens (`src/probe.rs`: a page from the panel,
+a click and keys into it, resizing, maximizing, the switcher, overview, settings, Ctrl+W), check
+that every page window fills its column, and write `selftest.txt` and a capture per step;
+`TSUBASA_SELFTEST_CLOSE=1` then closes the window. Clicks and keys are posted to Tsubasa's own
+windows and captures use `PrintWindow`, so it can run while someone uses the PC;
+`TSUBASA_SELFTEST_REAL=1` uses real input and screen captures instead. Chromium-side changes go
+into the build tree first, then `python chromium/sync-windows-patch.py <src>` rewrites
+`windows-host.patch` from it (`--save-base <file>` before editing a Chromium file the patch doesn't
+touch yet). A `chrome` relink takes about 25 minutes here.
+
+## A native pass (2026-11-30)
+
+From using the release build:
+- **No blank page at start**: the host no longer opens a new-tab page when there are no saved
+  pages; the space is empty and the core opens Ctrl+T itself, as on macOS.
+- **Searches typed in Ctrl+T went to `http://search%20this/`**: ungoogled-chromium's default
+  engine is "No Search". `page_host_win.cc` now has macOS's `EnsureSearchEngine` (DuckDuckGo as
+  the default unless one was chosen, Google offered, the engines loaded at start).
+- **A seam round pages**: page frames are drawn on whole device pixels (`State::snap`), the same
+  rectangle `place` gives the column, and a page is never narrower than its column (the column's
+  white background showed down an edge).
+- **Corners**: Windows draws circular arcs, so the Squircle setting is gone here (set to Round
+  when the store opens): the core's round radius.
+- **Pointer**: a hand over controls (as on macOS), the arrow over the dimmed space round the panel
+  and popovers (it closes them but isn't a control).
+- **The Mac's look, by its numbers** (a Windows-native restyle was tried and dropped: it should
+  look and feel like the Mac). From `tsubasa_bar.mm`: glass groups 32 pt tall with 11 pt corners
+  and the groups' dark tint (white 0.05 at 30% over 0.02 at 50%), 28 pt controls 2 pt inside
+  with 9 pt corners, the space button's swatch, name and chevron, the dock centred between the
+  groups with 16 pt favicons and the focused title up to 150 pt (`Gfx::fit`: sized to the title
+  as drawn), a rule after the pinned pages, the layout button. From `tsubasa_panel.mm`: the
+  radial scrim, a 34 pt panel darker at the top, a 22 pt field, the selection (white 11% with a
+  hairline), the 300 pt preview. Windows' own window buttons stay at the far right.
+
+Checked in the rebuilt Chromium with a fresh profile: 0 pages and Ctrl+T open at start; a search
+typed there (`TSUBASA_SELFTEST_TYPE="what is a squircle"`) opened DuckDuckGo's results.
+
+## Separate logins (2026-12-01)
+
+A space can have its own cookies and logins, as on macOS: the space's card has **Logins: Shared /
+Its own**, and **Clear…** when it has its own; each asks first when it would reload pages or delete
+data (the Mac's words). `page_host_win.cc` has the Mac's partitions: a space's storage is
+`tsubasa/space-<id>` (`SpacePartition`), pages Tsubasa opens or restores go into the storage the
+core names (`g_next_partition` and `g_new_tab_site_instance_hook`), links keep their page's,
+`Reopen` swaps in a fresh page with the other storage (`DiscardWebContents`), `ClearPartition`
+deletes a space's data, and every tab reports its storage (`set_tab_partition`) before its
+address. Restored pages of a space with its own logins come back as background tabs in their
+storage and then sleep (Chrome's `AddRestoredTab` would put them in the shared storage). The
+delegate has `clear_partition` at its end: the DLL copies the whole struct, so a Chromium build
+and the DLL it loads must come from the same header.
+
+Checked in the real browser (`TSUBASA_SELFTEST_LOGINS=1`): a page opened in the shared storage,
+the space switched to its own logins, the page reopened into storage 1, Chromium reported it
+there, and `Storage\ext	subasa` appeared in the profile. Not yet checked by hand: signing in to a
+site in two spaces at once, Clear…, and restoring a space's own pages after a restart.
+
+## Chrome's bubbles (2026-12-02)
+
+Chrome's bubbles (passwords, translate, a bookmark, site info, the extensions menu and extensions'
+popups) anchor to its toolbar, in the browser window nobody sees. On macOS that window is
+Tsubasa's own; on Windows `AlignBrowserWindow` keeps it where its toolbar row lies along the
+focused page's top, under the grip, as wide as the page (on a tab change and every 250 ms), so a
+bubble points into the page it's for. A window that's never shown never paints, and views lay out
+as they paint: `LayOut` lays the toolbar out by hand after a move. Tsubasa's extensions button
+opens Chrome's own extensions menu (with no extension pinned Chrome hides its extensions area at
+the toolbar's corner, so it's shown first); the menu links to the extensions page.
+
+Checked in the real browser: the menu opened right-aligned under Chrome's extensions button, by the
+profile and menu buttons, at the focused page's top right. The probe's screen capture of it is only
+taken with `TSUBASA_SELFTEST_REAL=1` (it captures whatever is in front); otherwise it logs the
+windows' places.
+
+## Main's December work, on Windows (2026-12-09)
+
+main (to e590836) merged into `windows-port`: the core's permanent ids and sync fields, drawings
+gone from the theme, page names, pinned addresses, unread spaces, and seven new Chromium patches
+(PiP, hover cards, agent CDP, real openers, the download bubble, asleep-hold, extension windows),
+put before `windows-host.patch` in `series`. They apply to the 157 tree as they are; their Mac
+code is behind `IS_MAC`.
+
+On Windows now, as on the Mac:
+- **The dock**: folders lead their pages with a label in a capsule of their colour (closed: the
+  label alone, quiet, dimmed when all its pages are asleep; click opens/closes, right-click for the
+  folder menu); a **+** at the end (the dock shows with no pages); a pinned page away from its
+  address shows "icon /", a button back to it; when there are too many tabs, the run shown keeps
+  the page in front.
+- **Rename a page**: double-click its tab or Rename page... in its menu (empty: its own title).
+- **Pick several pages**: Ctrl-click (the page in front comes too) and Shift-click; a bar over the
+  dock with Folder, Sleep, Archive, Move, Close; Esc lets go; right-click one for the same menu.
+- **Unread**: a dot on the space button and on the Spaces popover's rows.
+- **Asleep cover**: the Mac's (dark, title, address, "Asleep · click or press Enter to wake");
+  Enter wakes the page in front.
+- A Logins / Clear... question returns to the space's card.
+- Chromium: `asleep-hold.patch` runs on Windows too (a switched-to page stays asleep until Tsubasa
+  wakes it); `page_host_win.cc` sets the extension-window hook, so `windows.create` pop-ups
+  (Bitwarden's unlock...) open in Peek and `windows.remove` closes only the sender's page.
+
+Checked: `selftest` steps 21-26 (rename, folder label, +, asleep cover and Enter, picking and
+sleeping two pages); the 157 Chromium rebuilt with all 23 patches and run with
+`TSUBASA_SELFTEST` (page opened, columns filled, overview, settings, Ctrl+W). Not checked by hand:
+an extension's pop-up in Peek.
+
+## Chromium 158 (2026-12-09)
+
+`ungoogled-build-win.ps1 -Root H:	subasa-chromium-158 -Tag 158.0.8127.107-1.1` (the latest
+ungoogled-chromium-windows tag) builds a second tree beside the 157 one. GitHub stalled the
+submodule clone once: it's cloned with `--shallow-submodules` now.
+
+Two of Tsubasa's patches needed rebasing to apply and one more to compile; the 158 versions are in
+`chromium/patches/chromium-158/tsubasa/` and the script uses them in place of the same-named ones
+when it builds 158 (157, the Mac's Chromium, keeps the originals):
+- `surface-export.patch`: the permission hook's context moved in `permission_prompt_factory.cc`.
+- `webstore.patch`: 158 dropped `kModernWebGuidanceURL`.
+- `extension-windows.patch` (and `page_host.mm` in surface-export): 158 renamed
+  `WindowOpenDisposition`'s values to k-names (`NEW_FOREGROUND_TAB` is `kNewForegroundTab`).
+
+Built 2026-12-10 (`out\Default\chrome.exe`, with the DLL beside it). The `TSUBASA_SELFTEST` run
+matches 157's: a page opens and fills its column, the dock, overview, settings and Ctrl+W work; the
+real-input steps fail as they do on 157 (SendInput is refused on this PC).
+
+## Not done / not checked
+
+- Keyboard focus inside pages was checked with posted input, and once with real keys; typing into
+  a web page's fields by hand hasn't been watched end to end.
+- Chrome's bubbles were only checked with the extensions menu; passwords, translate, a bookmark
+  and site info haven't been watched. Downloads open as a page. DevTools are forced to their own
+  window.
+- Windows branding beyond `BRANDING`: the user-data folder and installer names come from
+  `chrome/install_static` (still "Chromium" there).
+- Mac features not on Windows yet: the developer drawer, media player, file picker, agents,
+  translation, page watches, import, Apple Passwords (macOS only), drawings over the wallpaper, page
+  snapshots (the switcher and overview show favicons). Peek and the mini window show as cards
+  inside the window.
+- `tsubasa-cli` uses Unix sockets: Windows needs a named-pipe transport before it builds there.
+
+## Toolchain on this machine
+
+rustup (pinned 1.99.1, `default-host x86_64-pc-windows-gnu`) and WinLibs MinGW-w64 (for the
+bundled SQLite's C) from winget; `scripts/win.ps1` finds both. Build output: `tsubasa/target`
+(`.cargo/config.toml`'s target dir is the Mac's SSD; the script sets `CARGO_TARGET_DIR`).
+PowerShell's execution policy blocks scripts here: `powershell -ExecutionPolicy Bypass -File …`.

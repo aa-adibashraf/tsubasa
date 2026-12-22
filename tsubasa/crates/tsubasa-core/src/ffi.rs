@@ -32,6 +32,7 @@ pub struct TsubasaRgb {
 fn rgb(c: [f32; 3]) -> TsubasaRgb { TsubasaRgb { r: c[0], g: c[1], b: c[2] } }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct TsubasaLook {
     pub gap: f32,
     pub pad: f32,

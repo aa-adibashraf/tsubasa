@@ -1,0 +1,3071 @@
+//! Tsubasa's window on Windows. One top-level window holds, bottom to top: a composition layer
+//! with the wallpaper, folder boxes and shadows; one column window per tab holding the browser's
+//! own page window (clipped by it); invisible hit windows wherever Tsubasa's chrome takes the
+//! pointer over a page (grips, sleeping pages, open panels); and a composition layer above every
+//! child with the chrome itself (corners, the ring, grips, the tab bar, the command panel, popovers).
+//!
+//! The core moves things; a frame clock thread wakes the window once per display refresh while
+//! something moves, and each frame places the page windows and redraws both layers.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Performance::*;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::Ime::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+use crate::core::*;
+use crate::field::{Edit, Field};
+use crate::gfx::{Gfx, Layer, R};
+use crate::host::Host;
+use crate::sys;
+
+pub const WM_FRAME: u32 = WM_APP + 1;
+pub const WM_WALLPAPER: u32 = WM_APP + 2;
+/// Makes the calls the state queued for the host (posted, so never inside one of the host's own).
+pub const WM_FLUSH: u32 = WM_APP + 3;
+const TIMER_SAVE: usize = 1;
+const TIMER_HOVER: usize = 2;
+
+/// What the pointer is over. Registered while drawing, hit-tested topmost first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    None,
+    /// The band's empty space: drags the window.
+    Caption,
+    Wallpaper,
+    Space,
+    Dock(u64),
+    DockMore,
+    /// The + at the dock's end: a new page.
+    DockPlus,
+    /// A folder's label in the dock: a click opens or closes it.
+    DockFold(u64),
+    /// The "icon /" of a pinned page away from its address: back to it.
+    PinBack(u64),
+    /// The picked pages' bar: 0 into a folder, 1 sleep, 2 archive, 3 close, 4 move to a space.
+    PickDo(u32),
+    PickDone,
+    Downloads,
+    Extensions,
+    Memory,
+    Search,
+    Settings,
+    Min,
+    Max,
+    Close,
+    Grip(u64),
+    GripBack(u64),
+    GripForward(u64),
+    GripReload(u64),
+    GripWidth(u64),
+    GripPin(u64),
+    GripSleep(u64),
+    GripClose(u64),
+    Asleep(u64),
+    Fold(u64),
+    PanelScrim,
+    PanelBody,
+    PanelField,
+    PanelScope(u32),
+    PanelPin(u32),
+    PanelRow(u32),
+    PopScrim,
+    PopBody,
+    PopSpace(u32),
+    PopNewSpace,
+    PopSet(u32, u32),
+    PopBrowserSettings,
+    PopSleepIdle,
+    PopSleepSpace,
+    PopMove(u64, u32),
+    ConfirmYes,
+    ConfirmNo,
+    Switch(usize),
+    PeekScrim(u64),
+    PeekOpen(u64),
+    PeekClose(u64),
+    FindField,
+    FindPrev,
+    FindNext,
+    FindClose,
+    /// The gap right of a page: drag to resize it.
+    Edge(u64),
+    Overview(u64),
+    OverviewSpace(u32),
+    OverviewScrim,
+    PopEditSpace(u32),
+    PopField,
+    PopIcon(u32),
+    PopSource(u32),
+    PopMode(u32),
+    PopDither(u32),
+    PopDots(u32),
+    /// 0 hue, 1 saturation, 2 lightness, 3 grain, 4 darkness.
+    Slider(u32),
+    PopChooseImage,
+    PopDeleteSpace,
+    PopDone,
+    Prompt(u64, u32),
+    /// A space's logins: 0 the shared ones, 1 its own.
+    PopLogins(u32),
+    PopClearLogins,
+    AskYes,
+    AskNo,
+}
+
+impl Hit {
+    /// Something to click (a hand over it, as on macOS). The dimmed space round a panel or
+    /// popover closes it but isn't a control: the arrow there.
+    fn is_button(self) -> bool {
+        !matches!(
+            self,
+            Hit::None
+                | Hit::Caption
+                | Hit::Wallpaper
+                | Hit::PanelBody
+                | Hit::PopBody
+                | Hit::PanelField
+                | Hit::FindField
+                | Hit::PopField
+                | Hit::Edge(_)
+                | Hit::Slider(_)
+                | Hit::OverviewScrim
+                | Hit::PanelScrim
+                | Hit::PopScrim
+                | Hit::PeekScrim(_)
+                | Hit::Fold(_)
+        )
+    }
+
+    fn cursor(self) -> PCWSTR {
+        match self {
+            Hit::PanelField | Hit::FindField | Hit::PopField => IDC_IBEAM,
+            Hit::Edge(_) => IDC_SIZEWE,
+            h if h.is_button() => IDC_HAND,
+            _ => IDC_ARROW,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pop {
+    Spaces,
+    Settings,
+    Memory,
+    MoveTo(u64),
+    Confirm,
+    /// A space's name, icon and colours.
+    Theme(u32),
+    /// A folder's name.
+    Folder(u64),
+    /// A page's own name (the dock shows it instead of its title).
+    Rename(u64),
+    /// Separate logins on (true) or off for a space with pages: they reload, so ask.
+    Logins(u32, bool),
+    /// Delete a space's own logins: ask.
+    ClearLogins(u32),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Focus {
+    Page,
+    Panel,
+    Find,
+    /// A popover's field (a space's or a folder's name).
+    Pop,
+}
+
+/// What a press turned into once the pointer moved.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Drag {
+    /// A tab in the dock, to another place.
+    Tab(u64),
+    /// A page's right edge; the f32 is the page's left edge.
+    Edge(u64, f32),
+    Slider(u32),
+}
+
+/// A site asking for permissions (one at a time per tab).
+#[derive(Clone)]
+pub struct Prompt {
+    pub site: String,
+    pub items: Vec<String>,
+    pub once: bool,
+    pub quiet: bool,
+}
+
+pub struct Switcher {
+    pub ids: Vec<u64>,
+    pub idx: usize,
+}
+
+pub struct Find {
+    pub tab: u64,
+    pub field: Field,
+    pub ordinal: i32,
+    pub count: i32,
+}
+
+pub struct Tab {
+    pub column: HWND,
+    pub page: HWND,
+    placed: Option<(i32, i32, i32, i32)>,
+    content: (i32, i32),
+    shown: bool,
+    pub favicon: Option<ID2D1Bitmap1>,
+}
+
+/// Calls to the host, made once the state is no longer borrowed (the host may call back in).
+pub enum Out {
+    Activate(u64, bool),
+    Close(u64),
+    Navigate(u64, u32),
+    Open(String, u64, u64),
+    Restore(String, String, u64, bool),
+    Sleep(u64),
+    Reopen(u64, u64),
+    PanelQuery(String, bool),
+    History(String, f64),
+    DeleteHistory(String),
+    Find(u64, String, bool, bool),
+    StopFind(u64),
+    BrowserPage(u32),
+    Resized(u64, i32, i32),
+    Shown(u64, bool),
+    Permission(u64, u32),
+    ClearPartition(u64),
+    Closed,
+}
+
+/// Wakes the window once per display refresh while it asks.
+struct Clock {
+    want: Mutex<bool>,
+    cv: Condvar,
+    posted: AtomicBool,
+    hwnd: AtomicIsize,
+    alive: AtomicBool,
+}
+
+impl Clock {
+    fn start(hwnd: HWND) -> Arc<Clock> {
+        let c = Arc::new(Clock {
+            want: Mutex::new(false),
+            cv: Condvar::new(),
+            posted: AtomicBool::new(false),
+            hwnd: AtomicIsize::new(hwnd.0 as isize),
+            alive: AtomicBool::new(true),
+        });
+        let t = c.clone();
+        std::thread::Builder::new()
+            .name("tsubasa-frame-clock".into())
+            .spawn(move || {
+                loop {
+                    {
+                        let mut w = t.want.lock().unwrap();
+                        while !*w && t.alive.load(Ordering::Relaxed) {
+                            w = t.cv.wait(w).unwrap();
+                        }
+                        if !t.alive.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        *w = false;
+                    }
+                    // The next composition: frames land on the display's refresh.
+                    if unsafe { DwmFlush() }.is_err() {
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                    if !t.posted.swap(true, Ordering::AcqRel) {
+                        let h = HWND(t.hwnd.load(Ordering::Relaxed) as *mut _);
+                        let _ = unsafe { PostMessageW(Some(h), WM_FRAME, WPARAM(0), LPARAM(0)) };
+                    }
+                }
+            })
+            .ok();
+        c
+    }
+
+    fn request(&self) {
+        *self.want.lock().unwrap() = true;
+        self.cv.notify_one();
+    }
+
+    fn stop(&self) {
+        self.alive.store(false, Ordering::Relaxed);
+        self.cv.notify_one();
+    }
+}
+
+pub struct State {
+    pub hwnd: HWND,
+    pub g: Gfx,
+    back: Layer,
+    front: Layer,
+    pub core: Core,
+    pub dpi: f32,
+    pub scale: f32,
+    pub w: f32,
+    pub h: f32,
+    pub tabs: HashMap<u64, Tab>,
+    pub look: Look,
+    pub pages: Vec<Page>,
+    pub all_pages: Vec<Page>,
+    pub folds: Vec<Fold>,
+    pub spaces: Vec<Space>,
+    pub ring: Option<R>,
+    pub panel: PanelInfo,
+    pub rows: Vec<Row>,
+    pub pins: Vec<Pin>,
+    pub site: Option<String>,
+    pub field: Field,
+    pub focus: Focus,
+    pub panel_scroll: f32,
+    pub pop: Option<Pop>,
+    pub pop_anchor: f32,
+    pub switcher: Option<Switcher>,
+    pub find: Option<Find>,
+    pub toast: Option<(String, Instant)>,
+    pub wall: Option<ID2D1Bitmap1>,
+    pub wall_blur: Option<ID2D1Bitmap1>,
+    pub wall_nearest: bool,
+    wall_key: u64,
+    wall_asked: u64,
+    pub grain: Option<ID2D1Bitmap1>,
+    pub grain_amount: f32,
+    pub grips: HashMap<u64, f32>,
+    pub hover: Hit,
+    pub pressed: Hit,
+    pub hits: Vec<(R, Hit)>,
+    /// Over-page regions where the chrome takes the pointer (a hit window each).
+    pub over_pages: Vec<R>,
+    /// A modal surface is up: one hit window over everything.
+    pub modal: bool,
+    hit_windows: Vec<HWND>,
+    hit_placed: Vec<Option<(i32, i32, i32, i32)>>,
+    out: VecDeque<Out>,
+    last: i64,
+    freq: i64,
+    pub maximized: bool,
+    pub memory_total: u32,
+    wake_next: Option<u64>,
+    float_next: Option<u32>,
+    /// Ctrl+T asked the browser for a new page and the panel opens once it's there: what's typed
+    /// meanwhile goes into the panel then (since when, the text).
+    typeahead: Option<(std::time::Instant, String)>,
+    saved_frozen: bool,
+    high_surrogate: Option<u16>,
+    peek_raised: Option<u64>,
+    pub started: Instant,
+    pub mem_tabs: HashMap<u64, u32>,
+    pub drag: Option<Drag>,
+    pub press_at: (f32, f32),
+    pub pointer: (f32, f32),
+    pub pop_field: Field,
+    /// Esc in the popover's field: leave the name as it was.
+    pub pop_cancel: bool,
+    /// Pages picked in the dock (Ctrl- or Shift-click), in the order picked.
+    pub picked: Vec<u64>,
+    pick_anchor: u64,
+    pub prompts: HashMap<u64, Prompt>,
+    pub overview: bool,
+    /// The tab filling the screen, and how the window was before.
+    pub fullscreen: Option<(u64, WINDOWPLACEMENT, i32)>,
+}
+
+pub struct Win {
+    pub hwnd: HWND,
+    st: RefCell<State>,
+    host: Box<dyn Host>,
+    clock: Arc<Clock>,
+    /// A WM_FLUSH is on its way; `flushing`: the host is being called now.
+    flush_posted: Cell<bool>,
+    flushing: Cell<bool>,
+}
+
+/// TSUBASA_DEBUG_FRAMES=<file>: a line per frame (why it ran).
+fn debug_frames() -> Option<&'static str> {
+    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("TSUBASA_DEBUG_FRAMES").ok()).as_deref()
+}
+
+fn lo(l: LPARAM) -> i32 { (l.0 & 0xffff) as i16 as i32 }
+fn hi(l: LPARAM) -> i32 { ((l.0 >> 16) & 0xffff) as i16 as i32 }
+
+fn key_down(vk: VIRTUAL_KEY) -> bool { (unsafe { GetKeyState(vk.0 as i32) }) < 0 }
+
+pub fn class_names() -> (Vec<u16>, Vec<u16>, Vec<u16>) { (sys::wide("TsubasaWindow"), sys::wide("TsubasaColumn"), sys::wide("TsubasaHit")) }
+
+fn register_classes() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let inst = GetModuleHandleW(None).unwrap_or_default();
+        let (main, column, hit) = class_names();
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let icon = LoadIconW(Some(inst.into()), PCWSTR(1 as _)).unwrap_or_default();
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(main_proc),
+            hInstance: inst.into(),
+            hCursor: cursor,
+            hIcon: icon,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            lpszClassName: PCWSTR(main.as_ptr()),
+            ..Default::default()
+        });
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(column_proc),
+            hInstance: inst.into(),
+            hCursor: cursor,
+            hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
+            lpszClassName: PCWSTR(column.as_ptr()),
+            ..Default::default()
+        });
+        RegisterClassExW(&WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(hit_proc),
+            hInstance: inst.into(),
+            hCursor: cursor,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            lpszClassName: PCWSTR(hit.as_ptr()),
+            ..Default::default()
+        });
+    });
+}
+
+fn win_of(hwnd: HWND) -> Option<&'static Win> {
+    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Win;
+    unsafe { p.as_ref() }
+}
+
+impl Win {
+    /// A new Tsubasa window (hidden; `show` shows it). `x`, `y`, `w`, `h` in device pixels
+    /// (CW_USEDEFAULT for x lets Windows place it).
+    pub fn create(host: Box<dyn Host>, x: i32, y: i32, w: i32, h: i32) -> Result<Box<Win>> {
+        register_classes();
+        unsafe {
+            let (main, _, _) = class_names();
+            let title = sys::wide("Tsubasa");
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(main.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                x,
+                y,
+                w,
+                h,
+                None,
+                None,
+                Some(GetModuleHandleW(None)?.into()),
+                None,
+            )?;
+            // Windows 11's rounded window corners, and the frame's shadow.
+            let pref = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as _, std::mem::size_of_val(&pref) as u32);
+            let dark: BOOL = true.into();
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, std::mem::size_of::<BOOL>() as u32);
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
+            // Recompute the frame now that WM_NCCALCSIZE takes the caption away.
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            let scale = dpi / 96.0;
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let (pw, ph) = ((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32);
+            let g = Gfx::new()?;
+            let back = Layer::new(&g, hwnd, false, pw, ph)?;
+            let front = Layer::new(&g, hwnd, true, pw, ph)?;
+            let (wd, hd) = (pw as f32 / scale, ph as f32 / scale);
+            let core = Core::new(wd, hd, scale);
+            if core.look().continuous != 0 {
+                core.set(1, 1);
+            }
+            let mut freq = 0i64;
+            let _ = QueryPerformanceFrequency(&mut freq);
+            let mut now = 0i64;
+            let _ = QueryPerformanceCounter(&mut now);
+            let look = core.look();
+            let st = State {
+                hwnd,
+                g,
+                back,
+                front,
+                core,
+                dpi,
+                scale,
+                w: wd,
+                h: hd,
+                tabs: HashMap::new(),
+                look,
+                pages: vec![],
+                all_pages: vec![],
+                folds: vec![],
+                spaces: vec![],
+                ring: None,
+                panel: PanelInfo::default(),
+                rows: vec![],
+                pins: vec![],
+                site: None,
+                field: Field::default(),
+                focus: Focus::Page,
+                panel_scroll: 0.0,
+                pop: None,
+                pop_anchor: 0.0,
+                switcher: None,
+                find: None,
+                toast: None,
+                wall: None,
+                wall_blur: None,
+                wall_nearest: false,
+                wall_key: 0,
+                wall_asked: 0,
+                grain: None,
+                grain_amount: 0.0,
+                grips: HashMap::new(),
+                hover: Hit::None,
+                pressed: Hit::None,
+                hits: vec![],
+                over_pages: vec![],
+                modal: false,
+                hit_windows: vec![],
+                hit_placed: vec![],
+                out: VecDeque::new(),
+                last: now,
+                freq: freq.max(1),
+                maximized: false,
+                memory_total: 0,
+                wake_next: None,
+                float_next: None,
+                typeahead: None,
+                saved_frozen: false,
+                high_surrogate: None,
+                peek_raised: None,
+                started: Instant::now(),
+                mem_tabs: HashMap::new(),
+                drag: None,
+                press_at: (0.0, 0.0),
+                pointer: (0.0, 0.0),
+                pop_field: Field::default(),
+                pop_cancel: false,
+                picked: vec![],
+                pick_anchor: 0,
+                prompts: HashMap::new(),
+                overview: false,
+                fullscreen: None,
+            };
+            let clock = Clock::start(hwnd);
+            let win = Box::new(Win { hwnd, st: RefCell::new(st), host, clock, flush_posted: Cell::new(false), flushing: Cell::new(false) });
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*win as *const Win as isize);
+            SetTimer(Some(hwnd), TIMER_SAVE, 2000, None);
+            win.st.borrow_mut().make_grain();
+            win.request();
+            Ok(win)
+        }
+    }
+
+    pub fn show(&self, cmd: SHOW_WINDOW_CMD) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, cmd);
+            let _ = UpdateWindow(self.hwnd);
+        }
+        self.request();
+    }
+
+    pub fn request(&self) { self.clock.request() }
+
+    /// Runs `f` on the state, makes the calls it queued for the host, and asks for a frame.
+    pub fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> Option<T> {
+        let r = self.run(f);
+        self.request();
+        r
+    }
+
+    /// As `with`, without asking for a frame (the frame itself).
+    fn run<T>(&self, f: impl FnOnce(&mut State) -> T) -> Option<T> {
+        let r = {
+            let Ok(mut st) = self.st.try_borrow_mut() else { return None };
+            let r = f(&mut st);
+            st.pump();
+            r
+        };
+        self.post_flush();
+        Some(r)
+    }
+
+    /// The host hears of what the state queued from the message loop, not from inside whatever
+    /// called in: a call from the host (a tab added while Chromium's tab strip is changing) that
+    /// called straight back into it (opening the next restored tab) would change the strip
+    /// re-entrantly, which Chromium forbids.
+    fn post_flush(&self) {
+        let queued = self.st.try_borrow().is_ok_and(|st| !st.out.is_empty());
+        if queued && !self.flushing.get() && !self.flush_posted.replace(true) {
+            unsafe {
+                if PostMessageW(Some(self.hwnd), WM_FLUSH, WPARAM(0), LPARAM(0)).is_err() {
+                    self.flush_posted.set(false);
+                }
+            }
+        }
+    }
+
+    fn flush(&self) {
+        self.flush_posted.set(false);
+        if self.flushing.replace(true) {
+            return;
+        }
+        self.flush_calls();
+        self.flushing.set(false);
+        // Calls the host's own calls queued.
+        self.post_flush();
+    }
+
+    fn flush_calls(&self) {
+        loop {
+            let next = match self.st.try_borrow_mut() {
+                Ok(mut st) => st.out.pop_front(),
+                Err(_) => return,
+            };
+            let Some(o) = next else { return };
+            let h = &self.host;
+            match o {
+                Out::Activate(t, wake) => h.activate(t, wake),
+                Out::Close(t) => h.close(t),
+                Out::Navigate(t, a) => h.navigate(t, a),
+                Out::Open(text, t, p) => {
+                    crate::probe::note(|| format!("open '{text}' into {t}"));
+                    h.open_text(&text, t, p)
+                }
+                Out::Restore(u, title, p, asleep) => h.restore(&u, &title, p, asleep),
+                Out::Sleep(t) => h.sleep(t),
+                Out::Reopen(t, p) => {
+                    crate::probe::note(|| format!("reopen {t} into storage {p}"));
+                    h.reopen(t, p)
+                }
+                Out::PanelQuery(q, hist) => h.panel_query(&q, hist),
+                Out::History(q, before) => h.history_query(&q, before),
+                Out::DeleteHistory(u) => h.delete_history(&u),
+                Out::Find(t, text, fwd, next) => h.find(t, &text, fwd, next),
+                Out::StopFind(t) => h.stop_find(t),
+                Out::BrowserPage(w) => h.browser_page(w),
+                Out::Resized(t, w, hh) => h.page_resized(t, w, hh),
+                Out::Shown(t, s) => h.page_shown(t, s),
+                Out::Permission(t, a) => h.permission_answer(t, a),
+                Out::ClearPartition(p) => h.clear_partition(p),
+                Out::Closed => h.closed(),
+            }
+        }
+    }
+
+    // --- The browser's side (see host.rs for the other way) ---
+
+    /// A tab and its page window (may be null: the host puts its page into the column itself).
+    /// Returns the column window. `append`: at the end of the strip (restoring).
+    pub fn add_tab(&self, tab: u64, page: HWND, append: bool, active: bool) -> HWND {
+        self.with(|st| st.add_tab(tab, page, append, active)).unwrap_or_default()
+    }
+    pub fn replace_tab(&self, tab: u64, page: HWND) {
+        self.with(|st| {
+            if let Some(t) = st.tabs.get_mut(&tab) {
+                if !page.is_invalid() {
+                    adopt_page(page, t.column);
+                }
+                t.page = page;
+                t.content = (0, 0);
+                t.placed = None;
+            }
+        });
+    }
+    pub fn remove_tab(&self, tab: u64) {
+        self.with(|st| {
+            st.core.tab_remove(tab);
+            if let Some(t) = st.tabs.remove(&tab) {
+                unsafe {
+                    if !t.page.is_invalid() && IsWindow(Some(t.page)).as_bool() {
+                        let _ = ShowWindow(t.page, SW_HIDE);
+                        let _ = SetParent(t.page, None);
+                    }
+                    let _ = DestroyWindow(t.column);
+                }
+            }
+            st.grips.remove(&tab);
+            st.prompts.remove(&tab);
+            if st.fullscreen.as_ref().is_some_and(|f| f.0 == tab) {
+                st.set_fullscreen(tab, false);
+            }
+        });
+    }
+    pub fn update_tab(&self, tab: u64, title: Option<&str>, url: Option<&str>, loading: f32, audio: u32) {
+        self.with(|st| st.core.tab_update(tab, title, url, loading, audio));
+    }
+    pub fn set_favicon(&self, tab: u64, bgra: &[u8], w: u32, h: u32) {
+        self.with(|st| {
+            let b = if bgra.is_empty() { None } else { st.g.bitmap(bgra, w, h) };
+            if let Some(t) = st.tabs.get_mut(&tab) {
+                t.favicon = b;
+            }
+        });
+    }
+    pub fn tab_activated(&self, tab: u64) { self.with(|st| st.core.tab_activated(tab)); }
+    pub fn tab_opened(&self, tab: u64, opener: u64) {
+        self.with(|st| {
+            let s = st.core.settings().0;
+            let pinned = st.core.pages(true).iter().any(|p| p.id == opener && p.has(PAGE_PINNED));
+            crate::probe::note(|| format!("tab_opened {tab} opener {opener} pinned {pinned} peek_pinned {}", s.peek_pinned));
+            if opener != 0 && pinned && s.peek_pinned != 0 {
+                st.core.tab_float(tab, 1);
+            }
+        });
+    }
+    /// A site asks for permissions: a card under the page's grip. Answered through the host's
+    /// permission_answer (0 block, 1 allow, 2 allow this time, 3 dismissed).
+    pub fn show_permission(&self, tab: u64, prompt: Prompt) {
+        self.with(|st| {
+            st.prompts.insert(tab, prompt);
+        });
+    }
+    pub fn close_permission(&self, tab: u64) {
+        self.with(|st| {
+            st.prompts.remove(&tab);
+        });
+    }
+    /// A page's fullscreen (a video, a game): the window fills its screen with that page alone.
+    pub fn set_tab_fullscreen(&self, tab: u64, on: bool) { self.with(|st| st.set_fullscreen(tab, on)); }
+    pub fn peek_tab(&self, tab: u64) {
+        crate::probe::note(|| format!("peek_tab {tab}"));
+        self.with(|st| st.core.tab_float(tab, 1));
+    }
+    pub fn set_tab_asleep(&self, tab: u64, asleep: bool) { self.with(|st| st.core.tab_asleep(tab, asleep)); }
+    pub fn set_tab_partition(&self, tab: u64, partition: u64) {
+        crate::probe::note(|| format!("tab {tab} in storage {partition}"));
+        self.with(|st| st.core.tab_partition(tab, partition));
+    }
+    pub fn open_store(&self, path: &str) {
+        self.with(|st| {
+            st.core.open_store(path);
+            // Windows draws circular corners: macOS's continuous ("squircle") radius is too round
+            // for them.
+            if st.core.look().continuous != 0 {
+                st.core.set(1, 1);
+            }
+        });
+    }
+    pub fn save_now(&self) {
+        self.with(|st| {
+            st.core.save();
+        });
+    }
+    pub fn freeze_store(&self, frozen: bool) {
+        self.with(|st| {
+            if frozen {
+                st.core.save();
+            }
+            st.saved_frozen = frozen;
+        });
+    }
+    pub fn set_suggestions(&self, query: &str, items: &[Suggestion]) { self.with(|st| st.core.panel_suggest(query, items)); }
+    pub fn set_history(&self, query: &str, items: &[Suggestion], append: bool, more: bool) {
+        self.with(|st| st.core.panel_history(query, items, append, more));
+    }
+    pub fn set_find_result(&self, tab: u64, ordinal: i32, count: i32) {
+        self.with(|st| {
+            if let Some(f) = st.find.as_mut().filter(|f| f.tab == tab) {
+                f.ordinal = ordinal;
+                f.count = count;
+            }
+        });
+    }
+    pub fn set_memory(&self, total: u32, tabs: &[(u64, u32)]) {
+        self.with(|st| {
+            st.memory_total = total;
+            st.core.set_memory(total, tabs);
+        });
+    }
+    pub fn show_history(&self) {
+        self.with(|st| {
+            st.core.panel_open(false);
+            st.core.panel_scope(3);
+        });
+    }
+    pub fn page_overscrolled(&self, dx: f32) { self.with(|st| st.core.wheel(dx)); }
+    pub fn open_external(&self, url: &str) { self.with(|st| st.core.open_mini(url)); }
+    /// A key the page didn't take yet (the browser asks first, as the macOS host's event monitor
+    /// does): true when Tsubasa took it.
+    pub fn page_key(&self, vk: u16) -> bool { self.with(|st| st.key_down(vk, true)).unwrap_or(false) }
+    /// A key going up from the page (the switcher commits when Ctrl goes up).
+    pub fn page_key_up(&self, vk: u16) -> bool { self.with(|st| st.key_up(vk)).unwrap_or(false) }
+    /// Tsubasa's keys before the page's, for pages in this process (Chromium's): a hook on this
+    /// thread's messages, the macOS host's event monitor. Keys going to Tsubasa's own window
+    /// aren't touched (it handles them itself).
+    pub fn hook_keys(&self) {
+        KEY_HOOK_WIN.with(|w| w.set(self as *const Win));
+        unsafe {
+            if let Ok(h) = SetWindowsHookExW(WH_GETMESSAGE, Some(key_hook), None, windows::Win32::System::Threading::GetCurrentThreadId()) {
+                KEY_HOOK.with(|k| k.set(h.0 as isize));
+            }
+        }
+    }
+
+    pub fn column(&self, tab: u64) -> HWND { self.st.borrow().tabs.get(&tab).map(|t| t.column).unwrap_or_default() }
+    /// Where a tab's page is now in the window (device pixels), for tests.
+    pub fn tab_frame(&self, tab: u64) -> Option<(i32, i32, i32, i32)> { self.st.borrow().tabs.get(&tab).and_then(|t| t.placed) }
+    pub fn focused_tab(&self) -> Option<u64> { self.st.borrow().pages.iter().find(|p| p.has(PAGE_FOCUSED)).map(|p| p.id) }
+
+    /// Runs a frame now (tests).
+    pub fn frame_now(&self) {
+        let _ = self.run(|st| st.frame());
+    }
+
+    /// Drives the UI from a script (tests): `key` presses a key, `click` clicks at a point.
+    pub fn test_key(&self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+        self.with(|st| st.key_with(vk, ctrl, shift, alt, true)).unwrap_or(false)
+    }
+    pub fn test_type(&self, text: &str) {
+        self.with(|st| {
+            for ch in text.chars() {
+                st.char_in(ch);
+            }
+        });
+    }
+    pub fn test_click(&self, x: f32, y: f32) {
+        self.with(|st| {
+            st.mouse_move(x, y);
+            st.press(x, y);
+            st.release(x, y, false);
+        });
+    }
+    pub fn test_hover(&self, x: f32, y: f32) { self.with(|st| st.mouse_move(x, y)); }
+    pub fn test_double_click(&self, x: f32, y: f32) { self.with(|st| st.double_click(x, y)); }
+    pub fn test_pick(&self, id: u64, range: bool) { self.with(|st| st.pick(id, range)); }
+    pub fn test_picked(&self) -> Vec<u64> { self.st.borrow().picked.clone() }
+    /// The regions drawn this frame (tests find controls by them).
+    pub fn test_hits(&self) -> Vec<(R, Hit)> { self.st.borrow().hits.clone() }
+    pub fn test_panel(&self) -> (PanelInfo, Vec<Row>) {
+        let st = self.st.borrow();
+        (st.panel.clone(), st.rows.clone())
+    }
+    pub fn test_pages(&self) -> Vec<Page> { self.st.borrow().pages.clone() }
+    pub fn test_pop(&self) -> Option<Pop> { self.st.borrow().pop }
+    pub fn test_drag(&self, from: (f32, f32), to: (f32, f32)) {
+        self.with(|st| {
+            st.mouse_move(from.0, from.1);
+            st.press(from.0, from.1);
+        });
+        for i in 1..=8 {
+            let f = i as f32 / 8.0;
+            let (x, y) = (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+            self.with(|st| {
+                st.mouse_move(x, y);
+                st.drag(x, y);
+            });
+            self.frame_now();
+        }
+        self.with(|st| st.release(to.0, to.1, false));
+    }
+    pub fn test_overview(&self) -> bool { self.st.borrow().overview }
+    /// Each tab's column and page window (the self test checks the page fills its column).
+    pub fn test_tab_windows(&self) -> Vec<(u64, HWND, HWND)> { self.st.borrow().tabs.iter().map(|(id, t)| (*id, t.column, t.page)).collect() }
+    pub fn test_open_folder(&self, folder: u64) { self.with(|st| st.open_folder(folder)); }
+    pub fn test_theme(&self, space: u32) -> Theme { self.st.borrow().core.space_theme(space) }
+    pub fn test_spaces(&self) -> Vec<Space> { self.st.borrow().spaces.clone() }
+    pub fn test_folds(&self) -> Vec<Fold> { self.st.borrow().folds.clone() }
+    pub fn test_fullscreen(&self) -> Option<u64> { self.st.borrow().fullscreen.as_ref().map(|f| f.0) }
+    pub fn test_prompts(&self) -> usize { self.st.borrow().prompts.len() }
+    pub fn test_core<T>(&self, f: impl FnOnce(&Core) -> T) -> Option<T> { self.with(|st| f(&st.core)) }
+    pub fn size_dip(&self) -> (f32, f32) {
+        let st = self.st.borrow();
+        (st.w, st.h)
+    }
+}
+
+thread_local! {
+    static KEY_HOOK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static KEY_HOOK_WIN: std::cell::Cell<*const Win> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && w.0 as u32 == PM_REMOVE.0 {
+        let msg = unsafe { &mut *(l.0 as *mut MSG) };
+        let win = KEY_HOOK_WIN.with(|w| unsafe { w.get().as_ref() });
+        if let Some(win) = win {
+            let ours = msg.hwnd == win.hwnd;
+            let taken = match msg.message {
+                WM_KEYDOWN | WM_SYSKEYDOWN if !ours => win.page_key(msg.wParam.0 as u16),
+                WM_KEYUP | WM_SYSKEYUP if !ours => win.page_key_up(msg.wParam.0 as u16),
+                _ => false,
+            };
+            if taken {
+                // The page never sees it.
+                msg.message = WM_NULL;
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, w, l) }
+}
+
+impl Drop for Win {
+    fn drop(&mut self) {
+        KEY_HOOK.with(|k| {
+            if k.get() != 0 {
+                unsafe {
+                    let _ = UnhookWindowsHookEx(HHOOK(k.get() as *mut _));
+                }
+                k.set(0);
+            }
+        });
+        KEY_HOOK_WIN.with(|w| {
+            if w.get() == self as *const Win {
+                w.set(std::ptr::null());
+            }
+        });
+        self.clock.stop();
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+impl State {
+    pub fn px(&self, v: f32) -> i32 { (v * self.scale).round() as i32 }
+
+    fn add_tab(&mut self, tab: u64, page: HWND, append: bool, active: bool) -> HWND {
+        if let Some(t) = self.tabs.get(&tab) {
+            return t.column;
+        }
+        let (_, column_class, _) = class_names();
+        let column = unsafe {
+            CreateWindowExW(
+                WS_EX_NOPARENTNOTIFY,
+                PCWSTR(column_class.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                0,
+                0,
+                1,
+                1,
+                Some(self.hwnd),
+                None,
+                Some(GetModuleHandleW(None).unwrap_or_default().into()),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        unsafe {
+            let _ = SetWindowPos(column, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if !page.is_invalid() {
+            adopt_page(page, column);
+        }
+        crate::probe::note(|| format!("add_tab {tab} append {append} active {active} float_next {:?}", self.float_next));
+        self.tabs.insert(tab, Tab { column, page, placed: None, content: (0, 0), shown: false, favicon: None });
+        self.core.tab_add(tab, append, active);
+        if let Some(f) = self.float_next.take() {
+            self.core.tab_float(tab, f);
+        }
+        column
+    }
+
+    fn make_grain(&mut self) {
+        // One 128 px tile of soft noise, drawn over smooth wallpapers at full sharpness.
+        let n = 128u32;
+        let mut px = vec![0u8; (n * n * 4) as usize];
+        let mut seed = 0x9e37_79b9u32;
+        for p in px.chunks_exact_mut(4) {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let v = (seed >> 24) as u8;
+            let a = 255u8;
+            p[0] = v;
+            p[1] = v;
+            p[2] = v;
+            p[3] = a;
+        }
+        self.grain = self.g.bitmap(&px, n, n);
+    }
+
+    pub fn current_space(&self) -> u32 { self.spaces.iter().position(|s| s.current).unwrap_or(0) as u32 }
+
+    pub fn strip_top(&self) -> f32 { if self.look.bar_top != 0 { self.look.band } else { 0.0 } }
+    pub fn strip_h(&self) -> f32 { self.h - self.look.band }
+    pub fn bar_y(&self) -> f32 { if self.look.bar_top != 0 { 0.0 } else { self.h - self.look.band } }
+
+    /// Where a page shows this frame (window DIPs, on whole device pixels: its window's exact
+    /// rectangle, so the corners and the ring drawn round it meet it with no seam), or None when
+    /// it's hidden.
+    pub fn page_frame(&self, p: &Page) -> Option<R> { self.page_frame_dips(p).map(|r| self.snap(r)) }
+
+    /// `r` moved out to whole device pixels, as `place` puts a window there.
+    pub fn snap(&self, r: R) -> R {
+        let s = self.scale;
+        let (x, y) = ((r.x * s).round(), (r.y * s).round());
+        let (rr, b) = ((r.right() * s).round(), (r.bottom() * s).round());
+        R::new(x / s, y / s, (rr - x).max(1.0) / s, (b - y).max(1.0) / s)
+    }
+
+    fn page_frame_dips(&self, p: &Page) -> Option<R> {
+        if let Some((id, ..)) = &self.fullscreen {
+            return (*id == p.id).then(|| R::new(0.0, 0.0, self.w, self.h));
+        }
+        if p.has(PAGE_FOLDED) || !p.has(PAGE_VISIBLE) && !p.has(PAGE_PEEK) && !p.has(PAGE_MINI) {
+            return None;
+        }
+        if p.has(PAGE_PEEK) {
+            return Some(self.peek_rect());
+        }
+        if p.has(PAGE_MINI) {
+            return Some(self.mini_rect());
+        }
+        let r = R::from(p.rect);
+        (r.w > 1.0 && r.h > 1.0 && r.right() > 0.0 && r.x < self.w).then_some(r)
+    }
+
+    pub fn peek_rect(&self) -> R {
+        let top = self.strip_top() + 40.0;
+        let h = (self.strip_h() - 70.0).max(200.0);
+        let w = (self.w * 0.72).clamp(420.0_f32.min(self.w - 40.0), 1180.0);
+        R::new((self.w - w) / 2.0, top, w, h)
+    }
+
+    pub fn mini_rect(&self) -> R {
+        let w = 440.0_f32.min(self.w - 40.0);
+        let h = 600.0_f32.min(self.strip_h() - 60.0);
+        R::new(self.w - w - 20.0, self.strip_top() + self.strip_h() - h - 16.0, w, h)
+    }
+
+    pub fn hit_at(&self, x: f32, y: f32) -> Hit {
+        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map_or(Hit::None, |(_, h)| *h)
+    }
+
+    // --- Each frame ---
+
+    fn frame(&mut self) {
+        let t0 = Instant::now();
+        let mut now = 0i64;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut now);
+        }
+        let dt = (((now - self.last) as f64 / self.freq as f64) as f32).clamp(0.0, 1.0 / 20.0);
+        self.last = now;
+        let bits = self.core.tick(dt);
+        self.pump();
+        self.read();
+        let local = self.animate(dt);
+        self.ask_wallpaper();
+        self.place();
+        self.draw_back();
+        self.draw_front();
+        unsafe {
+            let _ = self.g.dcomp.Commit();
+        }
+        self.place_hits();
+        if bits & 1 != 0 || local {
+            self.want_frame();
+        }
+        if let Some(path) = debug_frames() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let loading: Vec<f32> = self.pages.iter().map(|p| p.loading).collect();
+                let _ = writeln!(f, "{:.3} ms {:.3} bits {bits} local {local} loading {loading:?} modal {}", self.started.elapsed().as_secs_f32(), t0.elapsed().as_secs_f64() * 1000.0, self.modal);
+            }
+        }
+    }
+
+    fn want_frame(&mut self) {
+        // The clock is outside the state; the window asks through a message.
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_FRAME + 10, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// The core's lists and positions, owned, for this frame.
+    fn read(&mut self) {
+        let was_open = self.panel.open;
+        self.look = self.core.look();
+        self.pages = self.core.pages(false);
+        self.folds = self.core.folds();
+        self.spaces = self.core.spaces();
+        self.ring = self.core.ring().map(R::from);
+        self.panel = self.core.panel_info();
+        if self.panel.open {
+            self.rows = self.core.panel_rows();
+            self.pins = if self.panel.show_pins { self.core.pins() } else { vec![] };
+            self.site = self.core.panel_site();
+            if !was_open {
+                // Opened (⌘T, ⌘L, ⌘Y, a click): the field takes the keyboard.
+                self.field.set(&self.panel.query, self.panel.addr != 0);
+                if let Some((since, text)) = self.typeahead.take() {
+                    if !text.is_empty() && since.elapsed().as_secs_f32() < 3.0 && self.panel.query.is_empty() {
+                        if let Edit::Changed = self.field.insert(&text) {
+                            self.core.panel_set_query(&self.field.text());
+                        }
+                    }
+                }
+                self.panel_scroll = 0.0;
+                self.focus = Focus::Panel;
+                self.pop = None;
+                self.core.hold_panel(false);
+                unsafe {
+                    let _ = SetFocus(Some(self.hwnd));
+                }
+                if self.panel.addr == 0 {
+                    let link = sys::clipboard_link(self.hwnd);
+                    self.core.panel_clipboard(link.as_deref());
+                }
+            } else if self.panel.query != self.field.text() {
+                self.field.set(&self.panel.query, false);
+            }
+        } else {
+            if was_open {
+                self.rows.clear();
+                if self.focus == Focus::Panel {
+                    self.focus = Focus::Page;
+                    // The keyboard back to the page (it stayed on this window while the panel had it).
+                    if let Some(id) = self.focused_id() {
+                        self.out.push_back(Out::Activate(id, false));
+                    }
+                }
+            }
+        }
+        if self.switcher.is_some() || self.pop.is_some() || self.overview {
+            self.all_pages = self.core.pages(true);
+        }
+    }
+
+    /// Tsubasa's own animations (grips opening). True while any moves.
+    fn animate(&mut self, dt: f32) -> bool {
+        let mut moving = false;
+        let hover_tab = match self.hover {
+            Hit::Grip(t)
+            | Hit::GripBack(t)
+            | Hit::GripForward(t)
+            | Hit::GripReload(t)
+            | Hit::GripWidth(t)
+            | Hit::GripPin(t)
+            | Hit::GripSleep(t)
+            | Hit::GripClose(t) => Some(t),
+            _ => None,
+        };
+        let ids: Vec<u64> = self.pages.iter().map(|p| p.id).collect();
+        self.grips.retain(|id, _| ids.contains(id));
+        for id in ids {
+            let want = if Some(id) == hover_tab || self.find.as_ref().is_some_and(|f| f.tab == id) { 1.0 } else { 0.0 };
+            let v = self.grips.entry(id).or_insert(0.0);
+            let step = dt * 9.0;
+            if (*v - want).abs() > 0.001 {
+                *v = if want > *v { (*v + step).min(want) } else { (*v - step).max(want) };
+                moving = true;
+            }
+        }
+        if let Some((_, t)) = &self.toast {
+            if t.elapsed().as_secs_f32() > 1.8 {
+                self.toast = None;
+            }
+            moving = true;
+        }
+        moving || self.pages.iter().any(|p| p.loading >= 0.0)
+    }
+
+    fn ask_wallpaper(&mut self) {
+        let (w, h) = (self.back.size.0, self.back.size.1);
+        let known = self.wall_asked;
+        let (key, job) = self.core.wallpaper(w, h, known);
+        if let Some(job) = job {
+            self.wall_asked = key;
+            let hwnd = self.hwnd.0 as isize;
+            std::thread::Builder::new()
+                .name("tsubasa-wallpaper".into())
+                .spawn(move || {
+                    let r = job.render(|p, w, h| sys::decode_image(p, w, h));
+                    let b = Box::new((key, r));
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_WALLPAPER, WPARAM(0), LPARAM(Box::into_raw(b) as isize));
+                    }
+                })
+                .ok();
+        }
+    }
+
+    fn wallpaper_done(&mut self, key: u64, r: Rendered) {
+        if key != self.wall_asked {
+            return;
+        }
+        self.wall_key = key;
+        self.wall = self.g.bitmap(&r.bgra, r.w, r.h);
+        self.wall_nearest = r.nearest;
+        self.grain_amount = r.grain;
+        self.wall_blur = self.wall.as_ref().and_then(|b| self.g.blurred(b, 60.0 * self.scale * (r.w as f32 / self.back.size.0 as f32)));
+    }
+
+    /// Places the page windows where the core says (only those that moved).
+    fn place(&mut self) {
+        let mut want: HashMap<u64, (R, f32)> = HashMap::new();
+        for p in &self.pages {
+            if let Some(r) = self.page_frame(p) {
+                let full = self.fullscreen.as_ref().is_some_and(|f| f.0 == p.id);
+                let cw = if full || p.has(PAGE_PEEK) || p.has(PAGE_MINI) { r.w } else { p.content_w.max(r.w) };
+                want.insert(p.id, (r, cw));
+            }
+        }
+        // A page in Peek or the mini window sits over the strip's.
+        let floating = self.fullscreen.as_ref().map(|f| f.0).or_else(|| self.pages.iter().find(|p| p.has(PAGE_PEEK) || p.has(PAGE_MINI)).map(|p| p.id));
+        let scale = self.scale;
+        let mut outs = vec![];
+        let mut resize_pages: Vec<(HWND, (i32, i32))> = vec![];
+        unsafe {
+            let Ok(mut dwp) = BeginDeferWindowPos(self.tabs.len() as i32 * 2 + 1) else { return };
+            for (id, t) in self.tabs.iter_mut() {
+                match want.get(id) {
+                    Some((r, cw)) => {
+                        let x = (r.x * scale).round() as i32;
+                        let y = (r.y * scale).round() as i32;
+                        let w = ((r.right() * scale).round() as i32 - x).max(1);
+                        let h = ((r.bottom() * scale).round() as i32 - y).max(1);
+                        let place = (x, y, w, h);
+                        if t.placed != Some(place) || !t.shown {
+                            let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOCOPYBITS;
+                            if let Ok(d) = DeferWindowPos(dwp, t.column, None, x, y, w, h, flags) {
+                                dwp = d;
+                            }
+                            t.placed = Some(place);
+                        }
+                        // Never narrower than its column (rounding apart): the column's own
+                        // background would show down its right edge.
+                        let content = (((cw * scale).round() as i32).max(w), h);
+                        if t.content != content {
+                            t.content = content;
+                            if !t.page.is_invalid() {
+                                // Not in the deferred batch: every window in one must have the same
+                                // parent, and a page's parent is its column (Windows drops the
+                                // whole batch otherwise).
+                                resize_pages.push((t.page, content));
+                            }
+                            outs.push(Out::Resized(*id, content.0, content.1));
+                        }
+                        if !t.shown {
+                            t.shown = true;
+                            outs.push(Out::Shown(*id, true));
+                        }
+                    }
+                    None => {
+                        if t.shown {
+                            t.shown = false;
+                            if let Ok(d) = DeferWindowPos(dwp, t.column, None, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) {
+                                dwp = d;
+                            }
+                            outs.push(Out::Shown(*id, false));
+                        }
+                    }
+                }
+            }
+            let _ = EndDeferWindowPos(dwp);
+            for (page, (w, h)) in resize_pages {
+                let _ = SetWindowPos(page, None, 0, 0, w.max(1), h.max(1), SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS);
+            }
+            if floating != self.peek_raised {
+                self.peek_raised = floating;
+                if let Some(t) = floating.and_then(|id| self.tabs.get(&id)) {
+                    let _ = SetWindowPos(t.column, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                for h in &self.hit_windows {
+                    let _ = SetWindowPos(*h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
+        self.out.extend(outs);
+    }
+
+    /// Hit windows over the pages wherever the chrome takes the pointer.
+    fn place_hits(&mut self) {
+        let rects: Vec<R> = if self.modal { vec![R::new(0.0, 0.0, self.w, self.h)] } else { self.over_pages.clone() };
+        let (_, _, hit_class) = class_names();
+        while self.hit_windows.len() < rects.len() {
+            let h = unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY,
+                    PCWSTR(hit_class.as_ptr()),
+                    PCWSTR::null(),
+                    WS_CHILD | WS_CLIPSIBLINGS,
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(self.hwnd),
+                    None,
+                    Some(GetModuleHandleW(None).unwrap_or_default().into()),
+                    None,
+                )
+                .unwrap_or_default()
+            };
+            unsafe {
+                // Almost transparent: invisible, yet it takes the pointer.
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 1, LWA_ALPHA);
+                SetWindowLongPtrW(h, GWLP_USERDATA, GetWindowLongPtrW(self.hwnd, GWLP_USERDATA));
+            }
+            self.hit_windows.push(h);
+            self.hit_placed.push(None);
+        }
+        for (i, h) in self.hit_windows.iter().enumerate() {
+            let want = rects.get(i).map(|r| {
+                let x = self.px(r.x);
+                let y = self.px(r.y);
+                (x, y, self.px(r.right()) - x, self.px(r.bottom()) - y)
+            });
+            if self.hit_placed[i] == want {
+                continue;
+            }
+            self.hit_placed[i] = want;
+            unsafe {
+                match want {
+                    Some((x, y, w, hh)) => {
+                        let _ = SetWindowPos(*h, Some(HWND_TOP), x, y, w.max(1), hh.max(1), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    }
+                    None => {
+                        let _ = ShowWindow(*h, SW_HIDE);
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_back(&mut self) {
+        let (w, h) = (self.px(self.w).max(1) as u32, self.px(self.h).max(1) as u32);
+        self.back.resize(w, h);
+        if !self.back.begin(&self.g, self.dpi) {
+            return;
+        }
+        crate::draw::back(self);
+        self.back.end(&self.g);
+    }
+
+    fn draw_front(&mut self) {
+        let (w, h) = (self.px(self.w).max(1) as u32, self.px(self.h).max(1) as u32);
+        self.front.resize(w, h);
+        if !self.front.begin(&self.g, self.dpi) {
+            return;
+        }
+        self.hits.clear();
+        self.over_pages.clear();
+        crate::draw::front(self);
+        self.front.end(&self.g);
+    }
+
+    fn resized(&mut self) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+            self.maximized = IsZoomed(self.hwnd).as_bool();
+        }
+        let (pw, ph) = ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
+        self.w = pw as f32 / self.scale;
+        self.h = ph as f32 / self.scale;
+        self.core.resize(self.w, self.h, self.scale);
+        self.back.resize(pw as u32, ph as u32);
+        self.front.resize(pw as u32, ph as u32);
+    }
+
+    // --- The core's requests ---
+
+    /// Takes the core's requests: the browser's go to the host, the window's own are shown here.
+    pub fn pump(&mut self) {
+        while let Some(c) = self.core.command() {
+            match c.kind {
+                1 => {
+                    let wake = self.wake_next.take() == Some(c.id) || self.core.settings().0.wake_on_focus != 0;
+                    self.out.push_back(Out::Activate(c.id, wake));
+                    if self.focus == Focus::Page {
+                        // The page gets the keyboard (the host gives its window focus).
+                    }
+                }
+                2 => self.out.push_back(Out::Close(c.id)),
+                3 => self.out.push_back(Out::Navigate(c.id, 0)),
+                4 => self.out.push_back(Out::Navigate(c.id, 1)),
+                5 => self.out.push_back(Out::Navigate(c.id, 2)),
+                6 => {
+                    if c.text.is_empty() && c.id == 0 {
+                        self.typeahead = Some((std::time::Instant::now(), String::new()));
+                    }
+                    self.out.push_back(Out::Open(c.text, c.id, c.partition))
+                }
+                7 => self.out.push_back(Out::PanelQuery(c.text, c.id == 1)),
+                8 => self.out.push_back(Out::Restore(c.text, c.title, c.partition, c.id == 1)),
+                9 => self.out.push_back(Out::Sleep(c.id)),
+                10 => self.show(c.id as u32),
+                11 => {
+                    self.float_next = Some(2);
+                    self.out.push_back(Out::Open(c.text, 0, c.partition));
+                }
+                12 => self.out.push_back(Out::History(c.text, c.id as f64 / 1000.0)),
+                13 => self.out.push_back(Out::DeleteHistory(c.text)),
+                14 => self.out.push_back(Out::Reopen(c.id, c.partition)),
+                _ => {}
+            }
+        }
+    }
+
+    fn focused_id(&self) -> Option<u64> { self.pages.iter().find(|p| p.has(PAGE_FOCUSED)).map(|p| p.id) }
+
+    fn toast(&mut self, text: &str) { self.toast = Some((text.to_string(), Instant::now())); }
+
+    fn open_pop(&mut self, p: Pop) {
+        self.pop = Some(p);
+        self.core.hold_panel(true);
+        if let Some(x) = self.hits.iter().find(|(_, h)| match p {
+            Pop::Spaces => *h == Hit::Space,
+            Pop::Settings => *h == Hit::Settings,
+            Pop::Memory => *h == Hit::Memory,
+            _ => false,
+        }) {
+            self.pop_anchor = x.0.cx();
+        } else {
+            self.pop_anchor = self.w / 2.0;
+        }
+        self.all_pages = self.core.pages(true);
+    }
+
+    fn close_pop(&mut self) {
+        self.commit_pop_field();
+        if self.pop.take().is_some() {
+            self.core.hold_panel(false);
+        }
+        if self.focus == Focus::Pop {
+            self.focus = Focus::Page;
+            if let Some(id) = self.focused_id() {
+                self.out.push_back(Out::Activate(id, false));
+            }
+        }
+    }
+
+    /// A space's name, icon and colours, in a popover over the space button.
+    fn open_theme(&mut self, space: u32) {
+        let name = self.core.spaces().get(space as usize).map(|s| s.name.clone()).unwrap_or_default();
+        self.close_pop();
+        self.open_pop(Pop::Theme(space));
+        if let Some((r, _)) = self.hits.iter().find(|(_, h)| *h == Hit::Space) {
+            self.pop_anchor = r.x + 230.0;
+        }
+        self.pop_field.set(&name, true);
+        self.focus = Focus::Pop;
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
+        }
+    }
+
+    fn open_folder(&mut self, folder: u64) {
+        let name = self.core.folds().into_iter().find(|f| f.id == folder).map(|f| f.name).unwrap_or_default();
+        self.close_pop();
+        self.open_pop(Pop::Folder(folder));
+        if let Some(f) = self.folds.iter().find(|f| f.id == folder) {
+            self.pop_anchor = f.rect.x + f.rect.w / 2.0;
+        }
+        self.pop_field.set(&name, true);
+        self.focus = Focus::Pop;
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
+        }
+    }
+
+    /// The dock's tabs, in order.
+    fn dock_order(&self) -> Vec<u64> {
+        self.pages.iter().filter(|p| !p.has(PAGE_PEEK) && !p.has(PAGE_MINI) && !p.has(PAGE_CLOSING)).map(|p| p.id).collect()
+    }
+
+    /// Ctrl-click picks a page (or lets it go), Shift-click the run from the last one picked.
+    fn pick(&mut self, id: u64, range: bool) {
+        let front = self.focused_id();
+        // The first Ctrl-click also picks the page in front, so "this one and that one" just works.
+        if self.picked.is_empty() {
+            if let Some(f) = front {
+                if range {
+                    self.pick_anchor = f;
+                } else if f != id {
+                    self.picked.push(f);
+                }
+            }
+        }
+        let order = self.dock_order();
+        if range && self.pick_anchor != 0 {
+            if let (Some(a), Some(b)) = (order.iter().position(|t| *t == self.pick_anchor), order.iter().position(|t| *t == id)) {
+                for t in &order[a.min(b)..=a.max(b)] {
+                    if !self.picked.contains(t) {
+                        self.picked.push(*t);
+                    }
+                }
+            }
+        } else if let Some(i) = self.picked.iter().position(|t| *t == id) {
+            self.picked.remove(i);
+        } else {
+            self.picked.push(id);
+        }
+        if !range {
+            self.pick_anchor = id;
+        }
+    }
+
+    /// The picked pages in the dock's order.
+    fn picked_in_order(&self) -> Vec<u64> { self.dock_order().into_iter().filter(|t| self.picked.contains(t)).collect() }
+
+    /// Something for every picked page: 0 into a new folder, 1 sleep, 2 archive, 3 close, 4 move
+    /// to a space (a menu), 5 pin or unpin.
+    fn pick_do(&mut self, what: u32) {
+        let tabs = self.picked_in_order();
+        if tabs.is_empty() {
+            return;
+        }
+        let space = if what == 4 {
+            let mut p = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut p);
+            }
+            match self.spaces_menu(p.x, p.y) {
+                Some(s) => s,
+                None => return,
+            }
+        } else {
+            0
+        };
+        self.pages_do(&tabs, what, space);
+        self.picked.clear();
+    }
+
+    fn pages_do(&mut self, tabs: &[u64], what: u32, space: u32) {
+        match what {
+            0 => {
+                // Into a new folder, in strip order, where the first one is.
+                let first = tabs[0];
+                self.core.page_do(first, 1);
+                let folder = self.core.pages(true).into_iter().find(|p| p.id == first).map_or(0, |p| p.folder);
+                if folder != 0 {
+                    for t in &tabs[1..] {
+                        self.core.folder_add(folder, *t);
+                    }
+                }
+            }
+            1 => tabs.iter().for_each(|t| self.core.sleep(*t)),
+            2 => tabs.iter().for_each(|t| self.core.page_do(*t, 3)),
+            3 => tabs.iter().for_each(|t| self.core.page(*t, 3)),
+            4 => tabs.iter().for_each(|t| self.core.page_move(*t, space)),
+            5 => tabs.iter().for_each(|t| self.core.page_do(*t, 0)),
+            _ => {}
+        }
+    }
+
+    /// A menu of the other spaces at a screen point: the one chosen.
+    fn spaces_menu(&self, sx: i32, sy: i32) -> Option<u32> {
+        unsafe {
+            let menu = CreatePopupMenu().ok()?;
+            let mut any = false;
+            for (i, s) in self.spaces.iter().enumerate() {
+                if !s.current {
+                    let w = sys::wide(&s.name);
+                    let _ = AppendMenuW(menu, MF_STRING, 100 + i, PCWSTR(w.as_ptr()));
+                    any = true;
+                }
+            }
+            let cmd = if any { TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, Some(0), self.hwnd, None).0 as usize } else { 0 };
+            let _ = DestroyMenu(menu);
+            (cmd >= 100).then(|| (cmd - 100) as u32)
+        }
+    }
+
+    /// The picked pages' menu (a right-click on one of them).
+    fn pages_menu(&mut self, sx: i32, sy: i32) {
+        let tabs = self.picked_in_order();
+        let n = tabs.len();
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            let add = |m: HMENU, id: usize, text: &str| {
+                let w = sys::wide(text);
+                let _ = AppendMenuW(m, MF_STRING, id, PCWSTR(w.as_ptr()));
+            };
+            add(menu, 1, &format!("Put {n} pages in a new folder"));
+            add(menu, 6, "Pin or unpin");
+            add(menu, 2, &format!("Sleep {n} pages"));
+            if self.spaces.len() > 1 {
+                if let Ok(sub) = CreatePopupMenu() {
+                    for (i, s) in self.spaces.iter().enumerate() {
+                        if !s.current {
+                            add(sub, 100 + i, &s.name);
+                        }
+                    }
+                    let w = sys::wide("Move to space");
+                    let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr()));
+                }
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            add(menu, 3, &format!("Archive {n} pages"));
+            add(menu, 4, &format!("Close {n} pages"));
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, Some(0), self.hwnd, None).0 as usize;
+            let _ = DestroyMenu(menu);
+            let (what, space) = match cmd {
+                1 => (0, 0),
+                2 => (1, 0),
+                3 => (2, 0),
+                4 => (3, 0),
+                6 => (5, 0),
+                c if c >= 100 => (4, (c - 100) as u32),
+                _ => return,
+            };
+            self.pages_do(&tabs, what, space);
+            self.picked.clear();
+        }
+    }
+
+    /// A page's own name, in a popover over its tab.
+    fn open_rename(&mut self, id: u64) {
+        let title = self.pages.iter().find(|p| p.id == id).map(|p| p.title.clone()).unwrap_or_default();
+        let anchor = self.hits.iter().find(|(_, h)| *h == Hit::Dock(id)).map(|(r, _)| r.cx());
+        self.close_pop();
+        self.open_pop(Pop::Rename(id));
+        if let Some(x) = anchor {
+            self.pop_anchor = x;
+        }
+        self.pop_field.set(&title, true);
+        self.focus = Focus::Pop;
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
+        }
+    }
+
+    /// The popover's name field, into the space or folder it names.
+    fn commit_pop_field(&mut self) {
+        if std::mem::take(&mut self.pop_cancel) {
+            return;
+        }
+        let text = self.pop_field.text();
+        let text = text.trim();
+        if let Some(Pop::Rename(id)) = self.pop {
+            // Empty: the page's own title again.
+            let (own, named) = self.core.page_own_title(id);
+            if (named || text != own) && self.pages.iter().find(|p| p.id == id).is_some_and(|p| p.title != text || (!named && text.is_empty())) {
+                self.core.page_rename(id, if text == own { "" } else { text });
+            }
+            return;
+        }
+        if text.is_empty() {
+            return;
+        }
+        match self.pop {
+            Some(Pop::Theme(i)) => {
+                if self.core.spaces().get(i as usize).is_some_and(|s| s.name != text) {
+                    self.core.space_edit(i, Some(text), None);
+                }
+            }
+            Some(Pop::Folder(id)) => {
+                if self.core.folds().iter().find(|f| f.id == id).is_some_and(|f| f.name != text) {
+                    self.core.folder_rename(id, text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A theme edit, straight into the space (its wallpaper follows).
+    fn edit_theme(&mut self, f: impl FnOnce(&mut Theme)) {
+        let Some(Pop::Theme(i)) = self.pop else { return };
+        let mut t = self.core.space_theme(i);
+        let before = t.clone();
+        f(&mut t);
+        if t != before {
+            self.core.set_space_theme(i, &t);
+        }
+    }
+
+    fn slider(&mut self, kind: u32, x: f32) {
+        let Some((r, _)) = self.hits.iter().find(|(_, h)| *h == Hit::Slider(kind)).copied() else { return };
+        let v = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
+        self.edit_theme(|t| match kind {
+            0 => t.hue[0] = v * 360.0,
+            1 => t.sat[0] = v,
+            2 => t.light = v,
+            3 => t.grain = v * 0.5,
+            _ => t.darkness = v,
+        });
+    }
+
+    fn choose_image(&mut self) {
+        use windows::Win32::UI::Controls::Dialogs::*;
+        let mut buf = vec![0u16; 1024];
+        let filter: Vec<u16> = "Images\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp\0All files\0*.*\0\0".encode_utf16().collect();
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.hwnd,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            lpstrFile: PWSTR(buf.as_mut_ptr()),
+            nMaxFile: buf.len() as u32,
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+            let path = sys::from_wide(&buf);
+            self.edit_theme(|t| {
+                t.source = 4;
+                t.image = path;
+            });
+        }
+    }
+
+    /// A tab filling the screen (its fullscreen), or the window back as it was.
+    fn set_fullscreen(&mut self, tab: u64, on: bool) {
+        unsafe {
+            if on {
+                if self.fullscreen.is_some() {
+                    return;
+                }
+                let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                let _ = GetWindowPlacement(self.hwnd, &mut wp);
+                let style = GetWindowLongW(self.hwnd, GWL_STYLE);
+                let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let _ = GetMonitorInfoW(mon, &mut mi);
+                self.fullscreen = Some((tab, wp, style));
+                self.close_pop();
+                self.core.panel_close();
+                SetWindowLongW(self.hwnd, GWL_STYLE, ((style as u32 & !WS_OVERLAPPEDWINDOW.0) | WS_POPUP.0) as i32);
+                let r = mi.rcMonitor;
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+            } else if let Some((_, wp, style)) = self.fullscreen.take() {
+                SetWindowLongW(self.hwnd, GWL_STYLE, style);
+                let _ = SetWindowPlacement(self.hwnd, &wp);
+                let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+            } else {
+                return;
+            }
+            for t in self.tabs.values_mut() {
+                t.placed = None;
+                t.content = (0, 0);
+            }
+            self.peek_raised = Some(u64::MAX);
+        }
+        self.resized();
+    }
+
+    /// kTsubasaCmdShow: what the window shows itself.
+    fn show(&mut self, what: u32) {
+        match what {
+            0 => {
+                self.close_pop();
+                self.overview = true;
+            }
+            4 => self.open_pop(Pop::Spaces),
+            1 => self.open_pop(Pop::Settings),
+            2 => self.out.push_back(Out::BrowserPage(1)),
+            3 => self.out.push_back(Out::BrowserPage(2)),
+            5 => self.open_pop(Pop::Memory),
+            6 | 7 => {
+                let step: i32 = if what == 6 { 1 } else { -1 };
+                match &mut self.switcher {
+                    Some(sw) => {
+                        let n = sw.ids.len() as i32;
+                        if n > 0 {
+                            sw.idx = ((sw.idx as i32 + step).rem_euclid(n)) as usize;
+                        }
+                    }
+                    None => {
+                        let ids = self.core.recent();
+                        if ids.len() > 1 {
+                            let idx = if step > 0 { 1 } else { ids.len() - 1 };
+                            self.switcher = Some(Switcher { ids, idx });
+                            self.all_pages = self.core.pages(true);
+                            unsafe {
+                                let _ = SetFocus(Some(self.hwnd));
+                            }
+                        }
+                    }
+                }
+            }
+            8 => {
+                let sel = self.rows.get(self.panel.sel as usize).filter(|r| r.kind == 1).map(|r| r.page);
+                if let Some(id) = sel {
+                    self.core.panel_close();
+                    self.open_pop(Pop::MoveTo(id));
+                }
+            }
+            16 => {
+                if let Some(id) = self.focused_id() {
+                    self.core.panel_close();
+                    self.open_pop(Pop::MoveTo(id));
+                }
+            }
+            9 => {
+                if let Some(id) = self.focused_id() {
+                    let keep = self.find.as_ref().filter(|f| f.tab == id).map(|f| f.field.clone());
+                    let mut field = keep.unwrap_or_default();
+                    field.select_all();
+                    self.find = Some(Find { tab: id, field, ordinal: 0, count: 0 });
+                    self.focus = Focus::Find;
+                    unsafe {
+                        let _ = SetFocus(Some(self.hwnd));
+                    }
+                }
+            }
+            10 | 11 => {
+                if let Some(f) = &self.find {
+                    self.out.push_back(Out::Find(f.tab, f.field.text(), what == 10, true));
+                } else {
+                    self.show(9);
+                }
+            }
+            12 => self.open_pop(Pop::Confirm),
+            13 | 14 => self.toast("Apple Passwords is macOS only"),
+            15 => {
+                let i = self.core.spaces().iter().position(|s| s.current).unwrap_or(0) as u32;
+                self.open_theme(i);
+            }
+            17 => {
+                let link = self.core.clean_link(None);
+                if !link.is_empty() && sys::set_clipboard_text(self.hwnd, &link) {
+                    self.toast("Link copied");
+                }
+            }
+            18 => {
+                if let Some(t) = sys::clipboard_link(self.hwnd) {
+                    self.core.open_text(&t);
+                }
+            }
+            19..=21 => self.toast("Agents aren't on Windows yet"),
+            _ => {}
+        }
+    }
+
+    // --- Input ---
+
+    fn mouse_move(&mut self, x: f32, y: f32) {
+        self.pointer = (x, y);
+        let h = if let Some(Drag::Edge(id, _)) = self.drag { Hit::Edge(id) } else { self.hit_at(x, y) };
+        if h != self.hover {
+            self.hover = h;
+        }
+        if self.panel.open {
+            if let Hit::PanelRow(i) = h {
+                if i != self.panel.sel {
+                    self.core.panel_select(i);
+                }
+            }
+        }
+        unsafe {
+            if let Ok(c) = LoadCursorW(None, h.cursor()) {
+                SetCursor(Some(c));
+            }
+        }
+    }
+
+    fn press(&mut self, x: f32, y: f32) {
+        self.pressed = self.hit_at(x, y);
+        self.press_at = (x, y);
+        self.drag = None;
+        let shift = key_down(VK_SHIFT);
+        match self.pressed {
+            Hit::Edge(id) => {
+                if let Some(p) = self.pages.iter().find(|p| p.id == id) {
+                    self.drag = Some(Drag::Edge(id, p.rect.x));
+                }
+            }
+            Hit::Slider(k) => {
+                self.drag = Some(Drag::Slider(k));
+                self.slider(k, x);
+            }
+            Hit::PopField => {
+                let i = self.pop_field_index_at(x);
+                self.pop_field.place(i, shift);
+                self.focus = Focus::Pop;
+            }
+            Hit::PanelField => {
+                let i = self.field_index_at(x, false);
+                self.field.place(i, shift);
+                self.focus = Focus::Panel;
+            }
+            Hit::FindField => {
+                let i = self.field_index_at(x, true);
+                if let Some(f) = self.find.as_mut() {
+                    f.field.place(i, shift);
+                }
+                self.focus = Focus::Find;
+            }
+            _ => {}
+        }
+    }
+
+    fn double_click(&mut self, x: f32, _y: f32) {
+        match self.hit_at(x, _y) {
+            Hit::PanelField => {
+                let i = self.field_index_at(x, false);
+                self.field.select_word(i);
+            }
+            Hit::FindField => {
+                let i = self.field_index_at(x, true);
+                if let Some(f) = self.find.as_mut() {
+                    f.field.select_word(i);
+                }
+            }
+            Hit::Dock(id) => self.open_rename(id),
+            h => {
+                // A double-click elsewhere acts as a second click.
+                self.pressed = h;
+                self.release(x, _y, false);
+            }
+        }
+    }
+
+    fn drag(&mut self, x: f32, _y: f32) {
+        match self.drag {
+            Some(Drag::Edge(id, left)) => {
+                self.core.page_drag_width(id, x - left);
+                return;
+            }
+            Some(Drag::Slider(k)) => {
+                self.slider(k, x);
+                return;
+            }
+            Some(Drag::Tab(_)) => return,
+            None => {}
+        }
+        if let Hit::Dock(id) = self.pressed {
+            if (x - self.press_at.0).abs() > 6.0 {
+                self.drag = Some(Drag::Tab(id));
+            }
+            return;
+        }
+        match self.pressed {
+            Hit::PopField => {
+                let i = self.pop_field_index_at(x);
+                self.pop_field.place(i, true);
+            }
+            Hit::PanelField => {
+                let i = self.field_index_at(x, false);
+                self.field.place(i, true);
+            }
+            Hit::FindField => {
+                let i = self.field_index_at(x, true);
+                if let Some(f) = self.find.as_mut() {
+                    f.field.place(i, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn pop_field_index_at(&self, x: f32) -> usize {
+        let Some((r, _)) = self.hits.iter().find(|(_, h)| *h == Hit::PopField) else { return 0 };
+        let text = self.pop_field.text();
+        let l = self.g.layout(&text, crate::gfx::Font::Ui, 14.0, 100_000.0, r.h);
+        let (mut trailing, mut inside) = (BOOL(0), BOOL(0));
+        let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+        unsafe {
+            let _ = l.HitTestPoint(x - r.x + self.pop_field.scroll, r.h / 2.0, &mut trailing, &mut inside, &mut m);
+        }
+        self.pop_field.char_at_utf16(m.textPosition + if trailing.as_bool() { m.length } else { 0 })
+    }
+
+    /// Where a dragged tab would go: before the tab whose middle is right of x (0: the end).
+    pub fn drop_before(&self, id: u64, x: f32) -> u64 {
+        let mut tiles: Vec<(f32, u64)> = self.hits.iter().filter_map(|(r, h)| if let Hit::Dock(t) = h { Some((r.cx(), *t)) } else { None }).collect();
+        tiles.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        tiles.into_iter().find(|(cx, t)| *t != id && *cx > x).map_or(0, |(_, t)| t)
+    }
+
+    /// The char of a field under x (the field's text box is registered while drawing).
+    fn field_index_at(&self, x: f32, find: bool) -> usize {
+        let want = if find { Hit::FindField } else { Hit::PanelField };
+        let Some((r, _)) = self.hits.iter().find(|(_, h)| *h == want) else { return 0 };
+        let field = if find { self.find.as_ref().map(|f| &f.field) } else { Some(&self.field) };
+        let Some(field) = field else { return 0 };
+        let text = field.text();
+        let size = if find { 13.0 } else { 20.0 };
+        let l = self.g.layout(&text, crate::gfx::Font::Ui, size, 100_000.0, r.h);
+        let mut trailing = BOOL(0);
+        let mut inside = BOOL(0);
+        let mut m = windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
+        unsafe {
+            let _ = l.HitTestPoint(x - r.x + field.scroll, r.h / 2.0, &mut trailing, &mut inside, &mut m);
+        }
+        field.char_at_utf16(m.textPosition + if trailing.as_bool() { m.length } else { 0 })
+    }
+
+    fn release(&mut self, x: f32, y: f32, middle: bool) {
+        let h = self.hit_at(x, y);
+        let pressed = std::mem::replace(&mut self.pressed, Hit::None);
+        match self.drag.take() {
+            Some(Drag::Tab(id)) => {
+                let before = self.drop_before(id, x);
+                self.core.page_place(id, before);
+                return;
+            }
+            Some(_) => return,
+            None => {}
+        }
+        if h != pressed && !middle {
+            return;
+        }
+        if middle {
+            match h {
+                Hit::Dock(id) | Hit::Grip(id) => self.core.page(id, 3),
+                _ => {}
+            }
+            return;
+        }
+        self.click(h);
+    }
+
+    fn click(&mut self, h: Hit) {
+        let ctrl = key_down(VK_CONTROL);
+        match h {
+            Hit::Space => {
+                if self.pop == Some(Pop::Spaces) { self.close_pop() } else { self.open_pop(Pop::Spaces) }
+            }
+            Hit::Settings => {
+                if self.pop == Some(Pop::Settings) { self.close_pop() } else { self.open_pop(Pop::Settings) }
+            }
+            Hit::Memory => {
+                if self.pop == Some(Pop::Memory) { self.close_pop() } else { self.open_pop(Pop::Memory) }
+            }
+            Hit::Search => self.core.panel_open(false),
+            Hit::Downloads => self.out.push_back(Out::BrowserPage(1)),
+            Hit::Extensions => self.out.push_back(Out::BrowserPage(2)),
+            Hit::Dock(id) if ctrl || key_down(VK_SHIFT) => self.pick(id, key_down(VK_SHIFT)),
+            Hit::PickDo(what) => self.pick_do(what),
+            Hit::PickDone => self.picked.clear(),
+            Hit::Dock(id) | Hit::Grip(id) | Hit::Asleep(id) => {
+                self.picked.clear();
+                self.wake_next = Some(id);
+                self.core.focus(id);
+                if matches!(h, Hit::Asleep(_)) {
+                    self.out.push_back(Out::Activate(id, true));
+                }
+            }
+            Hit::DockMore | Hit::DockPlus => self.core.panel_open(false),
+            Hit::PinBack(id) => self.core.back_to_pin(id),
+            Hit::DockFold(id) => self.core.toggle_folder(id),
+            Hit::Min => unsafe {
+                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            },
+            Hit::Max => unsafe {
+                let _ = ShowWindow(self.hwnd, if IsZoomed(self.hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+            },
+            Hit::Close => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            Hit::GripBack(id) => self.core.page(id, 0),
+            Hit::GripForward(id) => self.core.page(id, 1),
+            Hit::GripReload(id) => self.core.page(id, 2),
+            Hit::GripClose(id) => self.core.page(id, 3),
+            Hit::GripSleep(id) => self.core.sleep(id),
+            Hit::GripPin(id) => self.core.page_do(id, 0),
+            Hit::GripWidth(id) => {
+                let w = self.pages.iter().find(|p| p.id == id).map_or(0, |p| p.width);
+                self.core.page_width(id, if w >= 3 { 0 } else { w + 1 });
+            }
+            Hit::Fold(id) => self.core.toggle_folder(id),
+            Hit::PanelScrim => self.core.panel_close(),
+            Hit::PanelScope(s) => self.core.panel_scope(s),
+            Hit::PanelPin(i) => {
+                self.core.key(KEY_TEXT, MODS_CMD, &(i + 1).to_string());
+            }
+            Hit::PanelRow(i) => self.core.panel_choose(i, ctrl),
+            Hit::PopScrim => self.close_pop(),
+            Hit::PopSpace(i) => {
+                self.close_pop();
+                self.core.switch_space(i);
+            }
+            Hit::PopNewSpace => {
+                self.close_pop();
+                self.core.new_space("");
+            }
+            Hit::PopSet(which, v) => self.core.set(which, v),
+            Hit::PopBrowserSettings => {
+                self.close_pop();
+                self.out.push_back(Out::BrowserPage(0));
+            }
+            Hit::PopSleepIdle => {
+                let n = self.core.sleep_idle();
+                self.close_pop();
+                self.toast(&format!("{n} {} put to sleep", if n == 1 { "page" } else { "pages" }));
+            }
+            Hit::PopSleepSpace => {
+                let n = self.core.sleep_space(self.current_space());
+                self.close_pop();
+                self.toast(&format!("{n} {} put to sleep", if n == 1 { "page" } else { "pages" }));
+            }
+            Hit::PopMove(id, space) => {
+                self.close_pop();
+                self.core.page_move(id, space);
+            }
+            Hit::ConfirmYes | Hit::ConfirmNo => {
+                self.close_pop();
+                self.core.confirm_move(h == Hit::ConfirmYes);
+            }
+            Hit::Switch(i) => {
+                if let Some(sw) = &mut self.switcher {
+                    sw.idx = i;
+                }
+                self.commit_switcher();
+            }
+            Hit::PeekScrim(id) | Hit::PeekClose(id) => self.core.page(id, 3),
+            Hit::PeekOpen(id) => self.core.tab_float(id, 0),
+            Hit::FindPrev | Hit::FindNext => {
+                if let Some(f) = &self.find {
+                    self.out.push_back(Out::Find(f.tab, f.field.text(), h == Hit::FindNext, true));
+                }
+            }
+            Hit::FindClose => self.close_find(),
+            Hit::Overview(id) => {
+                self.overview = false;
+                self.wake_next = Some(id);
+                self.core.go(id);
+            }
+            Hit::OverviewSpace(i) => self.core.switch_space(i),
+            Hit::OverviewScrim => self.overview = false,
+            Hit::PopEditSpace(i) => self.open_theme(i),
+            Hit::PopIcon(i) => {
+                if let Some(Pop::Theme(s)) = self.pop {
+                    self.core.space_edit(s, None, Some(i));
+                }
+            }
+            Hit::PopSource(v) => {
+                if v == 4 {
+                    self.choose_image();
+                } else {
+                    self.edit_theme(|t| t.source = v);
+                }
+            }
+            Hit::PopChooseImage => self.choose_image(),
+            Hit::PopMode(v) => self.edit_theme(|t| t.mode = v),
+            Hit::PopDither(v) => self.edit_theme(|t| t.dither = v),
+            Hit::PopDots(v) => self.edit_theme(|t| {
+                t.dots = v;
+                // New dots start from the first one's colour, turned round the wheel.
+                for i in 1..3 {
+                    if t.sat[i] <= 0.01 {
+                        t.hue[i] = (t.hue[0] + 120.0 * i as f32) % 360.0;
+                        t.sat[i] = t.sat[0].max(0.4);
+                    }
+                }
+            }),
+            Hit::PopDeleteSpace => {
+                if let Some(Pop::Theme(s)) = self.pop {
+                    if self.spaces.len() > 1 {
+                        // Its pages go to the space before it (or after, for the first).
+                        let into = if s == 0 { 1 } else { s - 1 };
+                        self.pop_field.set("", false);
+                        self.pop = None;
+                        self.core.hold_panel(false);
+                        self.focus = Focus::Page;
+                        if self.core.delete_space(s, into) {
+                            self.toast("Space deleted; its pages moved over");
+                        }
+                    }
+                }
+            }
+            Hit::PopDone => self.close_pop(),
+            Hit::PopLogins(v) => {
+                if let Some(Pop::Theme(s)) = self.pop {
+                    let on = v == 1;
+                    match self.spaces.get(s as usize).map(|x| (x.isolated, x.pages)) {
+                        Some((now, _)) if now == on => {}
+                        // Nothing to reload: no need to ask.
+                        Some((_, 0)) => self.core.space_isolate(s, on),
+                        Some(_) => {
+                            self.close_pop();
+                            self.open_pop(Pop::Logins(s, on));
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Hit::PopClearLogins => {
+                if let Some(Pop::Theme(s)) = self.pop {
+                    self.close_pop();
+                    self.open_pop(Pop::ClearLogins(s));
+                }
+            }
+            Hit::AskYes | Hit::AskNo => {
+                let pop = self.pop;
+                self.close_pop();
+                if h == Hit::AskYes {
+                    match pop {
+                        Some(Pop::Logins(s, on)) => self.core.space_isolate(s, on),
+                        Some(Pop::ClearLogins(s)) => {
+                            let p = self.core.space_partition(s);
+                            if p != 0 {
+                                self.out.push_back(Out::ClearPartition(p));
+                                self.toast("Signed out of every site in this space");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Back to the space's card the question came from (the Mac's sheet returns to it).
+                if let Some(Pop::Logins(s, _) | Pop::ClearLogins(s)) = pop {
+                    self.open_theme(s);
+                }
+            }
+            Hit::Prompt(tab, answer) => {
+                self.prompts.remove(&tab);
+                self.out.push_back(Out::Permission(tab, answer));
+            }
+            _ => {}
+        }
+    }
+
+    fn close_find(&mut self) {
+        if let Some(f) = self.find.take() {
+            self.out.push_back(Out::StopFind(f.tab));
+            self.out.push_back(Out::Activate(f.tab, true));
+        }
+        self.focus = Focus::Page;
+    }
+
+    fn commit_switcher(&mut self) {
+        if let Some(sw) = self.switcher.take() {
+            if let Some(id) = sw.ids.get(sw.idx) {
+                self.core.go(*id);
+            }
+        }
+    }
+
+    fn wheel(&mut self, dy: f32, dx: f32) {
+        if self.panel.open {
+            let n = self.rows.len() as u32;
+            if n > 0 && dy != 0.0 {
+                let sel = self.panel.sel as i32 + if dy < 0.0 { 1 } else { -1 };
+                self.core.panel_select(sel.clamp(0, n as i32 - 1) as u32);
+                if sel as u32 + 8 >= n {
+                    self.core.panel_more();
+                }
+            }
+            return;
+        }
+        if self.pop.is_some() || self.switcher.is_some() {
+            return;
+        }
+        let d = if dx != 0.0 { dx } else { -dy };
+        self.core.wheel(d * 90.0);
+    }
+
+    fn key_up(&mut self, vk: u16) -> bool {
+        if vk == VK_CONTROL.0 && self.switcher.is_some() {
+            self.commit_switcher();
+            return true;
+        }
+        false
+    }
+
+    fn key_down(&mut self, vk: u16, from_page: bool) -> bool {
+        self.key_with(vk, key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_MENU), from_page)
+    }
+
+    /// A key: true when Tsubasa took it. Windows' Ctrl is the macOS ⌘ (Tsubasa's keys), Alt is ⌥;
+    /// Ctrl+Tab stays ⌃⇥ (the switcher) and Alt+1–9 is ⌃1–9 (spaces).
+    fn key_with(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, _from_page: bool) -> bool {
+        let v = VIRTUAL_KEY(vk);
+        if let Some(sw) = &mut self.switcher {
+            let n = sw.ids.len().max(1);
+            match v {
+                VK_TAB | VK_RIGHT => sw.idx = if shift && v == VK_TAB { (sw.idx + n - 1) % n } else { (sw.idx + 1) % n },
+                VK_LEFT => sw.idx = (sw.idx + n - 1) % n,
+                VK_RETURN => self.commit_switcher(),
+                VK_ESCAPE => self.switcher = None,
+                _ => {}
+            }
+            return true;
+        }
+        if self.overview && v == VK_ESCAPE {
+            self.overview = false;
+            return true;
+        }
+        if v == VK_ESCAPE && !self.picked.is_empty() && self.pop.is_none() && !self.panel.open {
+            self.picked.clear();
+            return true;
+        }
+        if self.pop.is_some() && self.focus == Focus::Pop {
+            return self.pop_key(v, ctrl, shift);
+        }
+        if self.pop.is_some() {
+            match v {
+                VK_ESCAPE => self.close_pop(),
+                VK_RETURN if self.pop == Some(Pop::Confirm) => self.click(Hit::ConfirmYes),
+                VK_RETURN if matches!(self.pop, Some(Pop::Logins(..) | Pop::ClearLogins(_))) => self.click(Hit::AskYes),
+                _ => return false,
+            }
+            return true;
+        }
+        if self.panel.open {
+            return self.panel_key(v, ctrl, shift, alt);
+        }
+        if self.focus == Focus::Find && self.find.is_some() {
+            return self.find_key(v, ctrl, shift);
+        }
+        // Enter wakes the page in front when it's asleep (Asleep pages wake: When clicked), as a
+        // click on its cover does.
+        if v == VK_RETURN && !ctrl && !shift && !alt && self.focus == Focus::Page {
+            if let Some(p) = self.pages.iter().find(|p| p.has(PAGE_FOCUSED) && p.has(PAGE_ASLEEP)) {
+                let id = p.id;
+                self.click(Hit::Asleep(id));
+                return true;
+            }
+        }
+        let Some((key, text)) = translate(v, shift) else { return false };
+        let mut mods = 0;
+        if shift {
+            mods |= MODS_SHIFT;
+        }
+        if alt {
+            mods |= MODS_ALT;
+        }
+        if ctrl {
+            mods |= if key == KEY_TAB { MODS_CTRL } else { MODS_CMD };
+        }
+        if alt && !ctrl && text.len() == 1 && text.as_bytes()[0].is_ascii_digit() {
+            mods = MODS_CTRL;
+        }
+        if mods & (MODS_CMD | MODS_CTRL | MODS_ALT) == 0 {
+            return false;
+        }
+        self.core.key(key, mods, &text)
+    }
+
+    fn panel_key(&mut self, v: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
+        let mods = (if shift { MODS_SHIFT } else { 0 }) | (if ctrl { MODS_CMD } else { 0 }) | (if alt { MODS_ALT } else { 0 });
+        let core_key = |st: &mut State, k: u32| st.core.key(k, mods, "");
+        let edit = match v {
+            VK_ESCAPE => {
+                core_key(self, KEY_ESC);
+                return true;
+            }
+            VK_UP => {
+                core_key(self, KEY_UP);
+                return true;
+            }
+            VK_DOWN => {
+                core_key(self, KEY_DOWN);
+                return true;
+            }
+            VK_TAB => {
+                core_key(self, KEY_TAB);
+                return true;
+            }
+            VK_RETURN => {
+                core_key(self, KEY_RETURN);
+                return true;
+            }
+            VK_BACK => {
+                if ctrl && core_key(self, KEY_BACKSPACE) {
+                    return true;
+                }
+                if self.field.chars.is_empty() {
+                    self.core.panel_leave_site();
+                    return true;
+                }
+                self.field.backspace(ctrl)
+            }
+            VK_DELETE => self.field.delete(ctrl),
+            VK_LEFT => self.field.step(-1, ctrl, shift),
+            VK_RIGHT => self.field.step(1, ctrl, shift),
+            VK_HOME => self.field.home(shift),
+            VK_END => self.field.end(shift),
+            _ if ctrl => {
+                let Some((key, text)) = translate(v, shift) else { return true };
+                match text.as_str() {
+                    "a" => self.field.select_all(),
+                    "c" => {
+                        if self.field.has_selection() {
+                            sys::set_clipboard_text(self.hwnd, &self.field.selected());
+                        }
+                        Edit::None
+                    }
+                    "x" => match self.field.cut() {
+                        Some(t) => {
+                            sys::set_clipboard_text(self.hwnd, &t);
+                            Edit::Changed
+                        }
+                        None => Edit::None,
+                    },
+                    "v" => match sys::clipboard_text(self.hwnd) {
+                        Some(t) => self.field.insert(&t.replace(['\r', '\n'], " ")),
+                        None => Edit::None,
+                    },
+                    _ => {
+                        self.core.key(key, mods, &text);
+                        Edit::None
+                    }
+                }
+            }
+            _ => return false,
+        };
+        if let Edit::Changed = edit {
+            self.core.panel_set_query(&self.field.text());
+        }
+        true
+    }
+
+    fn pop_key(&mut self, v: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+        match v {
+            VK_ESCAPE => {
+                // Esc leaves the name as it was.
+                self.pop_cancel = true;
+                self.pop_field.set("", false);
+                self.close_pop();
+            }
+            VK_RETURN => {
+                self.commit_pop_field();
+                if matches!(self.pop, Some(Pop::Folder(_) | Pop::Rename(_))) {
+                    self.close_pop();
+                } else {
+                    let t = self.pop_field.text();
+                    self.pop_field.set(t.trim(), true);
+                }
+            }
+            VK_BACK => {
+                self.pop_field.backspace(ctrl);
+            }
+            VK_DELETE => {
+                self.pop_field.delete(ctrl);
+            }
+            VK_LEFT => {
+                self.pop_field.step(-1, ctrl, shift);
+            }
+            VK_RIGHT => {
+                self.pop_field.step(1, ctrl, shift);
+            }
+            VK_HOME => {
+                self.pop_field.home(shift);
+            }
+            VK_END => {
+                self.pop_field.end(shift);
+            }
+            _ if ctrl => match translate(v, shift).map(|t| t.1).as_deref() {
+                Some("a") => {
+                    self.pop_field.select_all();
+                }
+                Some("v") => {
+                    if let Some(t) = sys::clipboard_text(self.hwnd) {
+                        self.pop_field.insert(&t.replace(['\r', '\n'], " "));
+                    }
+                }
+                Some("c") => {
+                    if self.pop_field.has_selection() {
+                        sys::set_clipboard_text(self.hwnd, &self.pop_field.selected());
+                    }
+                }
+                _ => {}
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    fn find_key(&mut self, v: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
+        let Some(f) = self.find.as_mut() else { return false };
+        let edit = match v {
+            VK_ESCAPE => {
+                self.close_find();
+                return true;
+            }
+            VK_RETURN => {
+                self.out.push_back(Out::Find(f.tab, f.field.text(), !shift, true));
+                return true;
+            }
+            VK_BACK => f.field.backspace(ctrl),
+            VK_DELETE => f.field.delete(ctrl),
+            VK_LEFT => f.field.step(-1, ctrl, shift),
+            VK_RIGHT => f.field.step(1, ctrl, shift),
+            VK_HOME => f.field.home(shift),
+            VK_END => f.field.end(shift),
+            _ if ctrl => {
+                match translate(v, shift).map(|t| t.1).as_deref() {
+                    Some("a") => f.field.select_all(),
+                    Some("v") => match sys::clipboard_text(self.hwnd) {
+                        Some(t) => f.field.insert(&t.replace(['\r', '\n'], " ")),
+                        None => Edit::None,
+                    },
+                    Some("g") | Some("f") => {
+                        self.out.push_back(Out::Find(f.tab, f.field.text(), !shift, true));
+                        return true;
+                    }
+                    _ => Edit::None,
+                }
+            }
+            _ => return false,
+        };
+        if let Edit::Changed = edit {
+            self.out.push_back(Out::Find(f.tab, f.field.text(), true, false));
+        }
+        true
+    }
+
+    fn char_in(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        if !self.panel.open {
+            if let Some((since, text)) = self.typeahead.as_mut().filter(|(since, _)| since.elapsed().as_secs_f32() < 3.0) {
+                let _ = since;
+                text.push(ch);
+                return;
+            }
+        }
+        if self.panel.open && self.focus == Focus::Panel {
+            if let Edit::Changed = self.field.insert(s) {
+                self.core.panel_set_query(&self.field.text());
+            }
+        } else if self.focus == Focus::Pop && self.pop.is_some() {
+            self.pop_field.insert(s);
+        } else if self.focus == Focus::Find {
+            if let Some(f) = self.find.as_mut() {
+                if let Edit::Changed = f.field.insert(s) {
+                    self.out.push_back(Out::Find(f.tab, f.field.text(), true, false));
+                }
+            }
+        }
+    }
+
+    fn wm_char(&mut self, unit: u16) {
+        if (0xD800..0xDC00).contains(&unit) {
+            self.high_surrogate = Some(unit);
+            return;
+        }
+        let units: Vec<u16> = match self.high_surrogate.take() {
+            Some(h) if (0xDC00..0xE000).contains(&unit) => vec![h, unit],
+            _ => vec![unit],
+        };
+        if key_down(VK_CONTROL) && !key_down(VK_MENU) {
+            return;
+        }
+        for ch in char::decode_utf16(units).flatten() {
+            self.char_in(ch);
+        }
+    }
+
+    /// Puts the input method's window at the caret.
+    pub fn place_ime(&self, x: f32, y: f32, h: f32) {
+        unsafe {
+            let himc = ImmGetContext(self.hwnd);
+            if himc.is_invalid() {
+                return;
+            }
+            let cf = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: POINT { x: self.px(x), y: self.px(y) }, rcArea: RECT::default() };
+            let _ = ImmSetCompositionWindow(himc, &cf);
+            let cand = CANDIDATEFORM {
+                dwIndex: 0,
+                dwStyle: CFS_EXCLUDE,
+                ptCurrentPos: POINT { x: self.px(x), y: self.px(y + h) },
+                rcArea: RECT { left: self.px(x), top: self.px(y), right: self.px(x + 2.0), bottom: self.px(y + h) },
+            };
+            let _ = ImmSetCandidateWindow(himc, &cand);
+            let _ = ImmReleaseContext(self.hwnd, himc);
+        }
+    }
+
+    fn folder_menu(&mut self, id: u64, sx: i32, sy: i32) {
+        let collapsed = self.folds.iter().find(|f| f.id == id).is_some_and(|f| f.collapsed);
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            for (cmd, text) in [(1usize, "Rename\u{2026}"), (2, if collapsed { "Expand" } else { "Collapse" })] {
+                let w = sys::wide(text);
+                let _ = AppendMenuW(menu, MF_STRING, cmd, PCWSTR(w.as_ptr()));
+            }
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, Some(0), self.hwnd, None).0;
+            let _ = DestroyMenu(menu);
+            match cmd {
+                1 => self.open_folder(id),
+                2 => self.core.toggle_folder(id),
+                _ => {}
+            }
+        }
+    }
+
+    fn context_menu(&mut self, id: u64, sx: i32, sy: i32) {
+        let Some(p) = self.core.pages(true).into_iter().find(|p| p.id == id) else { return };
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            let add = |m: HMENU, id: usize, text: &str| {
+                let w = sys::wide(text);
+                let _ = AppendMenuW(m, MF_STRING, id, PCWSTR(w.as_ptr()));
+            };
+            add(menu, 1, if p.has(PAGE_PINNED) { "Unpin" } else { "Pin" });
+            if !p.has(PAGE_ASLEEP) && !p.has(PAGE_FOCUSED) {
+                add(menu, 2, "Sleep");
+            }
+            add(menu, 3, "Reload");
+            add(menu, 9, "Rename page\u{2026}");
+            add(menu, 4, if p.folder != 0 { "Out of folder" } else { "Into a new folder" });
+            if p.folder != 0 {
+                add(menu, 8, "Rename folder\u{2026}");
+            }
+            if let Ok(sub) = CreatePopupMenu() {
+                for (i, s) in self.spaces.iter().enumerate() {
+                    if !s.current {
+                        add(sub, 100 + i, &s.name);
+                    }
+                }
+                let w = sys::wide("Move to");
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr()));
+            }
+            add(menu, 5, "Copy link");
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            add(menu, 6, "Archive");
+            add(menu, 7, "Close");
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, Some(0), self.hwnd, None).0 as usize;
+            let _ = DestroyMenu(menu);
+            match cmd {
+                1 => self.core.page_do(id, 0),
+                2 => self.core.sleep(id),
+                3 => self.core.page(id, 2),
+                4 => self.core.page_do(id, if p.folder != 0 { 2 } else { 1 }),
+                5 => {
+                    let link = self.core.clean_link(Some(&p.url));
+                    if sys::set_clipboard_text(self.hwnd, &link) {
+                        self.toast("Link copied");
+                    }
+                }
+                6 => self.core.page_do(id, 3),
+                8 => self.open_folder(p.folder),
+                9 => self.open_rename(id),
+                7 => self.core.page(id, 3),
+                c if c >= 100 => self.core.page_move(id, (c - 100) as u32),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A virtual key as the core takes it: (key, text).
+fn translate(v: VIRTUAL_KEY, shift: bool) -> Option<(u32, String)> {
+    let k = match v {
+        VK_LEFT => (KEY_LEFT, String::new()),
+        VK_RIGHT => (KEY_RIGHT, String::new()),
+        VK_UP => (KEY_UP, String::new()),
+        VK_DOWN => (KEY_DOWN, String::new()),
+        VK_ESCAPE => (KEY_ESC, String::new()),
+        VK_RETURN => (KEY_RETURN, String::new()),
+        VK_BACK => (KEY_BACKSPACE, String::new()),
+        VK_TAB => (KEY_TAB, String::new()),
+        VK_OEM_PLUS => (KEY_TEXT, if shift { "+" } else { "=" }.into()),
+        VK_ADD => (KEY_TEXT, "+".into()),
+        VK_OEM_MINUS | VK_SUBTRACT => (KEY_TEXT, "-".into()),
+        VK_OEM_COMMA => (KEY_TEXT, ",".into()),
+        VK_OEM_PERIOD => (KEY_TEXT, ".".into()),
+        _ if (0x41..=0x5A).contains(&v.0) => (KEY_TEXT, ((v.0 as u8 + 32) as char).to_string()),
+        _ if (0x30..=0x39).contains(&v.0) => (KEY_TEXT, ((v.0 as u8) as char).to_string()),
+        _ if (0x60..=0x69).contains(&v.0) => (KEY_TEXT, ((v.0 as u8 - 0x30) as char).to_string()),
+        _ => return None,
+    };
+    Some(k)
+}
+
+// --- Window procedures ---
+
+fn client_point(from: HWND, to: HWND, l: LPARAM) -> (i32, i32) {
+    let mut p = [POINT { x: lo(l), y: hi(l) }];
+    if from != to {
+        unsafe {
+            MapWindowPoints(Some(from), Some(to), &mut p);
+        }
+    }
+    (p[0].x, p[0].y)
+}
+
+/// Mouse messages from the window itself or a hit window (coordinates into the window's).
+fn mouse(win: &Win, from: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    let (px, py) = if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
+        let mut p = POINT { x: lo(l), y: hi(l) };
+        unsafe {
+            let _ = ScreenToClient(win.hwnd, &mut p);
+        }
+        (p.x, p.y)
+    } else {
+        client_point(from, win.hwnd, l)
+    };
+    let scale = win.st.try_borrow().map(|s| s.scale).unwrap_or(1.0);
+    let (x, y) = (px as f32 / scale, py as f32 / scale);
+    match msg {
+        WM_MOUSEMOVE => {
+            let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: from, dwHoverTime: 0 };
+            unsafe {
+                let _ = TrackMouseEvent(&mut t);
+            }
+            let dragging = w.0 & 1 != 0;
+            win.with(|st| {
+                st.mouse_move(x, y);
+                if dragging {
+                    st.drag(x, y);
+                }
+            });
+        }
+        WM_MOUSELEAVE => {
+            unsafe {
+                SetTimer(Some(win.hwnd), TIMER_HOVER, 60, None);
+            }
+        }
+        WM_LBUTTONDOWN => {
+            unsafe {
+                SetCapture(from);
+            }
+            win.with(|st| st.press(x, y));
+        }
+        WM_LBUTTONDBLCLK => {
+            win.with(|st| st.double_click(x, y));
+        }
+        WM_LBUTTONUP => {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            win.with(|st| st.release(x, y, false));
+        }
+        WM_MBUTTONUP => {
+            win.with(|st| st.release(x, y, true));
+        }
+        WM_RBUTTONUP => {
+            let mut sp = POINT { x: px, y: py };
+            unsafe {
+                let _ = ClientToScreen(win.hwnd, &mut sp);
+            }
+            let h = win.st.try_borrow().ok().map(|st| st.hit_at(x, y)).unwrap_or(Hit::None);
+            match h {
+                Hit::Dock(id) | Hit::Grip(id) | Hit::PinBack(id) => {
+                    win.with(|st| {
+                        if st.picked.len() > 1 && st.picked.contains(&id) {
+                            st.pages_menu(sp.x, sp.y)
+                        } else {
+                            st.context_menu(id, sp.x, sp.y)
+                        }
+                    });
+                }
+                Hit::Fold(id) | Hit::DockFold(id) => {
+                    win.with(|st| st.folder_menu(id, sp.x, sp.y));
+                }
+                Hit::Space | Hit::PopSpace(_) | Hit::PopEditSpace(_) => {
+                    win.with(|st| {
+                        let i = if let Hit::PopSpace(i) | Hit::PopEditSpace(i) = h { i } else { st.current_space() };
+                        st.open_theme(i);
+                    });
+                }
+                _ => {}
+            }
+        }
+        WM_MOUSEWHEEL => {
+            let d = (w.0 >> 16) as i16 as f32 / 120.0;
+            win.with(|st| st.wheel(d, 0.0));
+        }
+        WM_MOUSEHWHEEL => {
+            let d = (w.0 >> 16) as i16 as f32 / 120.0;
+            win.with(|st| st.wheel(0.0, d));
+        }
+        _ => return None,
+    }
+    Some(LRESULT(0))
+}
+
+unsafe extern "system" fn hit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if let Some(win) = win_of(hwnd) {
+        if msg == WM_MOUSEACTIVATE {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        if msg == WM_SETCURSOR {
+            let mut p = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut p);
+                let _ = ScreenToClient(win.hwnd, &mut p);
+            }
+            if let Ok(st) = win.st.try_borrow() {
+                let h = st.hit_at(p.x as f32 / st.scale, p.y as f32 / st.scale);
+                unsafe {
+                    if let Ok(c) = LoadCursorW(None, h.cursor()) {
+                        SetCursor(Some(c));
+                    }
+                }
+                return LRESULT(1);
+            }
+        }
+        if let Some(r) = mouse(win, hwnd, msg, w, l) {
+            return r;
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+unsafe extern "system" fn column_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT { unsafe { DefWindowProcW(hwnd, msg, w, l) } }
+
+/// No caption: the client area runs to the top edge (the tab bar is the title bar); the side and
+/// bottom frames stay for resizing and the shadow.
+unsafe fn nc_calc_size(hwnd: HWND, w: WPARAM, l: LPARAM) -> LRESULT {
+    let params = unsafe { &mut *(l.0 as *mut NCCALCSIZE_PARAMS) };
+    let top = params.rgrc[0].top;
+    let r = unsafe { DefWindowProcW(hwnd, WM_NCCALCSIZE, w, l) };
+    params.rgrc[0].top = top;
+    if unsafe { IsZoomed(hwnd) }.as_bool() {
+        params.rgrc[0].top += frame_px(hwnd).1;
+    }
+    r
+}
+
+fn frame_px(hwnd: HWND) -> (i32, i32) {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        (GetSystemMetricsForDpi(SM_CXFRAME, dpi) + pad, GetSystemMetricsForDpi(SM_CYFRAME, dpi) + pad)
+    }
+}
+
+unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_NCCALCSIZE && w.0 != 0 {
+        return unsafe { nc_calc_size(hwnd, w, l) };
+    }
+    let Some(win) = win_of(hwnd) else { return unsafe { DefWindowProcW(hwnd, msg, w, l) } };
+    match msg {
+        WM_FLUSH => {
+            win.flush();
+            return LRESULT(0);
+        }
+        crate::probe::WM_PROBE => {
+            crate::probe::step(win);
+            return LRESULT(0);
+        }
+        WM_NCHITTEST => {
+            let r = unsafe { DefWindowProcW(hwnd, msg, w, l) };
+            if r.0 as u32 != HTCLIENT {
+                return r;
+            }
+            let mut p = POINT { x: lo(l), y: hi(l) };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut p);
+            }
+            if win.st.try_borrow().is_ok_and(|st| st.fullscreen.is_some()) {
+                return LRESULT(HTCLIENT as isize);
+            }
+            let (fx, fy) = frame_px(hwnd);
+            let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+            if !zoomed && p.y < fy {
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rc);
+                }
+                return LRESULT(if p.x < fx * 2 { HTTOPLEFT } else if p.x > rc.right - fx * 2 { HTTOPRIGHT } else { HTTOP } as isize);
+            }
+            if let Ok(st) = win.st.try_borrow() {
+                match st.hit_at(p.x as f32 / st.scale, p.y as f32 / st.scale) {
+                    Hit::Caption => return LRESULT(HTCAPTION as isize),
+                    Hit::Max if !st.modal => return LRESULT(HTMAXBUTTON as isize),
+                    _ => {}
+                }
+            }
+            return LRESULT(HTCLIENT as isize);
+        }
+        WM_NCLBUTTONDOWN if w.0 as u32 == HTMAXBUTTON => return LRESULT(0),
+        WM_NCLBUTTONUP if w.0 as u32 == HTMAXBUTTON => {
+            win.with(|st| st.click(Hit::Max));
+            return LRESULT(0);
+        }
+        WM_NCMOUSEMOVE => {
+            let mut p = POINT { x: lo(l), y: hi(l) };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut p);
+            }
+            win.with(|st| {
+                let (x, y) = (p.x as f32 / st.scale, p.y as f32 / st.scale);
+                st.hover = st.hit_at(x, y);
+            });
+            let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: hwnd, dwHoverTime: 0 };
+            unsafe {
+                let _ = TrackMouseEvent(&mut t);
+            }
+        }
+        WM_NCMOUSELEAVE => unsafe {
+            SetTimer(Some(hwnd), TIMER_HOVER, 60, None);
+        },
+        WM_ACTIVATE => {
+            win.request();
+        }
+        WM_SETCURSOR if (l.0 & 0xffff) as u32 == HTCLIENT => {
+            let mut p = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut p);
+                let _ = ScreenToClient(hwnd, &mut p);
+            }
+            if let Ok(st) = win.st.try_borrow() {
+                let h = if let Some(Drag::Edge(id, _)) = st.drag { Hit::Edge(id) } else { st.hit_at(p.x as f32 / st.scale, p.y as f32 / st.scale) };
+                unsafe {
+                    if let Ok(c) = LoadCursorW(None, h.cursor()) {
+                        SetCursor(Some(c));
+                    }
+                }
+                return LRESULT(1);
+            }
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            win.request();
+            return LRESULT(0);
+        }
+        WM_SIZE => {
+            win.with(|st| st.resized());
+            win.frame_now();
+        }
+        WM_DPICHANGED => {
+            let r = unsafe { &*(l.0 as *const RECT) };
+            win.with(|st| {
+                st.dpi = (w.0 & 0xffff) as f32;
+                st.scale = st.dpi / 96.0;
+                for t in st.tabs.values_mut() {
+                    t.placed = None;
+                    t.content = (0, 0);
+                }
+                st.wall_asked = 0;
+            });
+            unsafe {
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return LRESULT(0);
+        }
+        WM_GETMINMAXINFO => {
+            let mm = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
+            mm.ptMinTrackSize = POINT { x: 640, y: 420 };
+            return LRESULT(0);
+        }
+        WM_FRAME => {
+            win.clock.posted.store(false, Ordering::Release);
+            win.frame_now();
+            return LRESULT(0);
+        }
+        m if m == WM_FRAME + 10 => {
+            win.request();
+            return LRESULT(0);
+        }
+        WM_WALLPAPER => {
+            let b = unsafe { Box::from_raw(l.0 as *mut (u64, Rendered)) };
+            let (key, r) = *b;
+            win.with(|st| st.wallpaper_done(key, r));
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            if w.0 == TIMER_SAVE {
+                win.run(|st| {
+                    if !st.saved_frozen && st.core.needs_save() {
+                        st.core.save();
+                    }
+                });
+            } else if w.0 == TIMER_HOVER {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_HOVER);
+                }
+                let mut p = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut p);
+                    let _ = ScreenToClient(hwnd, &mut p);
+                }
+                win.with(|st| {
+                    let inside = p.x >= 0 && p.y >= 0 && (p.x as f32) < st.w * st.scale && (p.y as f32) < st.h * st.scale;
+                    let h = if inside { st.hit_at(p.x as f32 / st.scale, p.y as f32 / st.scale) } else { Hit::None };
+                    // Over a page itself (no hit window there): nothing of Tsubasa's.
+                    let over_page = inside && !st.modal && h == Hit::None;
+                    st.hover = if over_page { Hit::None } else { h };
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = w.0 as u16;
+            if vk == VK_F4.0 && msg == WM_SYSKEYDOWN {
+                return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+            }
+            if win.with(|st| st.key_down(vk, false)).unwrap_or(false) {
+                return LRESULT(0);
+            }
+            if msg == WM_SYSKEYDOWN {
+                return unsafe { DefWindowProcW(hwnd, msg, w, l) };
+            }
+            return LRESULT(0);
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            let vk = w.0 as u16;
+            if win.with(|st| st.key_up(vk)).unwrap_or(false) {
+                return LRESULT(0);
+            }
+        }
+        WM_CHAR => {
+            win.with(|st| st.wm_char(w.0 as u16));
+            return LRESULT(0);
+        }
+        WM_SYSCHAR => return LRESULT(0),
+        WM_IME_STARTCOMPOSITION => {
+            if let Ok(st) = win.st.try_borrow() {
+                if let Some((r, _)) = st.hits.iter().find(|(_, h)| matches!(h, Hit::PanelField | Hit::FindField | Hit::PopField)) {
+                    st.place_ime(r.x, r.y, r.h);
+                }
+            }
+        }
+        WM_SETFOCUS => {
+            // Windows gives the keyboard to this window when it's activated (a click on a page
+            // too): while a page has it in Tsubasa's sense, it goes on to the page's window.
+            let page = win.st.try_borrow().ok().and_then(|st| {
+                if st.focus != Focus::Page || st.modal || st.find.is_some() {
+                    return None;
+                }
+                let id = st.focused_id()?;
+                st.tabs.get(&id).map(|t| t.page).filter(|p| !p.is_invalid())
+            });
+            if let Some(page) = page {
+                unsafe {
+                    if IsWindowVisible(page).as_bool() {
+                        let _ = SetFocus(Some(page));
+                    }
+                }
+            }
+            win.request();
+        }
+        WM_CLOSE => {
+            win.with(|st| {
+                st.core.save();
+                st.saved_frozen = true;
+                st.out.push_back(Out::Closed);
+            });
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            win.clock.stop();
+        }
+        _ => {}
+    }
+    if let Some(r) = mouse(win, hwnd, msg, w, l) {
+        return r;
+    }
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+/// Makes a browser's page window (a top-level one, as Chromium makes it) a child of a tab's column:
+/// child style first (then `SetParent` keeps it a child), at the column's corner rather than where
+/// its screen position lands in the column; `place` gives it its size.
+fn adopt_page(page: HWND, column: HWND) {
+    unsafe {
+        let style = GetWindowLongW(page, GWL_STYLE) as u32;
+        SetWindowLongW(page, GWL_STYLE, ((style & !(WS_POPUP.0 | WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)) | WS_CHILD.0) as i32);
+        let ex = GetWindowLongW(page, GWL_EXSTYLE) as u32;
+        SetWindowLongW(page, GWL_EXSTYLE, (ex & !(WS_EX_APPWINDOW.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0)) as i32);
+        let _ = SetParent(page, Some(column));
+        let mut r = RECT::default();
+        let _ = GetClientRect(column, &mut r);
+        let _ = SetWindowPos(page, None, 0, 0, (r.right - r.left).max(1), (r.bottom - r.top).max(1), SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    }
+}

@@ -1,0 +1,22 @@
+//! Tsubasa's Windows interface: the strip, grips, tab bar, ⌘T panel (Ctrl+T here), popovers and
+//! switcher, drawn with Direct2D into DirectComposition layers above and below the browser's own
+//! page windows, over tsubasa-core (the model, layout, springs and search every platform shares).
+//!
+//! Built as `tsubasa_win.dll` (the C ABI in `include/tsubasa_win.h`, for Chromium: UI changes never
+//! need a Chromium rebuild, as on macOS) and as an rlib for the test host (`tsubasa-win-test`,
+//! WebView2 pages).
+
+#![cfg(windows)]
+
+pub mod abi;
+pub mod core;
+pub mod draw;
+pub mod field;
+pub mod gfx;
+pub mod host;
+pub mod probe;
+pub mod sys;
+pub mod win;
+
+pub use host::Host;
+pub use win::Win;
