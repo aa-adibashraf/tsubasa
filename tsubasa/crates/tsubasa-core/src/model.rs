@@ -523,6 +523,8 @@ pub struct Settings {
     pub ai_names: bool,
     /// An asleep page wakes as soon as it's focused (off: it shows its picture until clicked).
     pub wake_on_focus: bool,
+    /// Pages out of sight this many hours go to sleep by themselves (0: never).
+    pub sleep_hours: u32,
     /// The shield blocks ads and trackers and warns of dangerous sites (see `shield`).
     pub shield: bool,
     /// Sites the shield is off for (hosts, without www.).
@@ -583,6 +585,7 @@ impl Default for Settings {
             ai_tab_titles: false,
             ai_names: true,
             wake_on_focus: true,
+            sleep_hours: 3,
             // uBlock Origin (built in) blocks ads; the shield's warnings are on either way.
             shield: false,
             shield_off: Vec::new(),
@@ -1080,6 +1083,29 @@ impl Model {
                     .filter(move |p| p.state == PageState::Awake && Some(p.id) != s.focus && now - p.last_used >= secs)
                     .map(move |p| (i, p.id, p.mem_mb))
             })
+            .collect()
+    }
+
+    /// Pages that may go to sleep by themselves, once the browser says they've been out of sight long
+    /// enough and nothing in them would be lost: not pinned ones, a space's front page, ones with
+    /// sound or developer tools, floats, or the agents' (an agent may be using them).
+    pub fn may_sleep(&self) -> Vec<PageId> {
+        self.spaces
+            .iter()
+            .filter(|s| s.name != crate::state::AGENT_SPACE)
+            .flat_map(|s| {
+                s.pages.iter().filter(|p| {
+                    p.state == PageState::Awake
+                        && Some(p.id) != s.focus
+                        && !p.pinned
+                        && !p.closing
+                        && p.audio == Audio::Silent
+                        && p.loading.is_none()
+                        && p.float == Float::None
+                        && p.devtools == 0.0
+                })
+            })
+            .map(|p| p.id)
             .collect()
     }
 

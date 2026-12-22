@@ -172,7 +172,7 @@ pub fn save(r: &Tsubasa, path: &str) -> rusqlite::Result<()> {
     // ⌘T's pinned sites: a line each, name and address split by a tab.
     let pins: String = st.pins.iter().map(|p| format!("{}\t{}", p.name.replace(['\t', '\n'], " "), p.url.replace(['\t', '\n'], ""))).collect::<Vec<_>>().join("\n");
     let fits: String = st.fit_sites.iter().map(|(h, w)| format!("{}\t{w}", h.replace(['\t', '\n'], ""))).collect::<Vec<_>>().join("\n");
-    let meta: [(&str, String); 27] = [
+    let meta: [(&str, String); 28] = [
         ("new_tab_width", st.new_tab_width.code().to_string()),
         ("fit_sites", fits),
         ("pins", pins),
@@ -200,6 +200,7 @@ pub fn save(r: &Tsubasa, path: &str) -> rusqlite::Result<()> {
         ("ai_tab_titles", u8::from(st.ai_tab_titles).to_string()),
         ("ai_names", u8::from(st.ai_names).to_string()),
         ("wake_on_focus", u8::from(st.wake_on_focus).to_string()),
+        ("sleep_hours", st.sleep_hours.to_string()),
     ];
     for (k, v) in meta {
         tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", params![k, v])?;
@@ -400,6 +401,9 @@ pub fn load(path: &str) -> rusqlite::Result<Option<Saved>> {
     settings.ai_tab_titles = flag("ai_tab_titles", settings.ai_tab_titles);
     settings.ai_names = flag("ai_names", settings.ai_names);
     settings.wake_on_focus = flag("wake_on_focus", settings.wake_on_focus);
+    if let Some(v) = num("sleep_hours") {
+        settings.sleep_hours = v.clamp(0, 24 * 7) as u32;
+    }
     settings.shield = flag("shield", settings.shield);
     settings.agent_reach = num("agent_reach").map_or(0, |v| v.clamp(0, 2) as u8);
     settings.agent_pages = num("agent_pages").map_or(0, |v| v.clamp(0, 2) as u8);
@@ -735,11 +739,13 @@ mod tests {
         r.add_tab(blank_page(1), true, true);
         r.page_mut(1).unwrap().url = "https://a.example/".into();
         r.m.settings.new_tab_width = Width::Fit(0);
+        r.m.settings.sleep_hours = 0;
         r.fit_page(1, 1100.0);
         r.m.settings.remember_fit("wide.example", 60_000);
         save(&r, &path).unwrap();
         let saved = load(&path).unwrap().unwrap();
         assert_eq!(saved.settings.new_tab_width, Width::Fit(0));
+        assert_eq!(saved.settings.sleep_hours, 0);
         assert_eq!(saved.settings.fit_for("a.example"), Some(1100));
         assert_eq!(saved.settings.fit_for("wide.example"), Some(60_000));
         assert_eq!(saved.pages[0].width, Width::Fit(1100));

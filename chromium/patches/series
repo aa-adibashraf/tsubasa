@@ -33,3 +33,6 @@ tsubasa/auth-session.patch
 tsubasa/link-menu.patch
 tsubasa/pip-place.patch
 tsubasa/duplicate-page.patch
+tsubasa/shield-light.patch
+tsubasa/preloading.patch
+tsubasa/auto-sleep.patch

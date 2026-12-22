@@ -282,6 +282,8 @@ void tsubasa_core_wheel(TsubasaCore*, float dx);
 void tsubasa_core_sleep(TsubasaCore*, TsubasaId id);
 uint32_t tsubasa_core_sleep_space(TsubasaCore*, uint32_t space);  // all but the page in front; pages put to sleep
 uint32_t tsubasa_core_sleep_idle(TsubasaCore*);  // pages put to sleep
+// The pages that may go to sleep by themselves, if the browser agrees; how many written to `out`.
+uint32_t tsubasa_core_may_sleep(TsubasaCore*, TsubasaId* out, uint32_t cap);
 // 1 when Tsubasa took the key (⌘T, ⌘L, ⌘W, ⌘⌥ chords; everything but text while the panel is open).
 uint32_t tsubasa_core_key(TsubasaCore*, uint32_t key, uint32_t mods, const char* text);
 // which: 0 spacing, 1 corners (0 squircle, 1 round), 2 ring, 3 folders, 4 bar (0 bottom, 1 top),
@@ -294,7 +296,7 @@ uint32_t tsubasa_core_key(TsubasaCore*, uint32_t key, uint32_t mods, const char*
 // the bar shows its title (0: only the focused one; the others are icons), 18 long titles in the
 // bar get short names from Apple Intelligence, 19 how wide new tabs open (0 ⅓, 1 ½, 2 ⅔, 3 full,
 // 4 fitted to the site), 20 concentric window corners (the window's corners follow the pages', in
-// either shape).
+// either shape), 21 hours out of sight before a page goes to sleep by itself (0: never).
 void tsubasa_core_set(TsubasaCore*, uint32_t which, uint32_t value);
 // The space agents work in ("Agents"; made the first time); its index.
 uint32_t tsubasa_core_agent_space(TsubasaCore*);
@@ -332,6 +334,7 @@ typedef struct {
   uint32_t agent_reach;    // 0 browser only, 1 + reading files, 2 everything
   uint32_t agent_pages;    // 0 pages they share, 1 any after asking, 2 all
   uint32_t new_tab_width;  // how wide new tabs open: 0 ⅓, 1 ½, 2 ⅔, 3 full, 4 fitted to the site
+  uint32_t sleep_hours;    // pages out of sight this long go to sleep by themselves (0: never)
 } TsubasaSettings;
 
 // The shield (Tsubasa's ad and tracker blocker, and dangerous-site warnings): a global, safe to

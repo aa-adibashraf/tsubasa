@@ -401,6 +401,21 @@ static NSString* HostOrURL(NSString* url) {
                                         [me set:13 to:i == 0];
                                       }];
                          }],
+                     [me row:@"Unused pages go to sleep"
+                          detail:@"After this long out of sight, to free memory. Not pinned pages, or ones with sound, a call or something typed."
+                           words:@"sleep asleep memory saver idle unused automatic hours battery ram"
+                         control:^NSView* {
+                           static const uint32_t sleepHours[] = {1, 3, 12, 24, 0};
+                           NSInteger sel = 1;
+                           for (NSInteger i = 0; i < 5; ++i) {
+                             if (sleepHours[i] == s.sleep_hours) sel = i;
+                           }
+                           return [me menu:@[ @"After an hour", @"After 3 hours", @"After 12 hours", @"After a day", @"Never" ]
+                                  selected:sel
+                                    change:^(NSInteger i) {
+                                      [me set:21 to:sleepHours[std::clamp<NSInteger>(i, 0, 4)]];
+                                    }];
+                         }],
                      [me row:@"Search from anywhere"
                           detail:@"Opens ⌘T over any app, to search the web or go to a page. Click, then press the keys; ⌫ turns it off."
                            words:@"shortcut hotkey global anywhere search spotlight launcher command panel"
@@ -1491,6 +1506,18 @@ static NSString* HostOrURL(NSString* url) {
                                  }];
                       }]];
   }
+  if (NSNumber* preloads = _host.preloadsPages) {
+    [rows addObject:[self row:@"Preload pages"
+                       detail:@"Gets links you're likely to open ready ahead of the click. Those sites may see a visit you don't make."
+                        words:@"preload prefetch prerender preconnect faster speed privacy links predict"
+                      control:^NSView* {
+                        TsubasaSettingsWindow* me = weak;
+                        return [me toggle:preloads.boolValue change:^(BOOL on) {
+                          TsubasaSettingsWindow* me2 = weak;
+                          if (me2) [me2->_host setPreloadsPages:on];
+                        }];
+                      }]];
+  }
   return rows;
 }
 
@@ -1822,7 +1849,7 @@ static NSString* HostOrURL(NSString* url) {
   const uint32_t nr = tsubasa_core_link_rules(host.core, lr, 64);
   for (uint32_t i = 0; i < nr; ++i) [rules appendFormat:@"%s>%u,", lr[i].pattern, lr[i].space];
   for (uint32_t i = 0; i < n; ++i) [rules appendFormat:@"%@;", Str(list[i].name)];
-  [rules appendFormat:@"ai%u wk%u nt%u", s.ai_names, s.wake_on_focus, s.new_tab_width];
+  [rules appendFormat:@"ai%u wk%u nt%u sl%u pre%@", s.ai_names, s.wake_on_focus, s.new_tab_width, s.sleep_hours, host.preloadsPages];
   // Apple Passwords' state comes from the browser, not the core.
   NSDictionary* pw = host.applePasswords;
   [rules appendFormat:@"maf%d%@", TsubasaMacAutoFillOn(), TsubasaPasswordsUnavailable() ?: @""];

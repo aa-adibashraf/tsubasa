@@ -65,6 +65,11 @@ extdir=$TSUBASA_CHROMIUM/tsubasa-extensions
 if [[ -f $extdir/ublock/manifest.json ]]; then
   mkdir -p "$app/Contents/Resources/tsubasa-extensions"
   ditto $extdir/ublock "$app/Contents/Resources/tsubasa-extensions/ublock"
+  # uBlock turns the browser's preloading off by default, over Settings › General › Preload pages:
+  # start with it left alone (its own setting still turns it off).
+  ubg="$app/Contents/Resources/tsubasa-extensions/ublock/js/background.js"
+  sed -i '' 's/prefetchingDisabled: true,/prefetchingDisabled: false,/' "$ubg"
+  grep -q 'prefetchingDisabled: false,' "$ubg" || { echo "package: uBlock's prefetchingDisabled default moved: see package.sh" >&2; exit 1; }
 else
   echo "package: no uBlock Origin at $extdir/ublock: the app ships without it" >&2
 fi

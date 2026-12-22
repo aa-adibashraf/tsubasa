@@ -94,6 +94,9 @@ typedef uint64_t TsubasaTab;
 - (void)tsubasaRestoreURL:(NSString*)url;
 // Free a tab's memory (discard it; it reloads when activated).
 - (void)tsubasaSleepTab:(TsubasaTab)tab;
+// Which of `tabs` can go to sleep unasked: out of sight for `seconds`, and nothing would be lost by
+// Chrome's own rules (no half-filled form, call, recent sound, capture, notifications, …).
+- (NSArray<NSNumber*>*)tsubasaTabsToSleep:(NSArray<NSNumber*>*)tabs hiddenFor:(NSTimeInterval)seconds;
 // A picture of the tab's page, about `size` points, for the switcher,
 // Overview and hover previews. Call `done` on the main thread (nil if none).
 - (void)tsubasaSnapshotTab:(TsubasaTab)tab size:(NSSize)size done:(void (^)(NSImage* _Nullable image))done;
@@ -128,6 +131,10 @@ typedef uint64_t TsubasaTab;
 // setTab:developer:.
 - (void)tsubasaDeveloper:(TsubasaTab)tab action:(uint32_t)action;
 - (void)tsubasaSetSearchEngine:(NSUInteger)index;
+// Settings' Preload pages: whether links likely to be opened next are connected to, or loaded,
+// ahead of the click (@YES, @NO), and turning it on or off.
+- (NSNumber*)tsubasaPreloadsPages;
+- (void)tsubasaSetPreloadsPages:(BOOL)on;
 // Other browsers on this Mac to import from: each @"id", @"browser", @"profile", @"kind" (0 the
 // Chrome family, 1 Firefox/Zen, 2 Safari), @"bookmarks" and @"history" (BOOL: there's some to
 // import), @"arcSidebar" (Arc's StorableSidebar.json path, for its spaces; absent otherwise).

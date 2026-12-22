@@ -141,6 +141,9 @@ NS_ASSUME_NONNULL_BEGIN
 // gets NO when the page couldn't be measured (asleep, a new tab page) and nothing changed.
 - (void)fitTab:(TsubasaTab)tab done:(nullable void (^)(BOOL fitted))done;
 - (void)setSearchEngine:(NSUInteger)index;
+// Whether the browser preloads pages likely to be opened next (nil: a browser that can't say).
+@property(readonly, nullable) NSNumber* preloadsPages;
+- (void)setPreloadsPages:(BOOL)on;
 // Views owned by the controller that parts open.
 - (void)showSettings:(int)tab;  // 0 this space, 1 layout, 2 behaviour, 3 passwords, 4 boosts
 - (void)showSpaceTheme;  // the space button's theme popover

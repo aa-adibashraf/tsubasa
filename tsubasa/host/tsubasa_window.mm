@@ -1868,6 +1868,38 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   if ([d respondsToSelector:@selector(tsubasaSetSearchEngine:)]) [d tsubasaSetSearchEngine:index];
 }
 
+- (NSNumber*)preloadsPages {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  return [d respondsToSelector:@selector(tsubasaPreloadsPages)] ? [d tsubasaPreloadsPages] : nil;
+}
+
+- (void)setPreloadsPages:(BOOL)on {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  if ([d respondsToSelector:@selector(tsubasaSetPreloadsPages:)]) [d tsubasaSetPreloadsPages:on];
+}
+
+// Pages out of sight for as long as Settings says go to sleep, if the browser says nothing in them
+// would be lost. `hours` < 0: as set. Returns how many.
+- (NSUInteger)sleepUnseenPagesAfter:(double)hours {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  if (![d respondsToSelector:@selector(tsubasaTabsToSleep:hiddenFor:)]) return 0;
+  if (hours < 0) {
+    TsubasaSettings s;
+    tsubasa_core_settings(_core, &s);
+    if (!s.sleep_hours) return 0;
+    hours = s.sleep_hours;
+  }
+  std::vector<TsubasaId> ids(1024);
+  const uint32_t n = tsubasa_core_may_sleep(_core, ids.data(), static_cast<uint32_t>(ids.size()));
+  if (!n) return 0;
+  NSMutableArray<NSNumber*>* tabs = [NSMutableArray arrayWithCapacity:n];
+  for (uint32_t i = 0; i < n; ++i) [tabs addObject:@(ids[i])];
+  NSArray<NSNumber*>* ready = [d tsubasaTabsToSleep:tabs hiddenFor:hours * 3600];
+  for (NSNumber* tab in ready) tsubasa_core_sleep(_core, tab.unsignedLongLongValue);
+  if (ready.count) [self wake];
+  return ready.count;
+}
+
 - (NSRect)peekOrigin {
   if (!_lastDownAt || CACurrentMediaTime() - _lastDownAt > 4) return NSZeroRect;
   return NSMakeRect(_lastDown.x - 60, _lastDown.y - 14, 120, 28);
@@ -1896,6 +1928,22 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   TsubasaStartShield([path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Shield"]);
   // Once per launch, with the real browser (not tests or benches, which have no store).
   TsubasaStartUpdates();
+  {
+    // Unseen pages go to sleep: a look every 5 minutes. TSUBASA_TEST_AUTOSLEEP=<s> looks every 2 s,
+    // for pages out of sight that long, and says how many.
+    static NSTimer* timer;
+    [timer invalidate];
+    __weak TsubasaWindowController* weak = self;
+    const char* test = getenv("TSUBASA_TEST_AUTOSLEEP");
+    const double hours = test ? atof(test) / 3600 : -1;
+    timer = [NSTimer scheduledTimerWithTimeInterval:test ? 2 : 300
+                                            repeats:YES
+                                              block:^(NSTimer*) {
+                                                const NSUInteger n = [weak sleepUnseenPagesAfter:hours];
+                                                if (hours >= 0 && n) fprintf(stderr, "tsubasa: autosleep %lu\n", (unsigned long)n);
+                                              }];
+    timer.tolerance = test ? 0 : 60;
+  }
   TsubasaApplyAppIcon();
   // Agents: the socket goes in the browser's user data folder (the store is in its profile, one in).
   {

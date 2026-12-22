@@ -667,6 +667,24 @@ pub extern "C" fn tsubasa_core_sleep_space(p: *mut TsubasaCore, space: u32) -> u
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_core_sleep_idle(p: *mut TsubasaCore) -> u32 { core(p).map_or(0, |c| c.r.sleep_idle().0 as u32) }
 
+/// The pages that may go to sleep by themselves (`Model::may_sleep`), up to `cap`; how many written.
+///
+/// # Safety
+/// `out` holds `cap` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_core_may_sleep(
+    p: *mut TsubasaCore,
+    out: *mut Id,
+    cap: u32,
+) -> u32 {
+    let (Some(c), false) = (core(p), out.is_null()) else { return 0 };
+    let ids = c.r.m.may_sleep();
+    let n = ids.len().min(cap as usize);
+    // SAFETY: as documented.
+    unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr(), out, n) };
+    n as u32
+}
+
 fn key_of(key: u32, text: &str) -> Key {
     match key {
         1 => Key::Left,
@@ -723,6 +741,7 @@ pub extern "C" fn tsubasa_core_set(p: *mut TsubasaCore, which: u32, value: u32) 
         18 => s.ai_tab_titles = v != 0,
         19 => s.new_tab_width = if v >= 4 { Width::Fit(0) } else { Width::ALL[v] },
         20 => s.concentric = v != 0,
+        21 => s.sleep_hours = value.min(24 * 7),
         _ => {}
     });
 }
@@ -1295,6 +1314,8 @@ pub struct TsubasaSettings {
     pub agent_pages: u32,
     /// How wide new tabs open: 0 ⅓, 1 ½, 2 ⅔, 3 full, 4 fitted to the site.
     pub new_tab_width: u32,
+    /// Pages out of sight this many hours go to sleep by themselves (0: never).
+    pub sleep_hours: u32,
 }
 
 #[unsafe(no_mangle)]
@@ -1320,6 +1341,7 @@ pub extern "C" fn tsubasa_core_settings(p: *mut TsubasaCore, out: *mut TsubasaSe
         agent_reach: u32::from(s.agent_reach),
         agent_pages: u32::from(s.agent_pages),
         new_tab_width: if matches!(s.new_tab_width, Width::Fit(_)) { 4 } else { s.new_tab_width.code().min(3) },
+        sleep_hours: s.sleep_hours,
     };
     // SAFETY: a valid pointer from the caller.
     unsafe { out.write(v) };

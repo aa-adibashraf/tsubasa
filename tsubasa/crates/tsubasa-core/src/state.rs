@@ -2017,6 +2017,28 @@ mod tests {
     }
 
     #[test]
+    fn only_pages_nothing_is_lost_in_may_sleep_by_themselves() {
+        let mut r = tsubasa_with_tabs(8);
+        r.focus(1);
+        for id in 2..=7 {
+            let p = r.m.space_mut().page_mut(id).unwrap();
+            match id {
+                2 => p.pinned = true,
+                3 => p.audio = Audio::Playing,
+                4 => p.devtools = 400.0,
+                5 => p.loading = Some(0.5),
+                6 => p.state = PageState::Asleep,
+                _ => p.float = Float::Mini,
+            }
+        }
+        r.m.space_mut().page_mut(8).unwrap().loading = None;
+        assert_eq!(r.m.may_sleep(), vec![8]);
+        // The agents' pages are theirs to put to sleep.
+        r.m.space_mut().name = AGENT_SPACE.into();
+        assert!(r.m.may_sleep().is_empty());
+    }
+
+    #[test]
     fn sleeping_a_space_sleeps_all_but_the_page_in_front() {
         let mut r = tsubasa_with_tabs(3);
         r.focus(2);
