@@ -40,7 +40,7 @@ pub const WM_FLUSH: u32 = WM_APP + 3;
 pub const WM_MENU: u32 = WM_APP + 5;
 /// Requests from agents wait (pipe.rs).
 pub const WM_AGENT: u32 = WM_APP + 7;
-const HOTKEY: i32 = 1;
+pub const HOTKEY: i32 = 1;
 const TIMER_SAVE: usize = 1;
 const TIMER_HOVER: usize = 2;
 /// The next of what's to happen in a while (`State::after`).
@@ -489,12 +489,15 @@ pub struct State {
     pub dev_width: f32,
     /// The command panel's own window, from any app (made at its first use).
     pub search: Option<crate::search::Search>,
+    /// The mini window (made at its first use).
+    pub mini: Option<crate::mini::Mini>,
     pub chat: crate::chat::Chat,
     pub import: Option<crate::import::Import>,
     pipe: Option<std::sync::mpsc::Receiver<crate::pipe::Request>>,
     /// The last notification: its title, words and page.
     pub notice: Option<(String, String, String)>,
-    hotkey: bool,
+    /// The keys that open the panel from any app, as Windows has them.
+    pub hotkey: crate::search::Hotkey,
     /// Values on their way to where they're drawn (`ease`), by key.
     pub eases: HashMap<u64, f32>,
     /// Since when the pointer is over the same thing (tooltips).
@@ -506,7 +509,7 @@ pub type Asker = std::rc::Rc<dyn Fn(&str, u64, &str)>;
 
 pub struct Win {
     pub hwnd: HWND,
-    st: RefCell<State>,
+    pub st: RefCell<State>,
     host: Box<dyn Host>,
     extras: RefCell<Option<Asker>>,
     clock: Arc<Clock>,
@@ -573,7 +576,34 @@ pub fn win_of(hwnd: HWND) -> Option<&'static Win> {
     unsafe { p.as_ref() }
 }
 
+impl Tab {
+    /// Placed (and shown) afresh at the next frame: its column has another window.
+    pub fn unplace(&mut self) {
+        self.placed = None;
+        self.shown = false;
+        self.content = (0, 1);
+    }
+}
+
 impl Win {
+    /// The cursor for what's at a point of one of the other windows, and what that is.
+    pub fn set_cursor(&self, which: crate::search::Which, x: f32, y: f32) {
+        let h = self.pane_hit(which, x, y);
+        unsafe {
+            if let Ok(c) = LoadCursorW(None, h.cursor()) {
+                SetCursor(Some(c));
+            }
+        }
+    }
+    pub fn pane_hit(&self, which: crate::search::Which, x: f32, y: f32) -> Hit {
+        let Ok(st) = self.st.try_borrow() else { return Hit::None };
+        let pane = match which {
+            crate::search::Which::Search => st.search.as_ref().map(|s| &s.pane),
+            crate::search::Which::Mini => st.mini.as_ref().map(|m| &m.pane),
+        };
+        pane.and_then(|p| p.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)).unwrap_or(Hit::None)
+    }
+
     /// A new Tsubasa window (hidden; `show` shows it). `x`, `y`, `w`, `h` in device pixels
     /// (CW_USEDEFAULT for x lets Windows place it).
     pub fn create(host: Box<dyn Host>, x: i32, y: i32, w: i32, h: i32) -> Result<Box<Win>> {
@@ -706,11 +736,12 @@ impl Win {
                 import: None,
                 pipe: None,
                 notice: None,
-                hotkey: false,
+                hotkey: Default::default(),
                 eases: HashMap::new(),
                 devtools: HashMap::new(),
                 dev_width: -1.0,
                 search: None,
+                mini: None,
                 hover_since: Instant::now(),
             };
             let clock = Clock::start(hwnd);
@@ -904,7 +935,9 @@ impl Win {
             return;
         }
         let Some(Some((items, x, y))) = self.run(|st| if st.ui.hold { None } else { st.ui.menu.take() }) else { return };
-        if let Some(f) = crate::ui::track(self.hwnd, &items, x, y) {
+        // From the window that has the keyboard, or a click elsewhere wouldn't end it.
+        let owner = self.with(|st| st.mini_hwnd().filter(|_| st.mini_front())).flatten().unwrap_or(self.hwnd);
+        if let Some(f) = crate::ui::track(owner, &items, x, y) {
             self.with(|st| f(st));
         }
     }
@@ -1019,7 +1052,7 @@ impl Win {
     pub fn open_external(&self, url: &str) { self.with(|st| st.core.open_mini(url)); }
     /// A key the page didn't take yet (the browser asks first, as the macOS host's event monitor
     /// does): true when Tsubasa took it.
-    pub fn page_key(&self, vk: u16) -> bool { self.with(|st| st.key_down(vk, true)).unwrap_or(false) }
+    pub fn page_key(&self, vk: u16) -> bool { self.with(|st| if st.mini_front() { st.mini_pressed(vk) } else { st.key_down(vk, true) }).unwrap_or(false) }
     /// A key going up from the page (the switcher commits when Ctrl goes up).
     pub fn page_key_up(&self, vk: u16) -> bool { self.with(|st| st.key_up(vk)).unwrap_or(false) }
     /// Tsubasa's keys before the page's, for pages in this process (Chromium's): a hook on this
@@ -1132,7 +1165,7 @@ impl Win {
     /// Clicks one of ui.rs's controls by its name; false when it isn't there (or is scrolled away).
     pub fn test_act(&self, name: &str) -> bool {
         let k = crate::ui::key(name);
-        let there = self.st.borrow().hits.iter().any(|(r, h)| matches!(h, Hit::Act(x) | Hit::Edit(x) if *x == k) && r.h > 0.0);
+        let there = self.st.borrow().hits.iter().chain(self.st.borrow().mini.iter().filter(|m| m.tab != 0).flat_map(|m| &m.pane.hits)).any(|(r, h)| matches!(h, Hit::Act(x) | Hit::Edit(x) if *x == k) && r.h > 0.0);
         if there {
             self.with(|st| if st.hits.iter().any(|(_, h)| *h == Hit::Edit(k)) { st.ui_focus(k) } else { st.ui_click(k) });
         }
@@ -1159,7 +1192,8 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let msg = unsafe { &mut *(l.0 as *mut MSG) };
         let win = KEY_HOOK_WIN.with(|w| unsafe { w.get().as_ref() });
         if let Some(win) = win {
-            let ours = msg.hwnd == win.hwnd;
+            // Tsubasa's own windows (the browser's, the panel's, the mini window's) take theirs themselves.
+            let ours = msg.hwnd == win.hwnd || unsafe { GetWindowLongPtrW(msg.hwnd, GWLP_USERDATA) } == win as *const Win as isize;
             let taken = match msg.message {
                 WM_KEYDOWN | WM_SYSKEYDOWN if !ours => win.page_key(msg.wParam.0 as u16),
                 WM_KEYUP | WM_SYSKEYUP if !ours => win.page_key_up(msg.wParam.0 as u16),
@@ -1191,6 +1225,12 @@ impl Drop for Win {
         });
         self.clock.stop();
         unsafe {
+            // The other windows first: the mini window's column goes with it.
+            let st = self.st.get_mut();
+            for h in [st.search.as_ref().map(|s| s.pane.hwnd), st.mini.as_ref().map(|m| m.pane.hwnd)].into_iter().flatten() {
+                SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(h);
+            }
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
         }
@@ -1236,17 +1276,7 @@ impl State {
 
     /// This PC's preferences changed (or were read).
     pub fn prefs_ready(&mut self) {
-        let want = self.prefs.on("anywhere", true) && !self.ui.hold;
-        if want != self.hotkey {
-            unsafe {
-                self.hotkey = if want {
-                    RegisterHotKey(Some(self.hwnd), HOTKEY, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_SPACE.0 as u32).is_ok()
-                } else {
-                    let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY);
-                    false
-                };
-            }
-        }
+        self.hotkey_ready();
     }
 
     /// `to`, reached smoothly over the next frames (`k` names the value; `speed` per second). New
@@ -1352,14 +1382,12 @@ impl State {
         if let Some((id, ..)) = &self.fullscreen {
             return (*id == p.id).then(|| R::new(0.0, 0.0, self.w, self.h));
         }
-        if p.has(PAGE_FOLDED) || !p.has(PAGE_VISIBLE) && !p.has(PAGE_PEEK) && !p.has(PAGE_MINI) {
+        // (The mini window's page is in a window of its own: mini.rs.)
+        if p.has(PAGE_FOLDED) || p.has(PAGE_MINI) || !p.has(PAGE_VISIBLE) && !p.has(PAGE_PEEK) {
             return None;
         }
         if p.has(PAGE_PEEK) {
             return Some(self.peek_rect());
-        }
-        if p.has(PAGE_MINI) {
-            return Some(self.mini_rect());
         }
         let r = R::from(p.rect);
         (r.w > 1.0 && r.h > 1.0 && r.right() > 0.0 && r.x < self.w).then_some(r)
@@ -1370,12 +1398,6 @@ impl State {
         let h = (self.strip_h() - 70.0).max(200.0);
         let w = (self.w * 0.72).clamp(420.0_f32.min(self.w - 40.0), 1180.0);
         R::new((self.w - w) / 2.0, top, w, h)
-    }
-
-    pub fn mini_rect(&self) -> R {
-        let w = 440.0_f32.min(self.w - 40.0);
-        let h = 600.0_f32.min(self.strip_h() - 60.0);
-        R::new(self.w - w - 20.0, self.strip_top() + self.strip_h() - h - 16.0, w, h)
     }
 
     pub fn hit_at(&self, x: f32, y: f32) -> Hit {
@@ -1399,11 +1421,13 @@ impl State {
         self.read();
         let local = self.animate(dt);
         self.ask_wallpaper();
+        self.mini_sync();
         self.place();
         self.place_devtools();
         self.draw_back();
         self.draw_front();
         self.draw_search();
+        self.draw_mini();
         unsafe {
             let _ = self.g.dcomp.Commit();
         }
@@ -1582,12 +1606,13 @@ impl State {
         for p in &self.pages {
             if let Some(r) = self.page_frame(p) {
                 let full = self.fullscreen.as_ref().is_some_and(|f| f.0 == p.id);
-                let cw = if full || p.has(PAGE_PEEK) || p.has(PAGE_MINI) { r.w } else { p.content_w.max(r.w) };
+                let cw = if full || p.has(PAGE_PEEK) { r.w } else { p.content_w.max(r.w) };
                 want.insert(p.id, (r, cw));
             }
         }
-        // A page in Peek or the mini window sits over the strip's.
-        let floating = self.fullscreen.as_ref().map(|f| f.0).or_else(|| self.pages.iter().find(|p| p.has(PAGE_PEEK) || p.has(PAGE_MINI)).map(|p| p.id));
+        // A page in Peek sits over the strip's.
+        let floating = self.fullscreen.as_ref().map(|f| f.0).or_else(|| self.pages.iter().find(|p| p.has(PAGE_PEEK)).map(|p| p.id));
+        let mini = self.mini_body();
         let scale = self.scale;
         let gap = self.look.gap;
         let unseen = (((self.w / 2.0 - 1.5 * gap) * scale).round() as i32, ((self.strip_h() - 2.0 * gap) * scale).round() as i32);
@@ -1596,6 +1621,25 @@ impl State {
         unsafe {
             let Ok(mut dwp) = BeginDeferWindowPos(self.tabs.len() as i32 * 2 + 1) else { return };
             for (id, t) in self.tabs.iter_mut() {
+                if let Some((_, (x, y, w, h))) = mini.filter(|m| m.0 == *id) {
+                    // In the mini window (another parent: not in this batch).
+                    if t.placed != Some((x, y, w, h)) || !t.shown {
+                        let _ = SetWindowPos(t.column, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
+                        t.placed = Some((x, y, w, h));
+                    }
+                    if t.content != (w, h) {
+                        t.content = (w, h);
+                        if !t.page.is_invalid() {
+                            resize_pages.push((t.page, (w, h)));
+                        }
+                        outs.push(Out::Resized(*id, w, h));
+                    }
+                    if !t.shown {
+                        t.shown = true;
+                        outs.push(Out::Shown(*id, true));
+                    }
+                    continue;
+                }
                 match want.get(id) {
                     Some((r, cw)) => {
                         let x = (r.x * scale).round() as i32;
@@ -2628,8 +2672,11 @@ impl State {
 
     /// A key: true when Tsubasa took it. Windows' Ctrl is the macOS ⌘ (Tsubasa's keys), Alt is ⌥;
     /// Ctrl+Tab stays ⌃⇥ (the switcher) and Alt+1–9 is ⌃1–9 (spaces).
-    fn key_with(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, _from_page: bool) -> bool {
+    pub fn key_with(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, _from_page: bool) -> bool {
         let v = VIRTUAL_KEY(vk);
+        if self.hotkey.recording && self.record_hotkey(vk, ctrl, shift, alt) {
+            return true;
+        }
         if self.ui.ask.is_some() {
             match v {
                 VK_ESCAPE => self.answer(false),
@@ -2949,7 +2996,7 @@ impl State {
     /// Puts the input method's window at the caret.
     pub fn place_ime(&self, x: f32, y: f32, h: f32) {
         unsafe {
-            let hwnd = self.search.as_ref().filter(|s| s.shown).map_or(self.hwnd, |s| s.hwnd);
+            let hwnd = self.key_window();
             let himc = ImmGetContext(hwnd);
             if himc.is_invalid() {
                 return;
@@ -3232,6 +3279,16 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             SetTimer(Some(hwnd), TIMER_HOVER, 60, None);
         },
         WM_ACTIVATE => {
+            if (w.0 & 0xffff) as u32 != WA_INACTIVE {
+                // Back from the mini window: the strip's page is the browser's active one again.
+                win.with(|st| {
+                    if st.mini_tab() != 0 && st.focus == Focus::Page && !st.modal && st.find.is_none() {
+                        if let Some(id) = st.focused_id() {
+                            st.out.push_back(Out::Activate(id, false));
+                        }
+                    }
+                });
+            }
             win.request();
         }
         WM_SETCURSOR if (l.0 & 0xffff) as u32 == HTCLIENT => {
@@ -3386,6 +3443,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 st.core.save();
                 st.saved_frozen = true;
                 st.notice_gone();
+                st.hide_panes();
                 st.out.push_back(Out::Closed);
             });
             return LRESULT(0);

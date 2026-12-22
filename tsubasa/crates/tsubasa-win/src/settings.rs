@@ -87,8 +87,6 @@ fn choose(which: u32, t: &[&str], values: &'static [u32], now: u32) -> Control {
 
 pub fn button(label: &str, f: impl Fn(&mut State) + 'static) -> Control { Control::Button(label.into(), true, Rc::new(f)) }
 
-/// A setting of this PC's (prefs.rs), on or off.
-fn pref(st: &State, key: &'static str, otherwise: bool) -> Control { Control::Switch(st.prefs.on(key, otherwise), true, Rc::new(move |st, v| st.set_pref(key, v))) }
 
 pub struct Section {
     pub name: &'static str,
@@ -154,6 +152,9 @@ impl State {
     }
 
     pub fn close_settings(&mut self) {
+        if self.hotkey.recording {
+            self.hotkey_pressed();
+        }
         self.ui_blur();
         if self.sheet.take().is_some() {
             if let Some(id) = self.focused_id() {
@@ -282,7 +283,7 @@ impl State {
                 vec![
                     row("Recent pages", "What Ctrl+Tab goes through.", choose(10, &["This space", "Every space"], &[0, 1], s.switcher_all_spaces)).words("switcher"),
                     row("Asleep pages wake", "Moving to one shows it; it loads when it wakes.", choose(13, &["When focused", "When clicked"], &[1, 0], s.wake_on_focus)),
-                    row("Search from anywhere", "Alt+Shift+Space opens the command panel over any app.", pref(self, "anywhere", true)).words("shortcut global hotkey"),
+                    row("Search from anywhere", self.hotkey_detail(), button(&self.hotkey_label(), State::hotkey_pressed)).words("shortcut global hotkey anywhere spotlight launcher command panel"),
                     row(
                         "Its links and searches open in",
                         "",

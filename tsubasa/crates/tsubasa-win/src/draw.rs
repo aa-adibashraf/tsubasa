@@ -11,7 +11,7 @@ use crate::win::{Drag, Focus, Hit, Pop, Prompt, State};
 const I_BACK: char = '\u{E72B}';
 const I_FORWARD: char = '\u{E72A}';
 const I_RELOAD: char = '\u{E72C}';
-const I_CLOSE: char = '\u{E711}';
+pub const I_CLOSE: char = '\u{E711}';
 const I_MIN: char = '\u{E921}';
 const I_MAX: char = '\u{E922}';
 const I_RESTORE: char = '\u{E923}';
@@ -394,12 +394,10 @@ pub fn front(st: &mut State) {
         }
     }
 
-    // Peek and the mini window.
+    // Peek (the mini window draws itself: mini.rs).
     for p in &pages {
         if p.has(PAGE_PEEK) {
-            peek(st, p, rad, true);
-        } else if p.has(PAGE_MINI) {
-            peek(st, p, rad, false);
+            peek(st, p, rad);
         }
     }
 
@@ -594,7 +592,7 @@ fn grip(st: &mut State, p: &Page, r: R) {
     }
 }
 
-fn find_bar(st: &mut State, gr: R, a: f32) {
+pub fn find_bar(st: &mut State, gr: R, a: f32) {
     let Some(f) = st.find.as_ref() else { return };
     let (text, count, ordinal) = (f.field.text(), f.count, f.ordinal);
     let field = f.field.clone();
@@ -659,10 +657,10 @@ pub fn draw_field(st: &mut State, f: &Field_, r: R, size: f32, placeholder: &str
 
 type Field_ = crate::field::Field;
 
-fn peek(st: &mut State, p: &Page, rad: f32, scrim: bool) {
-    let r = if scrim { st.peek_rect() } else { st.mini_rect() };
+fn peek(st: &mut State, p: &Page, rad: f32) {
+    let r = st.peek_rect();
     let id = p.id;
-    if scrim {
+    {
         let full = R::new(0.0, 0.0, st.w, st.h);
         if let Some(geom) = st.g.hole_geometry(full, r, rad) {
             unsafe { st.g.ctx.FillGeometry(&geom, st.g.brush(C::black(0.42)), None) };
@@ -688,24 +686,49 @@ fn peek(st: &mut State, p: &Page, rad: f32, scrim: bool) {
         st.g.stroke_round(r.inset(-f, -f), rad + f, C::black(0.16 * (1.0 - i as f32 / 10.0).powi(2)), 2.5);
     }
     st.g.stroke_round(r.inset(-0.5, -0.5), rad + 0.5, C::white(0.22), 1.0);
-    // Its header: the title, Open in the strip, Close.
-    let hr = R::new(r.x + r.w / 2.0 - 170.0, r.y - 36.0, 340.0, 30.0);
-    glass(st, hr, 15.0, true, 0.6);
-    if !scrim {
-        hit(st, hr, Hit::PeekScrim(0));
-        st.over_pages.push(hr);
-    }
+    // Its header: the title, Open in the space shown (or another), Mini window, Close.
+    let cur = st.spaces.iter().position(|s| s.current).unwrap_or(0) as u32;
+    let label = st.spaces.get(cur as usize).filter(|s| !s.name.is_empty()).map_or("Open as page".to_string(), |s| format!("Open in {}", s.name));
+    let ow = st.g.text_w(&label, Font::Semi, 11.5).min(170.0) + 20.0;
+    let mw = st.g.text_w("Mini window", Font::Semi, 11.5) + 20.0;
+    let many = st.spaces.len() > 1;
     let title = if p.title.is_empty() { p.domain.clone() } else { p.title.clone() };
-    st.g.text(&title, R::new(hr.x + 14.0, hr.y, hr.w - 140.0, hr.h), Font::Semi, 12.5, C::WHITE, Align::Left);
-    let open = R::new(hr.right() - 118.0, hr.y + 3.0, 84.0, hr.h - 6.0);
-    hit(st, open, Hit::PeekOpen(id));
-    button_fill(st, open, Hit::PeekOpen(id), 12.0);
-    st.g.text("Open in strip", open, Font::Semi, 11.5, C::WHITE, Align::Center);
-    let close = R::new(hr.right() - 32.0, hr.y + 3.0, 28.0, hr.h - 6.0);
+    let tw = st.g.text_w(&title, Font::Semi, 12.5).clamp(60.0, 230.0);
+    let hw = (14.0 + tw + 14.0 + ow + if many { 24.0 } else { 0.0 } + mw + 36.0).min(st.w - 24.0);
+    let hr = R::new((r.x + (r.w - hw) / 2.0).round(), r.y - 36.0, hw, 30.0);
+    glass(st, hr, 15.0, true, 0.6);
+    let mut x = hr.right() - 32.0;
+    let close = R::new(x, hr.y + 3.0, 28.0, hr.h - 6.0);
     hit(st, close, Hit::PeekClose(id));
     button_fill(st, close, Hit::PeekClose(id), 12.0);
     st.g.icon(I_CLOSE, close, 10.0, C::WHITE);
+    x -= mw + 2.0;
+    let mini = R::new(x, hr.y + 3.0, mw, hr.h - 6.0);
+    let h = crate::ui::act(st, mini, "peek/mini", move |st| st.core.tab_float(id, 2));
+    crate::ui::tip(st, h, "Keep it in a small window over every app (Alt+Enter)");
+    button_fill(st, mini, h, 12.0);
+    st.g.text("Mini window", mini, Font::Semi, 11.5, C::WHITE, Align::Center);
+    if many {
+        x -= 22.0;
+        let more = R::new(x, hr.y + 3.0, 22.0, hr.h - 6.0);
+        let h = crate::ui::act(st, more, "peek/spaces", move |st| {
+            let items = st.space_items(Some(cur), move |st, i| st.core.unfloat_into(id, i));
+            st.popup_under(items, more);
+        });
+        crate::ui::tip(st, h, "Open in another space");
+        button_fill(st, more, h, 12.0);
+        st.g.icon('\u{E70D}', more, 8.0, C::WHITE);
+    }
+    x -= ow;
+    let open = R::new(x, hr.y + 3.0, ow, hr.h - 6.0);
+    hit(st, open, Hit::PeekOpen(id));
+    button_fill(st, open, Hit::PeekOpen(id), 12.0);
+    st.g.text(&label, open, Font::Semi, 11.5, C::WHITE, Align::Center);
+    st.g.text(&title, R::new(hr.x + 14.0, hr.y, (x - hr.x - 22.0).max(10.0), hr.h), Font::Semi, 12.5, C::WHITE, Align::Left);
 }
+
+/// Whether dark letters read better on a colour.
+pub fn is_light(c: Rgb) -> bool { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b > 0.62 }
 
 // --- The tab bar ---
 

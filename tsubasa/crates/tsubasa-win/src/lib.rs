@@ -23,6 +23,7 @@ pub mod host;
 pub mod import;
 pub mod md;
 pub mod menus;
+pub mod mini;
 pub mod notify;
 pub mod devtools;
 pub mod pictures;

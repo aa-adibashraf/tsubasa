@@ -306,14 +306,20 @@ worked on without Chromium.
 
 Done: the panel (completion, commands by name), folder colours, Sky, tab titles, the gliding lens, the
 settings window, fitted widths, the site card, Duplicate Page, What's New and About in the settings, search from
-anywhere (`search.rs`: the panel in a window of its own on the pointer's screen, Alt+Shift+Space), the
+anywhere (`search.rs`: the panel in a window of its own on the pointer's screen, Alt+Shift+Space
+unless changed in the settings), the mini window (`mini.rs`), the
 player, pages' pictures (switcher, overview, dock, sleeping pages), downloads and extensions in the
 bar, the developer menu and DevTools beside their page, import, page watches, boosts, the agent chat,
 and agents with `tsubasa-cli` over a named pipe.
 
 Left out: Apple Passwords, Touch ID passkeys, Sign in with Apple, Apple Intelligence titles, Sparkle.
-Still different: the mini window is a card inside the browser's window, not a window of its own with
-its own keys and find; the search-from-anywhere shortcut is fixed; there's no update check.
+Still different: there's no update check; a link from another app brings the browser's window forward before its mini window opens (`External` in
+`page_host_win.cc`).
+
+The panel's own window (`search.rs`) and the mini window (`mini.rs`) are each a `Pane`: a topmost
+window with a layer and hits of its own. `State::through` puts its size and hits in the browser
+window's place while the same drawing and clicking code runs. The mini window's page keeps its column,
+which moves into that window (`mini_sync`) and back.
 
 ### Checking it in the real browser
 

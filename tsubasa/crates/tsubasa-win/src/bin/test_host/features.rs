@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, channel};
 
 use serde_json::{Value, json};
-use tsubasa_win::win::{Hit, Pop};
+use tsubasa_win::win::{Hit, Pop, State};
 
 use std::result::Result;
 
@@ -559,6 +559,78 @@ pub fn step(t: &SelfTest, step: u32) -> Option<u32> {
         322 => {
             w.frame_now();
             log(format!("search after Esc: {:?}", w.test_with(|st| st.search_state().to_string())));
+            // The mini window: a page in a window of its own.
+            let url = w.test_pages().iter().map(|p| p.url.clone()).find(|u| u.ends_with("/second")).unwrap_or_default();
+            w.test_with(|st| st.core.open_mini(&url));
+            Some(2500)
+        }
+        323 => {
+            w.frame_now();
+            log(format!("mini: {:?}", w.test_with(|st| st.mini_state().to_string())));
+            let h = w.test_with(|st| st.mini_hwnd()).flatten().unwrap_or_default();
+            log(format!("shot 95-mini: {}", if tsubasa_win::probe::save_window_png(h, &format!("{}\\95-mini.png", t.out)) { "ok" } else { "failed" }));
+            shot("96-mini-behind");
+            log(format!("mini find: {}", w.test_mini_key(VK_F.0, true, false, false)));
+            for c in "words".encode_utf16() {
+                unsafe { SendMessageW(h, WM_CHAR, Some(WPARAM(c as usize)), Some(LPARAM(0))) };
+            }
+            let mut r = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(h, &mut r);
+                let _ = SetWindowPos(h, None, r.left - 60, r.top, r.right - r.left + 100, r.bottom - r.top - 60, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            Some(900)
+        }
+        324 => {
+            w.frame_now();
+            log(format!("mini finding: {:?}", w.test_with(|st| st.mini_state().to_string())));
+            let h = w.test_with(|st| st.mini_hwnd()).flatten().unwrap_or_default();
+            log(format!("shot 97-mini-find: {}", if tsubasa_win::probe::save_window_png(h, &format!("{}\\97-mini-find.png", t.out)) { "ok" } else { "failed" }));
+            log(format!("mini esc: {}", w.test_mini_key(VK_ESCAPE.0, false, false, false)));
+            log(format!("mini ctrl+l: {}", w.test_mini_key(VK_L.0, true, false, false)));
+            Some(500)
+        }
+        325 => {
+            w.frame_now();
+            log(format!("mini address: {:?}", w.test_with(|st| format!("{} {}", st.mini_state(), st.search_state()))));
+            w.test_with(|st| st.core.panel_close());
+            w.frame_now();
+            // Out of it, into the space.
+            let before = w.test_pages().len();
+            log(format!("mini open: {} pages {before}", w.test_act("mini/open")));
+            Some(1200)
+        }
+        326 => {
+            w.frame_now();
+            log(format!("mini kept: {:?}", w.test_with(|st| st.mini_state().to_string())));
+            shot("98-mini-kept");
+            // And one that's closed from its header.
+            w.test_with(|st| st.core.open_mini("https://example.com/"));
+            Some(2000)
+        }
+        327 => {
+            w.frame_now();
+            log(format!("mini again: {:?}", w.test_with(|st| st.mini_state().to_string())));
+            w.test_mini_key(VK_W.0, true, false, false);
+            Some(900)
+        }
+        328 => {
+            w.frame_now();
+            log(format!("mini closed: {:?}", w.test_with(|st| st.mini_state().to_string())));
+            // The shortcut, recorded in Settings.
+            w.test_settings("general");
+            w.frame_now();
+            w.test_state(State::hotkey_pressed);
+            let keys = |w: &Win| w.test_with(|st| (st.hotkey_label(), st.hotkey_detail()));
+            log(format!("shortcut asked: {:?}", keys(w)));
+            w.test_key(VK_K.0, false, true, false);
+            log(format!("shortcut Shift+K refused: {:?}", keys(w)));
+            w.test_key(VK_K.0, true, true, true);
+            log(format!("shortcut Ctrl+Alt+Shift+K: {:?}", keys(w)));
+            Some(700)
+        }
+        329 => {
+            shot("99-shortcut");
             None
         }
         _ => None,
