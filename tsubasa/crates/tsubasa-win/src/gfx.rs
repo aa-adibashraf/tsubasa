@@ -50,7 +50,7 @@ impl C {
     pub fn white(a: f32) -> C { C(1.0, 1.0, 1.0, a) }
     pub fn black(a: f32) -> C { C(0.0, 0.0, 0.0, a) }
     pub fn a(self, a: f32) -> C { C(self.0, self.1, self.2, a) }
-    fn d2d(self) -> D2D1_COLOR_F { D2D1_COLOR_F { r: self.0, g: self.1, b: self.2, a: self.3 } }
+    pub fn d2d(self) -> D2D1_COLOR_F { D2D1_COLOR_F { r: self.0, g: self.1, b: self.2, a: self.3 } }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -492,6 +492,28 @@ impl Gfx {
             arc(&sink, v(l, b), v(l + rad, b), v(l, b - rad));
             sink.Close().ok()?;
             path.cast().ok()
+        }
+    }
+
+    /// The agents' star: four tips, its sides drawn in (TsubasaAgentStarImage); turned by `turn`.
+    pub fn star(&self, cx: f32, cy: f32, size: f32, c: C, turn: f32) {
+        let rad = size / 2.0 * 0.98;
+        let at = |quarter: f32, r: f32| {
+            let a = turn + quarter * std::f32::consts::FRAC_PI_2;
+            Vector2 { X: cx + r * a.cos(), Y: cy + r * a.sin() }
+        };
+        unsafe {
+            let Ok(path) = self.d2d_factory.CreatePathGeometry() else { return };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(at(0.0, rad), D2D1_FIGURE_BEGIN_FILLED);
+            for i in 0..4 {
+                let i = i as f32;
+                sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: at(i + 0.5, rad * 0.13 * std::f32::consts::SQRT_2), point2: at(i + 1.0, rad) });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.ctx.FillGeometry(&path, self.brush(c), None);
+            }
         }
     }
 

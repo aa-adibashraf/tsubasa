@@ -1,5 +1,5 @@
 # Builds Tsubasa for Windows: ungoogled-chromium-windows at the Chromium the macOS build uses
-# (157.0.8103.78), with Tsubasa's patches (chromium/patches/series) applied after ungoogled's and
+# (158.0.8127.107; the Mac is on 159), with Tsubasa's patches (chromium/patches/series) applied after ungoogled's and
 # Windows' own, then tsubasa_win.dll (tsubasa/crates/tsubasa-win) beside chrome.exe.
 #
 #   powershell -ExecutionPolicy Bypass -File chromium\ungoogled-build-win.ps1 [-Root D:\tsubasa-chromium] [-Jobs 6]
@@ -8,7 +8,7 @@
 # Needs (as ungoogled-chromium-windows documents): Visual Studio 2022 with "Desktop development
 # with C++" (MSVC, the Windows 11 SDK with its Debugging Tools), Python 3.11+, Git, about 120 GB
 # free on -Root's drive, and many hours (a 6-core machine: most of a day; 16 GB of RAM wants
-# -Jobs 6 or fewer). Nothing here has run yet: it's the first Windows Chromium build's recipe.
+# -Jobs 6 or fewer). Built with it on 2026-11-28 (157) and 2026-12-09 (158).
 param(
   [string]$Root = "H:\tsubasa-chromium-158",
   [string]$Tag = "158.0.8127.107-1.1",
@@ -134,6 +134,7 @@ if ($LASTEXITCODE -ne 0) { Fail "tsubasa_win.dll" }
 $out = Get-ChildItem (Join-Path $ug "build\src\out") -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName "chrome.exe") } | Select-Object -First 1
 if ($out) {
   Copy-Item (Join-Path $repo "tsubasa\target\release\tsubasa_win.dll") $out.FullName -Force
+  Copy-Item (Join-Path $repo "tsubasa\target\release\tsubasa.exe") $out.FullName -Force
   Write-Host "Tsubasa: $($out.FullName)\chrome.exe (finds tsubasa_win.dll beside it; --tsubasa-plain for plain Chromium)"
 } else {
   Write-Host "chrome.exe not found under $ug\build\src\out: copy tsubasa\target\release\tsubasa_win.dll beside it, or pass --tsubasa-ui=<path>"

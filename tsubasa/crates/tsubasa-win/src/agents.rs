@@ -53,6 +53,8 @@ pub struct Agents {
     last: Option<String>,
     next: u32,
     needs: Option<String>,
+    /// The page that waits for the person.
+    needs_on: u64,
     name: Option<String>,
     /// Pages agents opened (theirs to close).
     pub own: HashSet<u64>,
@@ -200,7 +202,7 @@ impl State {
     fn agent_name_of(&self, tab: u64) -> Option<String> { self.agents.tabs.iter().find(|(_, t)| **t == tab).map(|(n, _)| n.clone()) }
 
     /// A name for a page (t1, t2...), given the first time it's seen.
-    fn agent_name(&mut self, tab: u64) -> String {
+    pub fn agent_name(&mut self, tab: u64) -> String {
         if let Some(n) = self.agent_name_of(tab) {
             return n;
         }
@@ -215,7 +217,7 @@ impl State {
     /// Theirs: opened since Tsubasa started, or in the Agents space.
     fn agent_own(&self, tab: u64) -> bool { self.agents.own.contains(&tab) || self.core.page_in_agent_space(tab) }
 
-    fn agent_may_use(&self, tab: u64) -> bool { self.agent_own(tab) || self.agents.granted.contains(&tab) || self.core.settings().0.agent_pages == 2 }
+    pub fn agent_may_use(&self, tab: u64) -> bool { self.agent_own(tab) || self.agents.granted.contains(&tab) || self.core.settings().0.agent_pages == 2 }
 
     /// One of the person's pages, allowed until Tsubasa quits.
     pub fn agent_grant(&mut self, tab: u64) -> String {
@@ -223,6 +225,22 @@ impl State {
         let n = self.agent_name(tab);
         self.agents.last = Some(n.clone());
         n
+    }
+
+    /// The person's own again (the chat that was given it is over).
+    pub fn agent_ungrant(&mut self, tab: u64) { self.agents.granted.remove(&tab); }
+
+    /// What an agent waits for the person to do.
+    pub fn agent_needs(&self) -> Option<String> { self.agents.needs.clone() }
+
+    /// The person's answer to that, from the chat rather than the page's own card.
+    pub fn agent_answer_needs(&mut self, done: bool) {
+        if self.agents.needs.is_none() {
+            return;
+        }
+        if let Some(c) = self.agents.cards.remove(&self.agents.needs_on) {
+            (c.done)(self, done);
+        }
     }
 
     /// Running as if seen (true), or left to the browser again.
@@ -693,6 +711,8 @@ impl State {
             "handoff" => {
                 let words = if args.is_empty() { "Take over this page".to_string() } else { args.join(" ") };
                 self.agents.needs = Some(words.clone());
+                self.agents.needs_on = tab;
+                self.chat_needs(&words);
                 self.agent_publish(false);
                 let name = self.agents.name.clone().unwrap_or_else(|| "The agent".into());
                 self.agents.cards.insert(tab, Card {
@@ -1369,6 +1389,22 @@ pub fn pointer(st: &mut State, tab: u64, r: R) {
 
 /// The bar's sign of an agent at work: its width, and drawn when `at` says where.
 pub fn pill(st: &mut State, at: Option<R>) -> f32 {
+    // The chat, out of the way: what it's doing, or that its answer is ready.
+    if let Some((words, busy, needs)) = crate::chat::capsule(st) {
+        let tw = st.g.text_w(&words, Font::Medium, 12.0).min(190.0);
+        let w = tw + 40.0;
+        let Some(r) = at else { return w };
+        let h = act(st, r, "agent/pill", crate::chat::reopen);
+        let on = ui::hover(st, h);
+        let tint = if needs { C(1.0, 0.64, 0.24, 1.0) } else { C(0.68, 0.58, 1.0, 1.0) };
+        st.g.round(r, r.h / 2.0, tint.a(if on { 0.3 } else { 0.2 }));
+        let turn = if busy { st.started.elapsed().as_secs_f32() * std::f32::consts::PI / 1.6 } else { 0.0 };
+        st.drew_moving |= busy;
+        st.g.star(r.x + 17.0, r.cy(), 14.0, tint, turn);
+        st.g.text(&words, R::new(r.x + 30.0, r.y, tw + 2.0, r.h), Font::Medium, 12.0, C::white(0.95), Align::Left);
+        ui::tip(st, h, "Open the chat");
+        return w;
+    }
     let Some(n) = st.agents.now.clone() else { return 0.0 };
     // Gone a while after the last command, unless it waits for the person.
     let quiet = st.agents.last_command.is_none_or(|t| t.elapsed().as_secs_f32() > 90.0);

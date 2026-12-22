@@ -761,6 +761,10 @@ pub fn ask_card(st: &mut State) {
     let yw = (st.g.text_w(&a.yes, Font::Semi, 12.5) + 32.0).max(84.0);
     let by = c.bottom() - 48.0;
     primary(st, R::new(c.right() - 18.0 - yw, by, yw, 30.0), "ask/yes", &a.yes, a.danger, Rc::new(|st| st.answer(true)));
+    // Only news ("Imported from Chrome"): nothing to cancel.
+    if a.yes == "Done" {
+        return;
+    }
     button(st, R::new(c.right() - 26.0 - yw - 84.0, by, 84.0, 30.0), "ask/no", "Cancel", true, Rc::new(|st| st.answer(false)));
 }
 

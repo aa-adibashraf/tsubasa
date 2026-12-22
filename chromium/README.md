@@ -23,15 +23,19 @@ any script at another tree, such as a new Chromium version prepared beside the c
 | `pip`, `pip-place`, `asleep-hold`, `no-hover-cards`, `no-download-bubble` | Picture in picture (its window keeps to a corner clear of the tab bar, snaps to the nearest one when let go, and tucks at the screen's edge), asleep pages, and Chrome UI that Tsubasa replaces kept hidden. |
 | `boosts`, `panel-history`, `duplicate-page` | Boosts (your own changes to sites), history for the ⌘T panel, and Duplicate Page (a copy beside the page, with its history). |
 | `passkeys`, `apple-signin` | Passkeys from iCloud Keychain with Touch ID (the page's window found in Tsubasa's own windows), and Sign in with Apple with macOS's own sheet (`apple_signin`: Apple's sign-in runs in a WebKit view, which hands it to macOS; Apple's answer goes back to the page). Both need Apple's web browser passkey entitlement (below). |
-| `windows-host` | Tsubasa on Windows (last in `series`): `page_host_win.{h,cc}` (Tsubasa's window, `tsubasa_win.dll`, over a never-shown browser whose tabs it shows; each page in a frameless widget whose window goes into Tsubasa's column), `tsubasa_win.h`, Tsubasa's `BUILD.gn` split into macOS and Windows source sets, and the two hooks (`chrome_browser_main.cc`, `ui/tabs/BUILD.gn`). Not built yet: see `tsubasa/docs/handoff-windows.md`. |
+| `windows-host` | Tsubasa on Windows (last in `series`): `page_host_win.{h,cc}` (Tsubasa's window, `tsubasa_win.dll`, over a never-shown browser whose tabs it shows; each page in a frameless widget whose window goes into Tsubasa's column), `tsubasa_win.h`, Tsubasa's `BUILD.gn` split into macOS and Windows source sets, and the two hooks (`chrome_browser_main.cc`, `ui/tabs/BUILD.gn`). What the interface asks of it beyond that: `extras_win` (`tsubasa/docs/windows-extras.md`), `media_win`, `importer_win`, `shield_win`. See `tsubasa/docs/handoff-windows.md`. |
 
 ## Windows
 
-`chromium/ungoogled-build-win.ps1` clones ungoogled-chromium-windows at the same Chromium
-(157.0.8103.78), appends this `series` to its own, runs its `build.py` and puts
-`tsubasa_win.dll` beside `chrome.exe`. Needs Visual Studio 2022's C++ tools and about 120 GB;
-nothing has been built with it yet. The interface itself is `tsubasa/crates/tsubasa-win`
-(`tsubasa/scripts/win.ps1`).
+`chromium/ungoogled-build-win.ps1` clones ungoogled-chromium-windows (Chromium 158 for now, with
+`patches/chromium-158`'s versions of the patches that differ), appends this `series` to its own,
+runs its `build.py` and puts `tsubasa_win.dll` and `tsubasa.exe` beside `chrome.exe`. Needs Visual
+Studio 2022's C++ tools and about 120 GB, on a fast disk if there is one (linking `chrome.dll` reads
+all of it). The interface itself is `tsubasa/crates/tsubasa-win` (`tsubasa/scripts/win.ps1`): a
+change to it alone needs only its DLL copied again.
+
+After editing the Chromium tree, `python chromium/sync-windows-patch.py <src>` writes the edits back
+to `patches/tsubasa/windows-host.patch` (`--save-base <file>` before a Chromium file's first edit).
 
 ## Outside the patches
 

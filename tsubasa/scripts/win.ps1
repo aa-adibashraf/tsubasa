@@ -1,8 +1,9 @@
 # Tsubasa on Windows: build, run and check the Windows interface (crates/tsubasa-win).
 #
-#   tsubasa\scripts\win.ps1 build [-Release]     tsubasa_win.dll + tsubasa-win-test.exe
+#   tsubasa\scripts\win.ps1 build [-Release]     tsubasa_win.dll, tsubasa.exe, tsubasa-win-test.exe
 #   tsubasa\scripts\win.ps1 run [-Release] [url...]  the test host (WebView2 pages), your profile
-#   tsubasa\scripts\win.ps1 selftest [-Out dir]  drives the UI on screen, writes screenshots
+#   tsubasa\scripts\win.ps1 selftest [-Out dir]  drives the UI on screen, writes screenshots (its
+#                                               parts run side by side, each in Out\1, Out\2...)
 #   tsubasa\scripts\win.ps1 test                 the core's and the Windows crate's unit tests
 #
 # Toolchain: rustup (the pinned 1.99.1, host x86_64-pc-windows-gnu) and WinLibs' MinGW-w64 for the
@@ -28,7 +29,7 @@ $profileDir = if ($Release) { "release" } else { "debug" }
 $bin = "$env:CARGO_TARGET_DIR\$profileDir"
 
 function Build {
-  $flags = @("build", "-p", "tsubasa-win")
+  $flags = @("build", "-p", "tsubasa-win", "-p", "tsubasa-cli")
   if ($Release) { $flags += "--release" }
   Push-Location $root
   try { & cargo @flags; if ($LASTEXITCODE -ne 0) { throw "cargo build failed" } } finally { Pop-Location }
@@ -36,7 +37,7 @@ function Build {
   $loader = Get-ChildItem "$env:CARGO_TARGET_DIR\$profileDir\build" -Recurse -Filter WebView2Loader.dll -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
   if ($loader) { Copy-Item $loader.FullName $bin -Force }
-  Write-Host "Built: $bin\tsubasa_win.dll, $bin\tsubasa-win-test.exe"
+  Write-Host "Built: $bin\tsubasa_win.dll, $bin\tsubasa.exe, $bin\tsubasa-win-test.exe"
 }
 
 switch ($Command) {
@@ -46,15 +47,23 @@ switch ($Command) {
     Build
     if (-not $Out) { $Out = "$env:TEMP\tsubasa-selftest-shots" }
     Remove-Item $Out -Recurse -Force -ErrorAction SilentlyContinue
-    $p = Start-Process "$bin\tsubasa-win-test.exe" -ArgumentList "--profile", "$env:TEMP\tsubasa-selftest-profile", "--selftest", $Out -PassThru
-    $p | Wait-Process -Timeout 120 -ErrorAction SilentlyContinue
-    if (-not $p.HasExited) { $p | Stop-Process; throw "the self test didn't finish" }
-    Get-Content "$Out\selftest.txt" -Encoding UTF8
+    # The parts don't depend on each other. The first (real mouse and keys) starts last, in front.
+    $parts = 6, 5, 4, 3, 2, 1
+    $running = foreach ($n in $parts) {
+      New-Item -ItemType Directory -Force "$Out\$n" | Out-Null
+      Start-Process "$bin\tsubasa-win-test.exe" -ArgumentList "--profile", "$env:TEMP\tsubasa-selftest-profile-$n", "--selftest", "$Out\$n", "--part", $n -PassThru
+      Start-Sleep -Milliseconds 800
+    }
+    $running | Wait-Process -Timeout 120 -ErrorAction SilentlyContinue
+    $stuck = @($running | Where-Object { -not $_.HasExited })
+    $stuck | Stop-Process
+    foreach ($n in 1..6) { Write-Host "-- part $n"; Get-Content "$Out\$n\selftest.txt" -Encoding UTF8 -ErrorAction SilentlyContinue }
+    if ($stuck) { throw "$($stuck.Count) part(s) of the self test didn't finish" }
     Write-Host "Screenshots: $Out"
   }
   "test" {
     Push-Location $root
-    try { & cargo test -p tsubasa-core -p tsubasa-win; if ($LASTEXITCODE -ne 0) { throw "tests failed" } } finally { Pop-Location }
+    try { & cargo test -p tsubasa-core -p tsubasa-win -p tsubasa-cli; if ($LASTEXITCODE -ne 0) { throw "tests failed" } } finally { Pop-Location }
   }
   default { throw "unknown command: $Command (build, run, selftest, test)" }
 }

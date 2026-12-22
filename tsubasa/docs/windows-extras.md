@@ -1,0 +1,36 @@
+# What a browser tells Tsubasa's Windows interface, and is asked
+
+`tsubasa_win.h` has the calls every host makes (pages, titles, the store). Everything newer goes
+through one call each way, so an interface newer than its browser still runs: the host hands over a
+`TsubasaWinExtras` (`tsubasa_win_set_extras`) with `can`, a comma-separated list of the kinds it
+answers, and `ask(ctx, kind, tab, json)`. It answers and pushes news with `tsubasa_win_answer(win,
+kind, tab, json)`, and pictures (BGRA, premultiplied) with `tsubasa_win_image`. A kind that isn't in
+`can` is hidden in the interface. Chromium's side is `extras_win.cc`; the WebView2 test host has
+some of them (`src/bin/test_host`).
+
+## Asked, by kind
+
+| Kind | Asks | Answered or pushed |
+|---|---|---|
+| `script` | `{id, script}`: runs in the page, in Tsubasa's own world | `{id, result}` |
+| `page-script` | (no question: the host calls `tsubasa_win_page_script` as a page commits) | |
+| `protocol` | `{id, method, params}`: DevTools protocol on the page | `{id, result}` or `{id, error}`; `protocol-event` `{method, params}` |
+| `agent-tab` | `{working}`: runs as if seen while an agent is on it | |
+| `site` | `{}` | `{secure 0-2, zoom, permissions: [{key, name, setting}]}` |
+| `zoom` | `{step}`: -1, 0 (its own size), 1 | `site` again |
+| `permission` | `{key, setting}` | `site` again |
+| `shield`, `shield-off` | `shield-off {sites, on}`: where it's off, whether it's on at all | `shield` `{blocked, on}` as a page loads |
+| `media`, `pip` | `media {action}` or `{volume}`; `pip {on}` | `media` `{title, artist, source, playing, muted, actions, volume, video, pip}`, null when it's over; image `media`/tab |
+| `downloads`, `download` | `download {id, action}` | `downloads` `[{id, name, progress, state, detail, url, mime, page}]` |
+| `extensions`, `extension` | `extension {id, action}` | `extensions` `[{id, name, pinned}]`; image `extensions`/id |
+| `engines`, `engine` | `engines {}`; `engine {index}` | `engines` `{names, current, version}` |
+| `developer` | `{action}`: 0 DevTools, 1 console, 2 inspect, 3 close, 4 reload without cache, 5 source, 10/11 cache off/on, 20-24 network speed, 30-32 colour scheme, 40/41 motion | `{errors, cacheOff, network, scheme, reduceMotion}` |
+| `import-sources`, `import` | `import-sources {}`; `import {id, bookmarks, history}` | `import-sources` `[{id, browser, profile, bookmarks, history, arc}]` (`arc`: Arc's sidebar file, read by the interface); `imported` `{bookmarks, pages, error}` |
+| `icon` | `{url}` | image `icon`/url |
+| `snapshot` | `{w, h}` | image `snapshot`/tab |
+| `duplicate` | `{}`: the page beside itself, with its history | |
+| `hover` | (pushed) | `{url}`: the link under the pointer, "" when none |
+| `links` | `{peekShift}`: whether a Shift-click opens Peek | |
+| `open-app` | `{answer}`: 0 no, 1 open, 2 always from this site | pushed `{site, app, url, always}`: a page wants another app |
+
+`tab` is Tsubasa's page id, 0 for what isn't about one page.

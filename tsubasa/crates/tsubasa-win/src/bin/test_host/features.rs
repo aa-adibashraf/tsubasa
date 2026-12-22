@@ -73,7 +73,7 @@ thread_local! {
 /// WebView2 gives, with something to show.
 fn pretend(w: &Win, tab: u64) {
     w.test_state(|st| {
-        for c in ["downloads", "download", "extensions", "extension", "media", "shield", "shield-off", "pip", "permission", "engine", "import", "zoom", "site"] {
+        for c in ["downloads", "download", "extensions", "extension", "media", "shield", "shield-off", "pip", "permission", "engine", "import", "import-sources", "open-app", "zoom", "site"] {
             st.ex.can.insert(c.into());
         }
     });
@@ -318,8 +318,229 @@ pub fn step(t: &SelfTest, step: u32) -> Option<u32> {
             shot("61-settings-agents");
             None
         }
+
+        // --- 6: the agent chat, importing, other apps' addresses ---
+        300 => {
+            press(VK_ESCAPE, false, false, false);
+            w.test_hold_menus(true);
+            let dir = format!("{}\\store", t.out);
+            let _ = std::fs::create_dir_all(&dir);
+            w.open_store(&format!("{dir}\\Tsubasa.sqlite"));
+            // SAFETY: nothing else reads the environment now.
+            unsafe {
+                std::env::set_var("TSUBASA_AGENT_CLAUDE", std::env::current_exe().unwrap_or_default());
+            }
+            let port = serve();
+            let a = app()?;
+            a.new_tab(&format!("http://127.0.0.1:{port}/second"), "", false, true, false, 0);
+            t.other.set(a.new_tab(&format!("http://127.0.0.1:{port}/"), "", false, true, false, 0));
+            Some(1500)
+        }
+        301 => {
+            let id = t.other.get();
+            w.test_core(|c| c.focus(id));
+            w.frame_now();
+            w.test_state(|st| st.open_agents(20));
+            w.frame_now();
+            chat("asked from a page", &log);
+            shot("70-chat-empty");
+            w.test_type("Compare this with @sec");
+            w.frame_now();
+            chat("typed @sec", &log);
+            shot("71-chat-picker");
+            press(VK_RETURN, false, false, false);
+            chat("chose it", &log);
+            Some(200)
+        }
+        302 => {
+            shot("72-chat-asks");
+            press(VK_RETURN, false, false, false);
+            chat("allowed", &log);
+            shot("73-chat-chips");
+            press(VK_RETURN, false, false, false);
+            chat("sent", &log);
+            Some(700)
+        }
+        303 => {
+            let busy = w.test_state(|st| st.chat_state()["running"] == true)?;
+            if busy && WAITED.with(|n| n.replace(n.get() + 1)) < 80 {
+                if WAITED.with(Cell::get) == 1 {
+                    shot("74-chat-capsule");
+                    chat("working", &log);
+                }
+                t.step.set(303);
+                return Some(100);
+            }
+            Some(500)
+        }
+        304 => {
+            chat("answered", &log);
+            shot("75-chat-note");
+            act("agent/pill");
+            chat("opened again", &log);
+            Some(400)
+        }
+        305 => {
+            shot("76-chat-answer");
+            act("chat/steps");
+            Some(300)
+        }
+        306 => {
+            shot("77-chat-steps");
+            w.test_type("please sign in for me");
+            press(VK_RETURN, false, false, false);
+            WAITED.with(|n| n.set(0));
+            Some(300)
+        }
+        307 => {
+            let needs = w.test_state(|st| st.agent_needs().is_some())?;
+            if !needs && WAITED.with(|n| n.replace(n.get() + 1)) < 80 {
+                t.step.set(307);
+                return Some(100);
+            }
+            chat("needs the person", &log);
+            shot("78-chat-needs-away");
+            act("agent/pill");
+            shot("79-chat-needs");
+            act("chat/done");
+            Some(1500)
+        }
+        308 => {
+            chat("after the sign-in", &log);
+            press(VK_ESCAPE, false, false, false);
+            w.test_state(|st| st.open_agents(19));
+            w.test_type("wait for me");
+            press(VK_RETURN, false, false, false);
+            Some(900)
+        }
+        309 => {
+            chat("waiting", &log);
+            press(VK_OEM_PERIOD, true, false, false);
+            Some(900)
+        }
+        310 => {
+            chat("stopped", &log);
+            press(VK_OEM_4, true, false, false);
+            chat("the list", &log);
+            Some(300)
+        }
+        311 => {
+            shot("80-chat-list");
+            press(VK_ESCAPE, false, false, false);
+            press(VK_N, true, false, false);
+            chat("new chat", &log);
+            press(VK_OEM_4, true, false, false);
+            press(VK_RETURN, false, false, false);
+            chat("opened from the list", &log);
+            Some(200)
+        }
+        312 => {
+            shot("81-chat-opened");
+            press(VK_ESCAPE, false, false, false);
+            chat("closed", &log);
+            log(format!("granted after: {:?}", w.test_state(|st| st.agent_may_use(t.other.get()))?));
+            pretend(w, t.other.get());
+            w.test_state(|st| st.open_import());
+            w.frame_now();
+            shot("82-import-looking");
+            w.answer("import-sources", 0, &json!([
+                {"id": "chrome/Default", "browser": "Chrome", "profile": "Default", "bookmarks": true, "history": true, "arc": ""},
+                {"id": "arc", "browser": "Arc", "profile": "", "bookmarks": true, "history": false, "arc": "C:\\nowhere\\StorableSidebar.json"}
+            ]).to_string());
+            w.frame_now();
+            shot("83-import");
+            log(format!("import offers: {}", w.test_state(|st| st.import_state())?));
+            w.test_state(|st| {
+                if let Some(i) = &mut st.import {
+                    i.at = 1;
+                }
+            });
+            w.frame_now();
+            shot("84-import-arc");
+            act("import/go");
+            log(format!("importing: {}", w.test_state(|st| st.import_state())?));
+            Some(200)
+        }
+        313 => {
+            shot("85-import-busy");
+            w.answer("imported", 0, &json!({"bookmarks": 1, "pages": 1204, "error": ""}).to_string());
+            w.frame_now();
+            shot("86-imported");
+            log(format!("imported: {}", w.test_state(|st| st.ui.ask.as_ref().map(|a| format!("{} / {}", a.title, a.detail)).unwrap_or_default())?));
+            press(VK_RETURN, false, false, false);
+            let id = t.other.get();
+            w.answer("open-app", id, &json!({"site": "127.0.0.1", "app": "Mail", "url": "mailto:someone@example.com?subject=Hello", "always": true}).to_string());
+            w.frame_now();
+            log(format!("app prompts: {}", w.test_prompts()));
+            Some(300)
+        }
+        314 => {
+            shot("87-open-app");
+            let r = hit_rect(|h| matches!(h, Hit::Prompt(_, 2)))?;
+            w.test_click(r.cx(), r.cy());
+            log(format!("app prompts after: {}", w.test_prompts()));
+            None
+        }
         _ => None,
     }
+}
+
+/// Where the chat stands, for the log.
+fn chat(when: &str, log: &dyn Fn(String)) {
+    if let Some(s) = win().and_then(|w| w.test_state(|st| st.chat_state())) {
+        log(format!("chat {when}: {s}"));
+    }
+}
+
+/// Stands in for Claude Code: reads the question as it would, uses the page it was given through
+/// the real `tsubasa` command, and answers in its stream's shape.
+pub fn stand_in(args: &[String]) {
+    let mut q = String::new();
+    let _ = std::io::stdin().read_to_string(&mut q);
+    let line = |v: Value| {
+        let mut o = std::io::stdout();
+        let _ = writeln!(o, "{v}");
+        let _ = o.flush();
+    };
+    let session = args.iter().position(|a| a == "--resume").and_then(|i| args.get(i + 1)).cloned();
+    let resumed = session.is_some();
+    line(json!({"type": "system", "subtype": "init", "session_id": session.unwrap_or_else(|| "stand-in-1".into())}));
+    let nap = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    let mut n = 0;
+    let mut run = |cmd: &str, args: &[&str]| -> String {
+        n += 1;
+        let id = format!("tool{n}");
+        line(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": cmd}}]}}));
+        let r = std::process::Command::new("tsubasa").args(args).output();
+        let (ok, out) = r.map_or_else(|e| (false, format!("couldn't run tsubasa: {e}")), |o| (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))));
+        line(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "is_error": !ok, "content": out}]}}));
+        out
+    };
+    // Only the person's words after the preamble decide what it does.
+    let asked = q.rsplit("\n\n").next().unwrap_or("").to_string();
+    if asked.contains("wait for me") {
+        line(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Waiting."}]}}));
+        nap(20_000);
+    }
+    let names: Vec<String> = q.split_whitespace().filter(|w| w.starts_with('t') && w.len() > 1 && w[1..].bytes().all(|b| b.is_ascii_digit())).map(str::to_string).collect();
+    let mut said = vec![];
+    if asked.contains("sign in") {
+        said.push(run("tsubasa handoff Sign in to the shop", &["handoff", "Sign in to the shop"]));
+    } else {
+        line(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "I'll read both pages."}]}}));
+        for t in &names {
+            said.push(run(&format!("tsubasa text -t {t}"), &["text", "-t", t]));
+        }
+        said.push(run("tsubasa nonsense", &["nonsense"]));
+        nap(600);
+    }
+    let first = |s: &String| s.lines().find(|l| l.trim().len() > 2 && !l.starts_with("<<")).unwrap_or("nothing").trim().chars().take(60).collect::<String>();
+    let list: String = said.iter().map(|s| format!("- **{}**\n", first(s))).collect();
+    let text = format!(
+        "## What I found\n\nThe pages say (resumed: {resumed}):\n\n{list}  - a nested one, with `code` in it\n\n1. A numbered line\n2. Another, with [a link](https://example.com/) and *emphasis*\n\n> A quoted line.\n\n```js\nconst lamp = 59;\n```\n\n| Page | Price |\n|---|---|\n| Lamp | \u{A3}59 |\n"
+    );
+    line(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}));
+    line(json!({"type": "result", "is_error": false, "duration_ms": 2300, "session_id": "stand-in-1"}));
 }
 
 struct Pipe {

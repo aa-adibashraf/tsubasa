@@ -285,7 +285,7 @@ fn shadow(st: &State, r: R, rad: f32) {
 pub fn front(st: &mut State) {
     let look = st.look;
     let rad = look.radius;
-    st.modal = st.panel.open || st.pop.is_some() || st.switcher.is_some() || st.overview || st.sheet.is_some() || st.ui.ask.is_some() || st.boosts.editor.is_some();
+    st.modal = st.panel.open || st.pop.is_some() || st.switcher.is_some() || st.overview || st.sheet.is_some() || st.import.is_some() || st.chat.shown || st.ui.ask.is_some() || st.boosts.editor.is_some();
     let full = R::new(0.0, 0.0, st.w, st.h);
     if st.fullscreen.is_some() {
         st.modal = false;
@@ -412,7 +412,9 @@ pub fn front(st: &mut State) {
         panel(st);
     }
     crate::settings::draw(st);
+    crate::chat::draw(st);
     crate::boosts::draw_editor(st);
+    crate::import::draw(st);
     crate::ui::ask_card(st);
     if let Some((text, _)) = st.toast.clone() {
         let w = st.g.text_w(&text, Font::Semi, 13.0) + 32.0;
@@ -722,6 +724,10 @@ fn bar(st: &mut State) {
     // bare, outside the groups, too).
     let bw = 46.0;
     let mut wx = st.w - 3.0 * bw;
+    // On a light wallpaper they get the groups' glass, or they'd be white on white.
+    if st.wall_light[usize::from(look.bar_top == 0)] > 0.55 {
+        glass(st, R::new(wx + 2.0, gy, 3.0 * bw - 6.0, gh), gr, false, 0.0);
+    }
     for (glyph, h) in [(I_MIN, Hit::Min), (if st.maximized { I_RESTORE } else { I_MAX }, Hit::Max), (I_WIN_CLOSE, Hit::Close)] {
         let r = R::new(wx, y0, bw, band);
         hit(st, r, h);
@@ -1837,8 +1843,9 @@ fn permission_card(st: &mut State, tab: u64, prompt: &Prompt, r: R) {
     st.g.stroke_round(card.inset(0.5, 0.5), 17.5, C::white(0.1), 1.0);
     hit(st, card, Hit::PopBody);
     st.over_pages.push(card);
-    st.g.icon(I_SHIELD, R::new(card.x + 14.0, card.y + 14.0, 22.0, 22.0), 13.0, C::rgb(st.look.accent, 1.0));
-    st.g.text(&format!("{} wants to", prompt.site), R::new(card.x + 42.0, card.y + 14.0, w - 56.0, 22.0), Font::Semi, 13.5, C::WHITE, Align::Left);
+    let app = prompt.app.as_ref();
+    st.g.icon(if app.is_some() { '\u{E8A7}' } else { I_SHIELD }, R::new(card.x + 14.0, card.y + 14.0, 22.0, 22.0), 13.0, C::rgb(st.look.accent, 1.0));
+    st.g.text(&app.map_or_else(|| format!("{} wants to", prompt.site), |(a, _)| format!("{} wants to open {a}", prompt.site)), R::new(card.x + 42.0, card.y + 14.0, w - 56.0, 22.0), Font::Semi, 13.5, C::WHITE, Align::Left);
     let mut y = card.y + 44.0;
     for item in &prompt.items {
         st.g.circle(card.x + 48.0, y + 11.0, 2.5, C::white(0.7));
@@ -1847,11 +1854,14 @@ fn permission_card(st: &mut State, tab: u64, prompt: &Prompt, r: R) {
     }
     let by = card.bottom() - 44.0;
     let mut bx = card.right() - 14.0;
-    let mut buttons: Vec<(&str, u32)> = vec![("Allow", 1)];
+    let mut buttons: Vec<(&str, u32)> = vec![(if app.is_some() { "Open" } else { "Allow" }, 1)];
+    if app.is_some_and(|(_, always)| *always) {
+        buttons.push(("Always", 2));
+    }
     if prompt.once {
         buttons.push(("Allow this time", 2));
     }
-    buttons.push(("Block", 0));
+    buttons.push((if app.is_some() { "Cancel" } else { "Block" }, 0));
     for (label, answer) in buttons {
         let bw = st.g.text_w(label, Font::Semi, 12.5) + 28.0;
         bx -= bw;

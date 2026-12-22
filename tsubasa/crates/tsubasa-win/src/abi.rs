@@ -366,7 +366,7 @@ pub unsafe extern "C" fn tsubasa_win_show_permission(
     } else {
         unsafe { std::slice::from_raw_parts(items, count as usize) }.iter().filter_map(|s| opt(*s)).collect()
     };
-    w.show_permission(tab, crate::win::Prompt { site: opt(site).unwrap_or_default(), items, once: once != 0, quiet: quiet != 0 });
+    w.show_permission(tab, crate::win::Prompt { site: opt(site).unwrap_or_default(), items, once: once != 0, quiet: quiet != 0, app: None });
 }
 
 /// The request went (answered or not): its card goes.

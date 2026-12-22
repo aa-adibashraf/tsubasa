@@ -229,6 +229,8 @@ pub struct Prompt {
     pub items: Vec<String>,
     pub once: bool,
     pub quiet: bool,
+    /// Not a permission: an address for another app, by its name (and whether it may always open).
+    pub app: Option<(String, bool)>,
 }
 
 /// The mark under the page in front's tab: each edge on a spring (the Mac's lens).
@@ -426,6 +428,8 @@ pub struct State {
     pub wall: Option<ID2D1Bitmap1>,
     pub wall_blur: Option<ID2D1Bitmap1>,
     pub wall_nearest: bool,
+    /// How light the wallpaper is behind the window buttons, in a bar at the top and the bottom.
+    pub wall_light: [f32; 2],
     wall_key: u64,
     wall_asked: u64,
     pub grain: Option<ID2D1Bitmap1>,
@@ -476,6 +480,8 @@ pub struct State {
     pub boosts: crate::boosts::Boosts,
     pub watches: crate::watches::Watches,
     pub agents: crate::agents::Agents,
+    pub chat: crate::chat::Chat,
+    pub import: Option<crate::import::Import>,
     pipe: Option<std::sync::mpsc::Receiver<crate::pipe::Request>>,
     /// The last notification: its title, words and page.
     pub notice: Option<(String, String, String)>,
@@ -639,6 +645,7 @@ impl Win {
                 wall: None,
                 wall_blur: None,
                 wall_nearest: false,
+                wall_light: [0.0; 2],
                 wall_key: 0,
                 wall_asked: 0,
                 grain: None,
@@ -686,6 +693,8 @@ impl Win {
                 boosts: Default::default(),
                 watches: Default::default(),
                 agents: Default::default(),
+                chat: Default::default(),
+                import: None,
                 pipe: None,
                 notice: None,
                 hotkey: false,
@@ -910,12 +919,20 @@ impl Win {
     /// permission_answer (0 block, 1 allow, 2 allow this time, 3 dismissed).
     pub fn show_permission(&self, tab: u64, prompt: Prompt) {
         self.with(|st| {
-            st.prompts.insert(tab, prompt);
+            if st.prompts.get(&tab).is_some_and(|p| p.app.is_some()) {
+                st.ex.held.insert(tab, prompt);
+            } else {
+                st.prompts.insert(tab, prompt);
+            }
         });
     }
     pub fn close_permission(&self, tab: u64) {
         self.with(|st| {
-            st.prompts.remove(&tab);
+            // (An app's question isn't the browser's to close.)
+            st.ex.held.remove(&tab);
+            if st.prompts.get(&tab).is_some_and(|p| p.app.is_none()) {
+                st.prompts.remove(&tab);
+            }
         });
     }
     /// A page's fullscreen (a video, a game): the window fills its screen with that page alone.
@@ -1167,8 +1184,17 @@ impl State {
     fn extras_ready(&mut self) {
         self.ask_host("engines", 0, serde_json::json!({}));
         self.ask_host("shield-off", 0, serde_json::json!({"sites": self.core.shield_off_sites(), "on": self.core.settings().0.shield != 0}));
+        self.links_said();
+        if self.can("shield") {
+            if let Some(f) = self.prefs.folder() {
+                crate::shield::start(f.join("Shield"));
+            }
+        }
         self.agents_listen();
     }
+
+    /// The browser follows links itself: whether Shift opens them in Peek is told to it.
+    pub fn links_said(&mut self) { self.ask_host("links", 0, serde_json::json!({"peekShift": self.core.settings().0.peek_shift != 0})) }
 
     /// Agents can reach Tsubasa once it's known where things are kept and that pages can be driven.
     fn agents_listen(&mut self) {
@@ -1487,6 +1513,21 @@ impl State {
         self.wall_key = key;
         self.wall = self.g.bitmap(&r.bgra, r.w, r.h);
         self.wall_nearest = r.nearest;
+        // The bar's height or so, over the last tenth of the width.
+        let light = |y0: u32, y1: u32| {
+            let (mut sum, mut n) = (0.0f32, 0.0f32);
+            for y in (y0..y1.min(r.h)).step_by(3) {
+                for x in (r.w - r.w / 10..r.w).step_by(3) {
+                    if let Some(p) = r.bgra.get(((y * r.w + x) * 4) as usize..).and_then(|p| p.get(..3)) {
+                        sum += 0.114 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.299 * f32::from(p[2]);
+                        n += 255.0;
+                    }
+                }
+            }
+            sum / n.max(1.0)
+        };
+        let deep = (r.h / 18).max(1);
+        self.wall_light = [light(0, deep), light(r.h - deep, r.h)];
         self.grain_amount = r.grain;
         self.wall_blur = self.wall.as_ref().and_then(|b| self.g.blurred(b, 60.0 * self.scale * (r.w as f32 / self.back.size.0 as f32)));
     }
@@ -2453,8 +2494,14 @@ impl State {
             }
             Hit::Act(k) => self.ui_click(k),
             Hit::Prompt(tab, answer) => {
-                self.prompts.remove(&tab);
-                self.out.push_back(Out::Permission(tab, answer));
+                if self.prompts.remove(&tab).is_some_and(|p| p.app.is_some()) {
+                    self.ask_host("open-app", tab, serde_json::json!({"answer": answer}));
+                    if let Some(p) = self.ex.held.remove(&tab) {
+                        self.prompts.insert(tab, p);
+                    }
+                } else {
+                    self.out.push_back(Out::Permission(tab, answer));
+                }
             }
             _ => {}
         }
@@ -2521,6 +2568,17 @@ impl State {
                 VK_RETURN => self.answer(true),
                 _ => {}
             }
+            return true;
+        }
+        if self.import.is_some() {
+            match v {
+                VK_ESCAPE => self.import = None,
+                VK_RETURN => self.import_go(),
+                _ => {}
+            }
+            return true;
+        }
+        if self.chat.shown && self.chat_key(v, ctrl, shift, alt) {
             return true;
         }
         if self.ui.field.is_some() && !alt && self.ui_key(v, ctrl, shift) {
@@ -2784,7 +2842,9 @@ impl State {
                 return;
             }
         }
-        if self.ui.field.is_some() {
+        if self.chat.shown && self.ui.ask.is_none() {
+            self.chat_char(s);
+        } else if self.ui.field.is_some() {
             self.ui_char(s);
         } else if self.panel.open && self.focus == Focus::Panel {
             if let Edit::Changed = self.field.insert(s) {
@@ -3032,6 +3092,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         WM_AGENT => {
             win.with(|st| st.agents_asked());
+            return LRESULT(0);
+        }
+        crate::chat::WM_CHAT => {
+            win.with(|st| st.chat_said());
             return LRESULT(0);
         }
         crate::notify::WM_NOTICE => {

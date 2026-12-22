@@ -69,7 +69,12 @@ fn link_cli() -> Result<(), String> {
         if std::fs::read(&to).ok() == std::fs::read(&from).ok() {
             return Ok(());
         }
-        let _ = std::fs::remove_file(&to);
+        // Another program's `tsubasa.exe` is theirs: only an older one of ours is replaced.
+        let ours = std::fs::read(&to).is_ok_and(|b| b.windows(20).any(|w| w == b"TSUBASA_AGENT_SOCKET"));
+        if !ours {
+            return Err(format!("{} belongs to another program: left alone.", to.display()));
+        }
+        std::fs::remove_file(&to).map_err(|_| "The tsubasa command is in use: try again in a moment.".to_string())?;
     }
     if std::fs::hard_link(&from, &to).is_ok() || std::fs::copy(&from, &to).is_ok() { Ok(()) } else { Err(format!("Couldn\u{2019}t put the command at {}", to.display())) }
 }

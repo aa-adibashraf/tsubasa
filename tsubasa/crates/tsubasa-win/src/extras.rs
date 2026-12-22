@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 use crate::core::*;
 use crate::gfx::R;
 use crate::ui::{Act, ActOn};
-use crate::win::{Out, State};
+use crate::win::{Out, Prompt, State};
 
 type Reply = Box<dyn FnOnce(&mut State, Value)>;
 
@@ -37,10 +37,11 @@ pub struct Extras {
     pub extensions: Vec<Value>,
     pub engines: Value,
     pub developer: HashMap<u64, Value>,
-    pub sources: Value,
     /// A link under the pointer in a page: its address.
     pub hover: Option<(u64, String)>,
     pub images: HashMap<String, ID2D1Bitmap1>,
+    /// A permission question covered by an app's.
+    pub held: HashMap<u64, Prompt>,
 }
 
 /// Measuring a page: how wide its site is built for.
@@ -110,8 +111,17 @@ impl State {
             }
             "protocol" => self.protocol_answered(v),
             "protocol-event" => self.protocol_event(tab, v),
-            "import-sources" => self.ex.sources = v,
-            "imported" => self.toast(v["text"].as_str().unwrap_or("Imported")),
+            "import-sources" => self.import_sources(v),
+            "imported" => self.imported(&v),
+            // A page wants another app to open an address (a mail link, a meeting).
+            "open-app" => {
+                let of = |k: &str| v[k].as_str().unwrap_or("").to_string();
+                let prompt = Prompt { site: of("site"), items: vec![crate::boosts::short(&of("url"), 120)], once: false, quiet: false, app: Some((of("app"), v["always"].as_bool() == Some(true))) };
+                if let Some(old) = self.prompts.insert(tab, prompt).filter(|p| p.app.is_none()) {
+                    // One question at a time: a permission's comes back once this is answered.
+                    self.ex.held.insert(tab, old);
+                }
+            }
             "hover" => self.ex.hover = v["url"].as_str().filter(|u| !u.is_empty()).map(|u| (tab, u.to_string())),
             "toast" => self.toast(v["text"].as_str().unwrap_or("")),
             _ => {}
@@ -129,6 +139,7 @@ impl State {
     /// A page went: what was known of it goes too.
     pub fn forget_page(&mut self, tab: u64) {
         self.ex.site.remove(&tab);
+        self.ex.held.remove(&tab);
         self.ex.blocked.remove(&tab);
         self.ex.developer.remove(&tab);
         self.ex.gave_up.remove(&tab);

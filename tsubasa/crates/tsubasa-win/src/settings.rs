@@ -424,7 +424,10 @@ impl State {
             "Peek",
             vec![
                 row("Links in pinned pages", "Open above the strip in Peek instead of as a new page.", toggle(7, s.peek_pinned != 0)),
-                row("Shift-click a link", "Opens it in Peek.", toggle(8, s.peek_shift != 0)),
+                row("Shift-click a link", "Opens it in Peek.", Control::Switch(s.peek_shift != 0, true, Rc::new(|st, v| {
+                    st.core.set(8, u32::from(v));
+                    st.links_said();
+                }))),
                 row("Links to other sites", "Open in Peek when a page links away from its own site.", toggle(9, s.peek_cross_site != 0)),
             ],
         )]

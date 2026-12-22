@@ -330,7 +330,7 @@ impl App {
                     };
                     if let Ok(deferral) = args.GetDeferral() {
                         a.asking.borrow_mut().insert(id, Asking { args: args.clone(), deferral });
-                        w.show_permission(id, tsubasa_win::win::Prompt { site, items: vec![text.into()], once: true, quiet: false });
+                        w.show_permission(id, tsubasa_win::win::Prompt { site, items: vec![text.into()], once: true, quiet: false, app: None });
                     }
                     Ok(())
                 })),
@@ -751,8 +751,8 @@ fn sample_page(title: &str, hue: &str, body: &str) -> String {
 fn save_window_png(hwnd: HWND, path: &str) -> bool { tsubasa_win::probe::save_window_png(hwnd, path) }
 
 /// The self test's parts, by their steps: all of it; the strip, the panel and real input; cards,
-/// colours, prompts and full screen; the dock; settings, menus and boosts; agents.
-const PARTS: [(u32, u32); 6] = [(1, 33), (1, 16), (17, 25), (26, 33), (100, 118), (200, 203)];
+/// colours, prompts and full screen; the dock; settings, menus and boosts; agents; the agent chat, importing and other apps' addresses.
+const PARTS: [(u32, u32); 7] = [(1, 33), (1, 16), (17, 25), (26, 33), (100, 118), (200, 203), (300, 320)];
 
 struct SelfTest {
     out: String,
@@ -1147,7 +1147,7 @@ fn self_test_step(t: &SelfTest, step: u32) -> Option<u32> {
                 site: "maps.example.com".into(),
                 items: vec!["Know your location".into(), "Show notifications".into()],
                 once: true,
-                quiet: false,
+                quiet: false, app: None
             });
             Some(500)
         }
@@ -1300,6 +1300,10 @@ pub fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Asked as the chat asks Claude Code: the self test's stand-in for it.
+    if args.iter().any(|a| a == "--output-format") {
+        return features::stand_in(&args);
+    }
     let mut profile = std::env::var("LOCALAPPDATA").map(|d| format!("{d}\\Tsubasa\\TestHost")).unwrap_or_else(|_| ".tsubasa-profile".into());
     let mut selftest: Option<String> = None;
     let mut part = 0usize;
