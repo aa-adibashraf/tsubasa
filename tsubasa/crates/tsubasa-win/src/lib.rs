@@ -26,6 +26,7 @@ pub mod menus;
 pub mod notify;
 pub mod devtools;
 pub mod pictures;
+pub mod search;
 pub mod pipe;
 pub mod prefs;
 pub mod probe;

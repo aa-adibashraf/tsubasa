@@ -752,7 +752,7 @@ fn save_window_png(hwnd: HWND, path: &str) -> bool { tsubasa_win::probe::save_wi
 
 /// The self test's parts, by their steps: all of it; the strip, the panel and real input; cards,
 /// colours, prompts and full screen; the dock; settings, menus and boosts; agents; the agent chat, importing and other apps' addresses.
-const PARTS: [(u32, u32); 7] = [(1, 33), (1, 16), (17, 25), (26, 33), (100, 118), (200, 203), (300, 320)];
+const PARTS: [(u32, u32); 7] = [(1, 33), (1, 16), (17, 25), (26, 33), (100, 118), (200, 203), (300, 330)];
 
 struct SelfTest {
     out: String,
@@ -760,6 +760,8 @@ struct SelfTest {
     log: RefCell<Vec<String>>,
     /// A page a step picked for a later one.
     other: Cell<u64>,
+    /// The command panel's own window (search from anywhere).
+    search: Cell<isize>,
     /// The first and last steps of the part this run does (the parts don't depend on each other:
     /// scripts/win.ps1 selftest runs them side by side).
     part: (u32, u32),
@@ -1389,7 +1391,7 @@ pub fn main() {
     }
 
     if let Some(out) = selftest {
-        TEST.with(|t| *t.borrow_mut() = Some(Rc::new(SelfTest { out, step: Cell::new(0), log: RefCell::new(vec![]), other: Cell::new(0), part: PARTS[part.min(PARTS.len() - 1)] })));
+        TEST.with(|t| *t.borrow_mut() = Some(Rc::new(SelfTest { out, step: Cell::new(0), log: RefCell::new(vec![]), other: Cell::new(0), search: Cell::new(0), part: PARTS[part.min(PARTS.len() - 1)] })));
         unsafe {
             let cls = wide("TsubasaSelfTest");
             let inst = GetModuleHandleW(None).unwrap_or_default();

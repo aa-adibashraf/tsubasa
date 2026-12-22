@@ -953,17 +953,6 @@ impl State {
                "chips": self.chat.chips.iter().map(|c| c.title.clone()).collect::<Vec<_>>(), "picks": self.chat.picks.as_ref().map(|(_, p)| p.len()), "asking": self.chat.asking, "note": self.chat.note.as_ref().map(|n| n.title.clone()),
                "last": self.chat.turns.last().map(|t| json!({"how": format!("{:?}", t.how), "answer": t.answer(), "steps": t.steps(), "note": t.note})), "session": self.chat.session})
     }
-
-    /// Alt+Shift+Space, from any app: the command panel.
-    pub fn anywhere(&mut self) {
-        unsafe {
-            if IsIconic(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(self.hwnd);
-        }
-        self.core.panel_open_anywhere(self.prefs.on("anywhere.browser", false));
-    }
 }
 
 fn chip(p: &Page) -> Chip { Chip { tab: p.id, title: short(if p.title.is_empty() { &p.domain } else { &p.title }, 40), url: p.url.clone(), letter: p.fav_letter.clone(), rgb: p.fav_rgb } }

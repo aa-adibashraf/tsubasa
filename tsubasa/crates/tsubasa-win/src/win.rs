@@ -487,6 +487,8 @@ pub struct State {
     /// Developer tools beside their pages, by tab, and the width they open at (-1: the default).
     pub devtools: HashMap<u64, crate::devtools::Drawer>,
     pub dev_width: f32,
+    /// The command panel's own window, from any app (made at its first use).
+    pub search: Option<crate::search::Search>,
     pub chat: crate::chat::Chat,
     pub import: Option<crate::import::Import>,
     pipe: Option<std::sync::mpsc::Receiver<crate::pipe::Request>>,
@@ -566,7 +568,7 @@ fn register_classes() {
     });
 }
 
-fn win_of(hwnd: HWND) -> Option<&'static Win> {
+pub fn win_of(hwnd: HWND) -> Option<&'static Win> {
     let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Win;
     unsafe { p.as_ref() }
 }
@@ -708,6 +710,7 @@ impl Win {
                 eases: HashMap::new(),
                 devtools: HashMap::new(),
                 dev_width: -1.0,
+                search: None,
                 hover_since: Instant::now(),
             };
             let clock = Clock::start(hwnd);
@@ -1400,6 +1403,7 @@ impl State {
         self.place_devtools();
         self.draw_back();
         self.draw_front();
+        self.draw_search();
         unsafe {
             let _ = self.g.dcomp.Commit();
         }
@@ -1457,8 +1461,10 @@ impl State {
                 self.focus = Focus::Panel;
                 self.pop = None;
                 self.core.hold_panel(false);
-                unsafe {
-                    let _ = SetFocus(Some(self.hwnd));
+                if !self.searching() {
+                    unsafe {
+                        let _ = SetFocus(Some(self.hwnd));
+                    }
                 }
                 if self.panel.addr == 0 {
                     let link = sys::clipboard_link(self.hwnd);
@@ -1470,8 +1476,12 @@ impl State {
         } else {
             if was_open {
                 self.rows.clear();
+                let elsewhere = self.searching() && self.core.panel_went() == 0;
+                self.search_done();
                 if self.focus == Focus::Panel {
                     self.focus = Focus::Page;
+                }
+                if self.focus == Focus::Page && !elsewhere {
                     // The keyboard back to the page (it stayed on this window while the panel had it).
                     if let Some(id) = self.focused_id() {
                         self.out.push_back(Out::Activate(id, false));
@@ -2140,7 +2150,7 @@ impl State {
 
     // --- Input ---
 
-    fn mouse_move(&mut self, x: f32, y: f32) {
+    pub fn mouse_move(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
         let h = if let Some(Drag::Edge(id, _)) = self.drag { Hit::Edge(id) } else if let Some(Drag::DevEdge(id, _)) = self.drag { Hit::DevEdge(id) } else { self.hit_at(x, y) };
         if h != self.hover {
@@ -2161,7 +2171,7 @@ impl State {
         }
     }
 
-    fn press(&mut self, x: f32, y: f32) {
+    pub fn press(&mut self, x: f32, y: f32) {
         self.pressed = self.hit_at(x, y);
         self.press_at = (x, y);
         self.pointer = (x, y);
@@ -2215,7 +2225,7 @@ impl State {
         }
     }
 
-    fn double_click(&mut self, x: f32, _y: f32) {
+    pub fn double_click(&mut self, x: f32, _y: f32) {
         match self.hit_at(x, _y) {
             Hit::PanelField => {
                 let i = self.field_index_at(x, false);
@@ -2245,7 +2255,7 @@ impl State {
         }
     }
 
-    fn drag(&mut self, x: f32, _y: f32) {
+    pub fn drag(&mut self, x: f32, _y: f32) {
         match self.drag {
             Some(Drag::Edge(id, left)) => {
                 self.core.page_drag_width(id, x - left);
@@ -2316,7 +2326,7 @@ impl State {
         index_at(&self.g, field, *r, if find { 13.0 } else { 22.0 }, x)
     }
 
-    fn release(&mut self, x: f32, y: f32, middle: bool) {
+    pub fn release(&mut self, x: f32, y: f32, middle: bool) {
         let h = self.hit_at(x, y);
         let pressed = std::mem::replace(&mut self.pressed, Hit::None);
         match self.drag.take() {
@@ -2581,7 +2591,7 @@ impl State {
         }
     }
 
-    fn wheel(&mut self, dy: f32, dx: f32) {
+    pub fn wheel(&mut self, dy: f32, dx: f32) {
         let (x, y) = self.pointer;
         if self.ui_wheel(x, y, dy) || self.sheet.is_some() || self.ui.ask.is_some() {
             return;
@@ -2612,7 +2622,7 @@ impl State {
         false
     }
 
-    fn key_down(&mut self, vk: u16, from_page: bool) -> bool {
+    pub fn key_down(&mut self, vk: u16, from_page: bool) -> bool {
         self.key_with(vk, key_down(VK_CONTROL), key_down(VK_SHIFT), key_down(VK_MENU), from_page)
     }
 
@@ -2919,7 +2929,7 @@ impl State {
         }
     }
 
-    fn wm_char(&mut self, unit: u16) {
+    pub fn wm_char(&mut self, unit: u16) {
         if (0xD800..0xDC00).contains(&unit) {
             self.high_surrogate = Some(unit);
             return;
@@ -2939,7 +2949,8 @@ impl State {
     /// Puts the input method's window at the caret.
     pub fn place_ime(&self, x: f32, y: f32, h: f32) {
         unsafe {
-            let himc = ImmGetContext(self.hwnd);
+            let hwnd = self.search.as_ref().filter(|s| s.shown).map_or(self.hwnd, |s| s.hwnd);
+            let himc = ImmGetContext(hwnd);
             if himc.is_invalid() {
                 return;
             }
@@ -2952,7 +2963,7 @@ impl State {
                 rcArea: RECT { left: self.px(x), top: self.px(y), right: self.px(x + 2.0), bottom: self.px(y + h) },
             };
             let _ = ImmSetCandidateWindow(himc, &cand);
-            let _ = ImmReleaseContext(self.hwnd, himc);
+            let _ = ImmReleaseContext(hwnd, himc);
         }
     }
 }

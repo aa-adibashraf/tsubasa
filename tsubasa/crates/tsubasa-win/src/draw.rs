@@ -285,7 +285,7 @@ fn shadow(st: &State, r: R, rad: f32) {
 pub fn front(st: &mut State) {
     let look = st.look;
     let rad = look.radius;
-    st.modal = st.panel.open || st.pop.is_some() || st.switcher.is_some() || st.overview || st.sheet.is_some() || st.import.is_some() || st.chat.shown || st.ui.ask.is_some() || st.boosts.editor.is_some();
+    st.modal = st.panel.open && !st.searching() || st.pop.is_some() || st.switcher.is_some() || st.overview || st.sheet.is_some() || st.import.is_some() || st.chat.shown || st.ui.ask.is_some() || st.boosts.editor.is_some();
     let full = R::new(0.0, 0.0, st.w, st.h);
     if st.fullscreen.is_some() {
         st.modal = false;
@@ -416,7 +416,7 @@ pub fn front(st: &mut State) {
     if st.switcher.is_some() {
         switcher(st);
     }
-    if st.panel.open {
+    if st.panel.open && !st.searching() {
         panel(st);
     }
     crate::settings::draw(st);
@@ -1445,14 +1445,19 @@ fn calc_text(v: f64) -> String {
     if v == v.trunc() && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{:.10}", v).trim_end_matches('0').trim_end_matches('.').to_string() }
 }
 
-fn panel(st: &mut State) {
+pub fn panel(st: &mut State) {
     let full = R::new(0.0, 0.0, st.w, st.h);
     hit(st, full, Hit::PanelScrim);
-    let reach = (st.w * st.w + st.h * st.h).sqrt() * 0.62;
-    st.g.radial(full, st.w / 2.0, st.h * 0.25, reach, reach, &[(0.0, C::black(0.10)), (0.6, C::black(0.28)), (1.0, C::black(0.42))]);
+    // In a window of its own the app under it stays as it is.
+    let out = st.searching();
+    if !out {
+        let reach = (st.w * st.w + st.h * st.h).sqrt() * 0.62;
+        st.g.radial(full, st.w / 2.0, st.h * 0.25, reach, reach, &[(0.0, C::black(0.10)), (0.6, C::black(0.28)), (1.0, C::black(0.42))]);
+    }
     let pw = (st.w - 48.0).min(800.0);
     let px = (st.w - pw) / 2.0;
-    let py = st.strip_top() + (st.strip_h() * 0.11).max(28.0);
+    let (top, tall) = if out { (0.0, st.h) } else { (st.strip_top(), st.strip_h()) };
+    let py = if out { crate::search::MARGIN } else { top + (tall * 0.11).max(28.0) };
     let input_h = 62.0;
     let pins = st.pins.clone();
     let pins_h = if !pins.is_empty() { 82.0 } else { 0.0 };
@@ -1461,7 +1466,7 @@ fn panel(st: &mut State) {
     let footer_h = 30.0;
     let rows = st.rows.clone();
     let content_h: f32 = rows.iter().map(|r| row_h + if r.group.is_some() { group_h } else { 0.0 }).sum();
-    let max_list = (st.strip_h() - (py - st.strip_top()) - input_h - pins_h - footer_h - 40.0).max(row_h * 3.0);
+    let max_list = (tall - (py - top) - input_h - pins_h - footer_h - 40.0).max(row_h * 3.0);
     let preview_w = if pw >= 700.0 { 300.0 } else { 0.0 };
     // Room for the preview's actions even with a result or two.
     let min_list = if rows.is_empty() { 0.0 } else if preview_w > 0.0 { 230.0_f32.min(max_list) } else { row_h };
@@ -1598,6 +1603,12 @@ fn panel(st: &mut State) {
     st.g.fill(R::new(px + 18.0, fy, pw - 36.0, 1.0), C::white(0.06));
     let hints = if st.panel.addr != 0 { "Enter to go  ·  Ctrl+Enter in a new page  ·  Esc to close" } else { "↑↓ to move  ·  Enter to open  ·  Ctrl+Enter in a new page  ·  Tab for scopes  ·  Esc to close" };
     let hints = if st.completion.is_some() { "Tab to complete  ·  Enter to open  ·  Ctrl+Enter in a new page  ·  Esc to close" } else { hints };
+    // From anywhere: where links and searches open.
+    let hints = match st.panel.anywhere {
+        1 => "Enter in the mini window  ·  Ctrl+Enter in the browser  ·  Tab for scopes  ·  Esc to close",
+        2 => "Enter in the browser  ·  Ctrl+Enter in the mini window  ·  Tab for scopes  ·  Esc to close",
+        _ => hints,
+    };
     st.g.text(hints, R::new(px + 22.0, fy, pw - 44.0, footer_h), Font::Ui, 11.5, C::white(0.38), Align::Left);
 }
 

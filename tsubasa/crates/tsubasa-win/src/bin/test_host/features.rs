@@ -533,6 +533,32 @@ pub fn step(t: &SelfTest, step: u32) -> Option<u32> {
         }
         319 => {
             log(format!("devtools left: {:?}", w.test_with(|st| st.devtools.len())));
+            // The command panel in its own window, as over another app.
+            t.search.set(w.test_search().0 as isize);
+            w.frame_now();
+            Some(400)
+        }
+        320 => {
+            let h = HWND(t.search.get() as *mut _);
+            for c in "sec".encode_utf16() {
+                unsafe { SendMessageW(h, WM_CHAR, Some(WPARAM(c as usize)), Some(LPARAM(0))) };
+            }
+            w.frame_now();
+            Some(500)
+        }
+        321 => {
+            let h = HWND(t.search.get() as *mut _);
+            w.frame_now();
+            log(format!("search from anywhere: {:?}", w.test_with(|st| st.search_state().to_string())));
+            log(format!("shot 93-search-window: {}", if tsubasa_win::probe::save_window_png(h, &format!("{}\\93-search-window.png", t.out)) { "ok" } else { "failed" }));
+            shot("94-search-behind");
+            unsafe { SendMessageW(h, WM_KEYDOWN, Some(WPARAM(VK_ESCAPE.0 as usize)), Some(LPARAM(0))) };
+            w.frame_now();
+            Some(400)
+        }
+        322 => {
+            w.frame_now();
+            log(format!("search after Esc: {:?}", w.test_with(|st| st.search_state().to_string())));
             None
         }
         _ => None,
