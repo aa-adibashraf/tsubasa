@@ -281,6 +281,8 @@ struct TsubasaLists {
 // Overview: the space's whole strip zoomed out to fit (live pages, not pictures); hover lifts a
 // page, a click goes there, Esc or a click outside closes it.
 @property(readonly) BOOL overviewShown;
+// It needs the next frame whatever the core says (waking the host from inside a frame isn't heard).
+@property(readonly) BOOL springing;
 - (void)setOverview:(BOOL)on look:(const TsubasaLook&)look;
 // An extension's side panel beside a page (nil: closed).
 - (void)setSide:(nullable NSView*)view name:(nullable NSString*)name icon:(nullable NSImage*)icon forTab:(TsubasaTab)tab;

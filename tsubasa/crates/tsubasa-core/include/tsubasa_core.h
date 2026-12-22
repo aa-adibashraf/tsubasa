@@ -434,6 +434,8 @@ void tsubasa_core_page_move(TsubasaCore*, TsubasaId id, uint32_t space);  // rig
 uint32_t tsubasa_core_page_shift(TsubasaCore*, TsubasaId id, int32_t by);
 // Puts a page before `before` in its space (0: at the end), as a drop in the tab bar does.
 uint32_t tsubasa_core_page_place(TsubasaCore*, TsubasaId id, TsubasaId before);
+// Puts everything on the strip where it's going, at once: the view layer animates it there itself.
+void tsubasa_core_arrive(TsubasaCore*);
 // 0 ⅓ … 3 full; 1000 + thousandths of the strip: a width of its own (dragged); 10000 + points: dragged
 // narrower than 600 pt, kept in points on every screen; 20000 + points: fitted to its site (20000:
 // not measured yet, as wide as the strip).

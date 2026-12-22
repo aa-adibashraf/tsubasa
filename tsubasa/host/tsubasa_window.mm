@@ -280,6 +280,7 @@ BOOL TsubasaCanNameDownloads(void) {
   TsubasaTab _switchTo;  // the page Chrome switches to once this frame is out (0: none)
   BOOL _switchWake, _switchQueued;
   NSUInteger _wheelEpoch;
+  void (^_testFrame)(CFTimeInterval at);  // tests: each frame
   TsubasaLook _look;
   std::vector<TsubasaPageInfo> _pages;
   std::vector<TsubasaFoldInfo> _folds;
@@ -2228,6 +2229,54 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
         }
       } else if ([what hasPrefix:@"cut="]) {
         TsubasaCutOut(tab, [what substringFromIndex:4]);
+      } else if ([what hasPrefix:@"carry="]) {
+        // The focused page carried by its grip so many points in half a second and let go: how it
+        // lands (its left edge, points from where it ends up; its scale; the longest frame).
+        const TsubasaTab held = me->_focused;
+        NSView* column = [me->_strip columnOf:held];
+        const NSRect f = [me windowFrameOfTab:held];
+        const NSPoint grab = NSMakePoint(NSMidX(f), NSMaxY(f) - 15);
+        const CGFloat dx = [what substringFromIndex:6].doubleValue;
+        auto mouse = ^(NSEventType t, CGFloat x) {
+          [me->_window sendEvent:[NSEvent mouseEventWithType:t location:NSMakePoint(grab.x + x, grab.y - 10) modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                                windowNumber:me->_window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:t == NSEventTypeLeftMouseUp ? 0 : 1]];
+        };
+        mouse(NSEventTypeLeftMouseDown, 0);
+        for (int i = 1; i <= 50; ++i) {
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, i * 10 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ mouse(NSEventTypeLeftMouseDragged, dx * i / 50); });
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 900 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+          const CFTimeInterval start = CACurrentMediaTime();
+          NSMutableArray<NSArray<NSNumber*>*>* frames = [NSMutableArray array];
+          me->_testFrame = ^(CFTimeInterval at) {
+            CALayer* l = column.layer;
+            [frames addObject:@[ @((at - start) * 1000), @(NSMinX(l.frame)), @(l.transform.m11) ]];
+          };
+          mouse(NSEventTypeLeftMouseUp, dx);
+          const double up = (CACurrentMediaTime() - start) * 1000;
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            me->_testFrame = nil;
+            const double end = NSMinX(column.layer.frame);
+            int late = 0;
+            double worst = 0, worstAt = 0, last = up, there = 0, away = 0, jump = 0;
+            NSMutableString* path = [NSMutableString string];
+            for (NSUInteger i = 0; i < frames.count; ++i) {
+              const double t = frames[i][0].doubleValue, off = frames[i][1].doubleValue - end, s = frames[i][2].doubleValue;
+              if (i && t < 900 && t - last > worst) worst = t - last, worstAt = t;
+              if (i && t < 900 && t - last > 14) ++late;
+              last = t;
+              if (std::abs(off) > 3 || std::abs(s - 1) > 0.004) there = t;
+              if (i) {
+                const double d = std::abs(off) - std::abs(frames[i - 1][1].doubleValue - end);
+                if (d > 0) away += d;
+                if (t > 250) jump = std::max(jump, std::abs(frames[i][1].doubleValue - frames[i - 1][1].doubleValue));
+              }
+              if (i % 6 == 0 && t < 800) [path appendFormat:@" %.0fms:%.0f/%.2f", t, off, s];
+            }
+            fprintf(stderr, "tsubasa: act carried: letting go took %.1f ms; there after %.0f ms; %.0f pt the wrong way; late jump %.0f pt; first frame %.0f ms; longest frame %.1f ms (at %.0f; %d late);%s\n", up, there, away, jump,
+                    frames.count ? frames[0][0].doubleValue : -1, worst, worstAt, late, path.UTF8String);
+          });
+        });
       } else if ([what hasPrefix:@"drag="]) {
         // "x y x y": the mouse, from there to there, in the window's points from its top left.
         NSArray<NSString*>* n = [[what substringFromIndex:5] componentsSeparatedByString:@" "];
@@ -3025,7 +3074,7 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
     _benchRefresh.push_back(link.targetTimestamp - link.timestamp);
     _benchCpu.push_back(static_cast<double>(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1e9);
   }
-  if (!(flags & (kTickMoved | kTickChanged)) && !_benchRecording) {
+  if (!(flags & (kTickMoved | kTickChanged)) && !_benchRecording && !_strip.springing) {
     link.paused = YES;
     _lastTick = 0;
   }
@@ -3387,6 +3436,7 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
   [_overlays placeFloats:_pages.data() count:n look:_look];
   TsubasaCuttingsPlace(self, _strip.overviewShown);
   [CATransaction commit];
+  if (_testFrame) _testFrame(CACurrentMediaTime());
 }
 
 // A web link in a clipboard string (one line, http or https, a host), else nil.

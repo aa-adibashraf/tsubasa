@@ -414,6 +414,14 @@ impl Tsubasa {
         }
     }
 
+    /// Everything on the strip is where it's going, at once: the view layer brings the pages there
+    /// itself (a page let go of after a move), and mustn't chase springs of ours.
+    pub fn arrive(&mut self) {
+        let l = self.layout();
+        self.anim.retarget(&l, self.m.space().focus, self.scroll, true);
+        self.changed = true;
+    }
+
     /// A horizontal swipe over the strip moves it by hand.
     pub fn wheel(&mut self, dx: f32) {
         let max = self.layout().max_scroll(self.m.size.0);

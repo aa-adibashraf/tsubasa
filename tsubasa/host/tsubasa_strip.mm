@@ -2704,6 +2704,7 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   CFTimeInterval _moveTick, _moveBegan;
   TsubasaTab _landTab;
   BOOL _moveLanding;                // zooming back in after a drop
+  BOOL _moveMoving;                 // while it's held: pages still on their way
   // A page in full screen: its column is out of the strip, filling the window (setFullscreen:in:).
   TsubasaTab _fullTab;
   __weak NSView* _fullFrom;  // where its column was (the strip, Peek or the mini window)
@@ -3594,14 +3595,14 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   std::unordered_map<TsubasaTab, bool> placed;
   const CFTimeInterval animate = _ovAnimate;
   _ovAnimate = 0;
+  if (_moveLanding && !_overview && [self landed:pages count:count]) _ovUntil = 0;
   const BOOL leaving = !_overview && CACurrentMediaTime() < _ovUntil;
   CFTimeInterval landed = 0;  // since the last frame, for the pages landing after a move
   if (_moveLanding) {
     const CFTimeInterval now = CACurrentMediaTime();
     landed = std::clamp<CFTimeInterval>(now - _moveTick, 0, 0.12);
     _moveTick = now;
-    if (leaving) [_host wake];  // frames until they've landed
-    else if (!_overview) {
+    if (!leaving && !_overview) {
       _moveLanding = NO;
       _columns[@(_landTab)].layer.zPosition = 0;
     }
@@ -3654,14 +3655,12 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
       const BOOL showing = (visible || leaving) && p.rect.w > 1 && !(p.flags & kTsubasaPageFolded);
       if (column.hidden != !showing) column.hidden = !showing;
       if (showing && !column.superview) [_columnsView addSubview:column];
-      // Dropped somewhere else, the strip is still springing to its new order: aim at where each
-      // page is going each frame.
       auto landing = _moveLanding ? _moveAt.find(p.id) : _moveAt.end();
       if (showing && landing != _moveAt.end()) {
         TsubasaMoving& m = landing->second;
-        m.toX(p.rect.x, landed, 21);
-        m.toY(p.rect.y, landed, 21);
-        m.toScale(1, landed, 21);
+        m.toX(p.rect.x, landed, 25);
+        m.toY(p.rect.y, landed, 25);
+        m.toScale(1, landed, 25);
         TsubasaMoveColumn(column, NSMakeRect(m.x, m.y, p.rect.w, p.rect.h), CATransform3DMakeScale(m.s, m.s, 1), 0);
       } else if (showing) {
         TsubasaMoveColumn(column, frame, CATransform3DIdentity, animate);
@@ -3956,6 +3955,25 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
 
 // --- Moving a page by its grip ---
 
+// Every page that can be seen is in its place, or as good as.
+- (BOOL)landed:(const TsubasaPageInfo*)pages count:(uint32_t)count {
+  const CGFloat W = _root.bounds.size.width;
+  for (uint32_t i = 0; i < count; ++i) {
+    const TsubasaPageInfo& p = pages[i];
+    const auto it = _moveAt.find(p.id);
+    if (it == _moveAt.end() || (p.flags & (kTsubasaPagePeek | kTsubasaPageMini))) continue;
+    const TsubasaMoving& m = it->second;
+    if ((m.x > W && p.rect.x > W) || (m.x + p.rect.w * m.s < 0 && p.rect.x + p.rect.w < 0)) continue;
+    if (std::abs(m.x - p.rect.x) > 0.4 || std::abs(m.y - p.rect.y) > 0.4 || std::abs(m.s - 1) > 0.0004) return NO;
+  }
+  return YES;
+}
+
+// Pages are on their way by springs of the strip's own: it needs the next frame too.
+- (BOOL)springing {
+  return _moveLanding || _moveMoving;
+}
+
 - (TsubasaTab)movingTab {
   return _moveTab;
 }
@@ -3981,14 +3999,19 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   const TsubasaTab tab = _moveTab;
   if (!tab) return;
   _moveTab = 0;
+  _moveMoving = NO;
   TsubasaColumnView* column = _columns[@(tab)];
   _grips[@(tab)].alphaValue = 1;
   _landTab = tab;  // stays above the others until it has landed
   _moveTick = CACurrentMediaTime();
   if (drop && _moveStarted && _moveSlot != _moveHome) tsubasa_core_page_place(_host.core, tab, _moveBefore);
   if (drop) tsubasa_core_go(_host.core, tab);
+  // The pages spring from where they are straight to their places: were the core springing them
+  // too, they'd chase a moving target, by way of the old order.
+  tsubasa_core_arrive(_host.core);
   _moveLanding = YES;
   [self setOverview:NO look:_look];
+  _ovUntil = _moveTick + 0.8;  // at most: it's over once they've landed
 }
 
 // The strip zoomed out around the pointer, the dragged page in the hand and a gap where it would go.
@@ -4107,7 +4130,7 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
     TsubasaColumnView* c = _columns[key];
     if (c.superview == _columnsView && !c.hidden) c.hidden = YES;
   }
-  if (moving) [_host wake];
+  _moveMoving = moving;
 }
 
 // A page of the move where its springs have it: each frame sets it, so nothing restarts or catches up.

@@ -1715,6 +1715,14 @@ pub extern "C" fn tsubasa_core_page_place(p: *mut TsubasaCore, id: Id, before: I
     core(p).map_or(0, |c| u32::from(c.r.place(id, (before != 0).then_some(before))))
 }
 
+/// Puts everything on the strip where it's going, at once (the view layer animates it there).
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_arrive(p: *mut TsubasaCore) {
+    if let Some(c) = core(p) {
+        c.r.arrive();
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_core_page_width(p: *mut TsubasaCore, id: Id, width: u32) {
     let Some(c) = core(p) else { return };
