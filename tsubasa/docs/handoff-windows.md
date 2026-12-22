@@ -346,6 +346,18 @@ where a page's window, or what Chromium draws in it, isn't where its column is.
 - **Hovered links had no address.** The shared patch calls `g_target_url_hook` on the Mac only; it's
   called on Windows too now (in `windows-host.patch`). The other Mac-only uses in the shared patches are
   Mac features, and the picture-in-picture window's button shapes, which stay Chrome's on Windows.
+- **Closing the last page ended the browser.** Chrome closes a window with no tabs. The Mac's page host
+  keeps a blank tab Tsubasa doesn't show (`KeepWindowForLastClose`); Windows has it now too.
+- **Chrome's own window came up with a new-tab link.** Chrome shows a browser's window with each tab a
+  click opens. `g_hidden_window_hook` (in `BrowserView::Show`, `ShowInactive` and `Activate`) keeps it
+  hidden.
+- **A page's dialogs were invisible, and the page waited on them for good** (`alert`, `confirm`, a
+  site's sign-in, print). They opened in Chrome's hidden window. `PageWindow` is the host of its own
+  page's dialogs now, through `g_dialog_host_hook`.
+- **Quitting could leave the window up** when Chrome's hidden window was the one closed: its shutdown
+  had started before the tab strip went, and the page host kept its keep-alives.
+
+(`taskkill` without `/F` closes only the front window, which may be the mini window.)
 
 ### The patch
 

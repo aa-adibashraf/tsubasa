@@ -109,7 +109,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/page_host_win.cc
-@@ -0,0 +1,1554 @@
+@@ -0,0 +1,1672 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +//
@@ -142,6 +142,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "base/logging.h"
 +#include "base/memory/raw_ptr.h"
 +#include "base/no_destructor.h"
++#include "base/observer_list.h"
 +#include "base/path_service.h"
 +#include "base/scoped_observation.h"
 +#include "base/process/process.h"
@@ -187,6 +188,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "chrome/common/chrome_switches.h"
 +#include "chrome/common/pref_names.h"
 +#include "chrome/common/webui_url_constants.h"
++#include "components/constrained_window/modal_dialog_host_property.h"
 +#include "components/favicon/content/content_favicon_driver.h"
 +#include "components/favicon/core/favicon_driver_observer.h"
 +#include "components/find_in_page/find_result_observer.h"
@@ -212,6 +214,8 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "components/sessions/core/serialized_navigation_entry.h"
 +#include "components/sessions/core/serialized_user_agent_override.h"
 +#include "components/tabs/public/tab_interface.h"
++#include "components/web_modal/modal_dialog_host.h"
++#include "components/web_modal/web_contents_modal_dialog_host.h"
 +#include "content/public/browser/navigation_controller.h"
 +#include "content/public/browser/navigation_entry.h"
 +#include "content/public/browser/render_frame_host.h"
@@ -226,13 +230,16 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "third_party/metrics_proto/omnibox_event.pb.h"
 +#include "third_party/blink/public/common/storage_key/storage_key.h"
 +#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/aura/window.h"
 +#include "ui/display/win/screen_win.h"
 +#include "ui/gfx/image/image.h"
 +#include "ui/views/controls/native/native_view_host.h"
 +#include "ui/views/controls/webview/webview.h"
 +#include "ui/views/widget/desktop_aura/desktop_native_widget_aura.h"
 +#include "ui/views/widget/widget.h"
++#include "ui/views/widget/widget_observer.h"
 +#include "ui/views/win/hwnd_util.h"
++#include "url/url_constants.h"
 +
 +namespace tsubasa {
 +
@@ -472,7 +479,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +Host* g_host = nullptr;
 +
 +// A tab's page: a frameless widget showing the WebContents' view, its window in Tsubasa's column.
-+class PageWindow {
++class PageWindow : public web_modal::WebContentsModalDialogHost, public views::WidgetObserver {
 + public:
 +  explicit PageWindow(content::WebContents* contents) {
 +    widget_ = std::make_unique<views::Widget>();
@@ -487,6 +494,22 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +    host_ = widget_->SetContentsView(std::make_unique<views::NativeViewHost>());
 +    Attach(contents);
 +    widget_->ShowInactive();
++    widget_->AddObserver(this);
++    // Dialogs of the page's window as a whole ("Leave site?").
++    widget_->GetNativeWindow()->SetProperty(constrained_window::kModalDialogHostKey,
++                                            static_cast<web_modal::ModalDialogHost*>(this));
++  }
++
++  PageWindow(const PageWindow&) = delete;
++  PageWindow& operator=(const PageWindow&) = delete;
++
++  ~PageWindow() override {
++    // (None once its column was destroyed under it.)
++    if (gfx::NativeWindow window = widget_->GetNativeWindow()) {
++      window->ClearProperty(constrained_window::kModalDialogHostKey);
++    }
++    widget_->RemoveObserver(this);
++    dialogs_.Notify(&web_modal::ModalDialogHostObserver::OnHostDestroying);
 +  }
 +
 +  HWND hwnd() const { return views::HWNDForWidget(widget_.get()); }
@@ -498,9 +521,34 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +    host_->Attach(contents->GetNativeView());
 +  }
 +
++  // web_modal::WebContentsModalDialogHost: the page's dialogs, near its top, under Tsubasa's grip.
++  gfx::NativeView GetHostView() const override { return widget_->GetNativeView(); }
++  gfx::Point GetDialogPosition(const gfx::Size& size) override {
++    const gfx::Size page = widget_->GetClientAreaBoundsInScreen().size();
++    return gfx::Point(std::max((page.width() - size.width()) / 2, 0),
++                      std::clamp(page.height() - size.height(), 0, kDialogTop));
++  }
++  gfx::Size GetMaximumDialogSize() override {
++    gfx::Size page = widget_->GetClientAreaBoundsInScreen().size();
++    page.Enlarge(-2 * kDialogMargin, -kDialogTop - kDialogMargin);
++    page.SetToMax(gfx::Size(1, 1));
++    return page;
++  }
++  void AddObserver(web_modal::ModalDialogHostObserver* observer) override { dialogs_.AddObserver(observer); }
++  void RemoveObserver(web_modal::ModalDialogHostObserver* observer) override { dialogs_.RemoveObserver(observer); }
++
++  // views::WidgetObserver:
++  void OnWidgetBoundsChanged(views::Widget* widget, const gfx::Rect& bounds) override {
++    dialogs_.Notify(&web_modal::ModalDialogHostObserver::OnPositionRequiresUpdate);
++  }
++
 + private:
++  static constexpr int kDialogTop = 44;
++  static constexpr int kDialogMargin = 8;
++
 +  std::unique_ptr<views::Widget> widget_;
 +  raw_ptr<views::NativeViewHost> host_ = nullptr;
++  base::ObserverList<web_modal::ModalDialogHostObserver> dialogs_;
 +};
 +
 +// A permission prompt (notifications, location, camera...) as Tsubasa shows it: a card under the
@@ -714,6 +762,21 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +    // A page asking to be active (a click into it): Tsubasa's tab, in Tsubasa's window.
 +    tsubasa::g_activate_contents_hook = [](content::WebContents* contents) {
 +      return g_host && g_host->ActivateContents(contents);
++    };
++    // Chrome's window for these tabs stays hidden, and its dialogs for a page open in the page.
++    tsubasa::g_hidden_window_hook = [](const BrowserWindowInterface* browser) {
++      return g_host && browser && browser == g_host->browser_.get();
++    };
++    tsubasa::g_dialog_host_hook = [](const BrowserWindowInterface* browser,
++                                     content::WebContents* contents) -> web_modal::WebContentsModalDialogHost* {
++      if (!g_host || !browser || browser != g_host->browser_.get()) {
++        return nullptr;
++      }
++      if (!contents && g_host->model_) {
++        contents = g_host->model_->GetActiveWebContents();
++      }
++      auto it = g_host->pages_.find(contents);
++      return it != g_host->pages_.end() ? it->second.get() : nullptr;
 +    };
 +    // Permission prompts: Tsubasa's card under the page's grip (Chrome's bubble would anchor to the
 +    // hidden browser window).
@@ -978,7 +1041,30 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +
 +  void Close(uint64_t tab) {
 +    if (content::WebContents* contents = ContentsFor(tab)) {
++      KeepWindowForLastClose();
 +      model_->CloseWebContentsAt(model_->GetIndexOfWebContents(contents), TabCloseTypes::CLOSE_USER_GESTURE);
++    }
++  }
++
++  // The very last page is closing: Chrome would close its window (and Tsubasa quit). A blank tab
++  // Tsubasa doesn't show keeps it, as on macOS; the space is empty. The next page closes it.
++  void KeepWindowForLastClose() {
++    if (!browser_ || !model_ || model_->count() != 1 || model_->closing_all() || placeholder_) {
++      return;
++    }
++    adding_placeholder_ = true;
++    placeholder_ = chrome::AddAndReturnTabAt(browser_, GURL(url::kAboutBlankURL), -1, /*foreground=*/false);
++    adding_placeholder_ = false;
++  }
++
++  void ClosePlaceholder() {
++    if (!placeholder_ || !model_ || model_->count() < 2) {
++      return;
++    }
++    const int index = model_->GetIndexOfWebContents(placeholder_);
++    placeholder_ = nullptr;
++    if (index != TabStripModel::kNoTab) {
++      model_->CloseWebContentsAt(index, TabCloseTypes::CLOSE_NONE);
 +    }
 +  }
 +
@@ -1282,6 +1368,18 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +                              const TabStripSelectionChange& selection) override {
 +    if (change.type() == TabStripModelChange::kInserted) {
 +      for (const auto& added : change.GetInsert()->contents) {
++        if (adding_placeholder_) {
++          placeholder_ = added.contents;
++          continue;  // not a page
++        }
++        if (placeholder_) {
++          // A page again: the blank tab that kept the window goes.
++          base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce([] {
++            if (g_host) {
++              g_host->ClosePlaceholder();
++            }
++          }));
++        }
 +        const uint64_t id = IdOf(added.contents);
 +        auto page = std::make_unique<PageWindow>(added.contents);
 +        const HWND hwnd = page->hwnd();
@@ -1316,6 +1414,14 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +        api_.freeze_store(win_, 1);
 +      }
 +      for (const auto& removed : change.GetRemove()->contents) {
++        if (removed.contents == placeholder_) {
++          placeholder_ = nullptr;
++          continue;
++        }
++        // (ClosePlaceholder forgets it before closing it: never one of Tsubasa's pages.)
++        if (!pages_.contains(removed.contents)) {
++          continue;
++        }
 +        const uint64_t id = IdOf(removed.contents);
 +        watches_.erase(removed.contents);
 +        if (extras_) {
@@ -1330,6 +1436,10 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +    } else if (change.type() == TabStripModelChange::kReplaced) {
 +      // Chrome discards a tab by swapping its contents for an unloaded one: same tab, same id.
 +      const auto* replace = change.GetReplace();
++      if (replace->old_contents == placeholder_) {
++        placeholder_ = replace->new_contents;
++        return;
++      }
 +      const uint64_t id = IdOf(replace->new_contents);
 +      auto it = pages_.find(replace->old_contents);
 +      if (it != pages_.end()) {
@@ -1347,7 +1457,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +      }
 +      PushDevTools(replace->new_contents);
 +    }
-+    if (selection.active_tab_changed() && selection.new_contents) {
++    if (selection.active_tab_changed() && selection.new_contents && selection.new_contents != placeholder_) {
 +      api_.tab_activated(win_, IdOf(selection.new_contents));
 +      AlignBrowserWindow();
 +    }
@@ -1355,11 +1465,17 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +
 +  void OnTabStripModelDestroyed(TabStripModel* model) override {
 +    extras_.reset();
++    placeholder_ = nullptr;
 +    model_ = nullptr;
 +    browser_ = nullptr;
++    // Chrome's hidden window can be the one that was closed (Windows asking every window of the app
++    // to close): shutdown has started by now, and these would hold a browser without pages open.
++    if (const HWND top = api_.hwnd(win_)) {
++      ::ShowWindow(top, SW_HIDE);
++    }
++    profile_keep_alive_.reset();
++    keep_alive_.reset();
 +    if (!browser_shutdown::HasShutdownStarted()) {
-+      profile_keep_alive_.reset();
-+      keep_alive_.reset();
 +      chrome::AttemptExit();
 +    }
 +  }
@@ -1370,6 +1486,8 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  raw_ptr<TsubasaWin> win_ = nullptr;
 +  raw_ptr<BrowserWindowInterface> browser_ = nullptr;
 +  raw_ptr<TabStripModel> model_ = nullptr;
++  raw_ptr<content::WebContents> placeholder_ = nullptr;
++  bool adding_placeholder_ = false;
 +  std::map<content::WebContents*, std::unique_ptr<PageWindow>> pages_;
 +  std::map<content::WebContents*, std::unique_ptr<TabWatch>> watches_;
 +  // The developer tools shown beside pages, by tab: their contents (only compared) and window.
@@ -1887,7 +2005,24 @@ Index: src/chrome/browser/tsubasa/navigate_hook.h
 ===================================================================
 --- src.orig/chrome/browser/tsubasa/navigate_hook.h
 +++ src/chrome/browser/tsubasa/navigate_hook.h
-@@ -52,6 +52,12 @@
+@@ -13,11 +13,16 @@
+ #include "base/memory/scoped_refptr.h"
+ 
+ struct NavigateParams;
++class BrowserWindowInterface;
+ class GURL;
+ 
+ namespace content {
+ class SiteInstance;
+ class WebContents;
++}
++
++namespace web_modal {
++class WebContentsModalDialogHost;
+ }
+ 
+ namespace tsubasa {
+@@ -52,6 +57,25 @@
  using TargetURLHook = bool (*)(content::WebContents* contents, const GURL& url);
  inline TargetURLHook g_target_url_hook = nullptr;
  
@@ -1896,6 +2031,19 @@ Index: src/chrome/browser/tsubasa/navigate_hook.h
 +// keeps hidden (Windows). Null when Tsubasa isn't running.
 +using ActivateContentsHook = bool (*)(content::WebContents* contents);
 +inline ActivateContentsHook g_activate_contents_hook = nullptr;
++
++// Whether `browser`'s window is the one Tsubasa keeps hidden (Windows): it's never shown or
++// activated (Chrome shows a browser's window with each new tab a click opens). Null when Tsubasa
++// isn't running.
++using HiddenWindowHook = bool (*)(const BrowserWindowInterface* browser);
++inline HiddenWindowHook g_hidden_window_hook = nullptr;
++
++// Where `browser`'s dialogs for a page go (alert, confirm, a site's sign-in, print; no `contents`:
++// the active page): the window Tsubasa shows the page in, or null for Chrome's own window. Null
++// when Tsubasa isn't running.
++using DialogHostHook = web_modal::WebContentsModalDialogHost* (*)(const BrowserWindowInterface* browser,
++                                                                  content::WebContents* contents);
++inline DialogHostHook g_dialog_host_hook = nullptr;
 +
  }  // namespace tsubasa
  
@@ -4353,3 +4501,80 @@ Index: src/chrome/browser/tsubasa/shield_win.cc
 +}
 +
 +}  // namespace tsubasa
+Index: src/chrome/browser/ui/views/frame/browser_view.cc
+===================================================================
+--- src.orig/chrome/browser/ui/views/frame/browser_view.cc
++++ src/chrome/browser/ui/views/frame/browser_view.cc
+@@ -70,6 +70,7 @@
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
+ #include "chrome/browser/translate/chrome_translate_client.h"
++#include "chrome/browser/tsubasa/navigate_hook.h"  // nogncheck
+ #include "chrome/browser/ui/accelerator_table.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/actions/chrome_action_properties.h"
+@@ -1637,6 +1638,12 @@
+ // BrowserView, BrowserWindow implementation:
+ 
+ void BrowserView::Show() {
++  // Tsubasa: its hidden browser window stays hidden
++  // (chrome/browser/tsubasa/navigate_hook.h).
++  if (tsubasa::g_hidden_window_hook &&
++      tsubasa::g_hidden_window_hook(browser_)) {
++    return;
++  }
+   // Attempts to show closed windows should no-op.
+   if (browser_widget_->IsClosed()) {
+     return;
+@@ -1702,6 +1709,12 @@
+ }
+ 
+ void BrowserView::ShowInactive() {
++  // Tsubasa: its hidden browser window stays hidden
++  // (chrome/browser/tsubasa/navigate_hook.h).
++  if (tsubasa::g_hidden_window_hook &&
++      tsubasa::g_hidden_window_hook(browser_)) {
++    return;
++  }
+   if (!browser_widget_->IsVisible()) {
+     browser_widget_->ShowInactive();
+   }
+@@ -1740,6 +1753,12 @@
+ }
+ 
+ void BrowserView::Activate() {
++  // Tsubasa: its hidden browser window stays hidden
++  // (chrome/browser/tsubasa/navigate_hook.h).
++  if (tsubasa::g_hidden_window_hook &&
++      tsubasa::g_hidden_window_hook(browser_)) {
++    return;
++  }
+   if (browser_widget_->IsClosed()) {
+     // Since the activation is asynchronous, it's possible that the browser has
+     // been closed before the activation is ready, in this case, we don't have
+@@ -3471,11 +3490,25 @@
+ }
+ 
+ WebContentsModalDialogHost* BrowserView::GetWebContentsModalDialogHost() {
++  // Tsubasa: a page's dialogs open in the window it's shown in.
++  if (WebContentsModalDialogHost* host =
++          tsubasa::g_dialog_host_hook
++              ? tsubasa::g_dialog_host_hook(browser_, nullptr)
++              : nullptr) {
++    return host;
++  }
+   return GetBrowserViewLayout()->GetWebContentsModalDialogHost();
+ }
+ 
+ WebContentsModalDialogHost* BrowserView::GetWebContentsModalDialogHostFor(
+     content::WebContents* web_contents) {
++  // Tsubasa: a page's dialogs open in the window it's shown in.
++  if (WebContentsModalDialogHost* host =
++          tsubasa::g_dialog_host_hook
++              ? tsubasa::g_dialog_host_hook(browser_, web_contents)
++              : nullptr) {
++    return host;
++  }
+   ContentsContainerView* const contents_container_view =
+       multi_contents_view_->GetContentsContainerViewFor(web_contents);
+   // `contents_container_view` can be null in cases where a modal dialog is
