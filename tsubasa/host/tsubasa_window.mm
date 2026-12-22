@@ -245,6 +245,8 @@ BOOL TsubasaCanNameDownloads(void) {
   NSMutableArray<NSNumber*>* _mediaOrder;  // oldest first
   NSMutableDictionary<NSNumber*, NSObject*>* _mediaLeaving;  // pages whose player goes after a moment
   NSMutableDictionary<NSNumber*, NSView*>* _devtools;           // DevTools frontends, by tab
+  NSMutableDictionary<NSNumber*, NSView*>* _sides;              // extensions' side panels, by tab
+  CGFloat _sideWidth;  // as _devWidth
   NSMutableDictionary<NSNumber*, NSDictionary*>* _developer;    // developer settings, by tab
   NSMutableDictionary<NSNumber*, NSDictionary*>* _shield;       // the shield on each page, by tab
   NSMutableSet<NSNumber*>* _pipAuto;     // pages Tsubasa floated (or tried to) when they left the screen
@@ -369,6 +371,8 @@ static void TsubasaSilenceChromeTooltips(NSWindow* host) {
   _extensions = @[];
   _media = [NSMutableDictionary dictionary];
   _devtools = [NSMutableDictionary dictionary];
+  _sides = [NSMutableDictionary dictionary];
+  _sideWidth = -1;
   _devWidth = -1;
   _inspecting = [NSMutableSet set];
   _developer = [NSMutableDictionary dictionary];
@@ -1404,6 +1408,77 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   [self wake];
 }
 
+// --- Extensions' side panels ---
+
+- (void)setTab:(TsubasaTab)tab side:(NSView*)view extension:(NSString*)extensionId name:(NSString*)name {
+  if (!_core || !view) return;
+  NSView* had = _sides[@(tab)];
+  if (view == had) return;
+  _sides[@(tab)] = view;
+  NSImage* icon = nil;
+  for (NSDictionary* e in _extensions) {
+    if ([e[@"id"] isEqual:extensionId]) icon = e[@"icon"];
+  }
+  [_strip setSide:view name:name icon:icon forTab:tab];
+  if (!had) tsubasa_core_tab_side(_core, tab, static_cast<float>(_sideWidth));
+  // From Peek or the mini window, the page goes into the strip, where the drawer has room.
+  if (tab == _overlays.peekTab || tab == _overlays.miniTab) tsubasa_core_tab_float(_core, tab, 0);
+  _needsLists = YES;
+  [self wake];
+}
+
+- (void)closeSide:(NSView*)view {
+  if (!_core || !view) return;
+  NSNumber* tab = [_sides allKeysForObject:view].firstObject;
+  if (!tab) return;
+  [_sides removeObjectForKey:tab];
+  [_strip setSide:nil name:nil icon:nil forTab:tab.unsignedLongLongValue];
+  tsubasa_core_tab_side(_core, tab.unsignedLongLongValue, 0);
+  _needsLists = YES;
+  [self wake];
+}
+
+- (void)sideWidthChosen:(CGFloat)width {
+  _sideWidth = width > 0 ? width : -1;
+}
+
+- (void)closeSideOfTab:(TsubasaTab)tab {
+  NSView* view = _sides[@(tab)];
+  id<TsubasaWindowDelegate> d = self.delegate;
+  if (view && [d respondsToSelector:@selector(tsubasaCloseSide:)]) [d tsubasaCloseSide:view];
+}
+
+// --- Moving a page by its grip ---
+
+- (void)beginMovingTab:(TsubasaTab)tab from:(NSPoint)windowPoint {
+  TsubasaCloseSiteCard();
+  [_strip beginMove:tab from:[_root convertPoint:windowPoint fromView:nil]];
+}
+
+- (void)moveTabTo:(NSPoint)windowPoint {
+  [_strip moveTo:[_root convertPoint:windowPoint fromView:nil]];
+}
+
+- (void)moveTab:(TsubasaTab)tab by:(int)step {
+  std::vector<TsubasaPageInfo> pages(1024);
+  pages.resize(tsubasa_core_pages(_core, 0, pages.data(), 1024));
+  std::erase_if(pages, [](const TsubasaPageInfo& p) { return (p.flags & (kTsubasaPagePeek | kTsubasaPageMini | kTsubasaPageClosing)) != 0; });
+  for (size_t i = 0; i < pages.size(); ++i) {
+    if (pages[i].id != tab) continue;
+    if (step < 0 && i > 0) tsubasa_core_page_place(_core, tab, pages[i - 1].id);
+    if (step > 0 && i + 1 < pages.size()) tsubasa_core_page_place(_core, tab, i + 2 < pages.size() ? pages[i + 2].id : 0);
+    break;
+  }
+  _needsLists = YES;
+  [self wake];
+}
+
+- (void)endMovingTab:(BOOL)drop {
+  [_strip endMove:drop];
+  _needsLists = YES;
+  [self wake];
+}
+
 - (void)setTab:(TsubasaTab)tab developer:(NSDictionary*)state {
   if (!state) return;
   _developer[@(tab)] = [state copy];
@@ -2078,6 +2153,33 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
           }
         }
       done:;
+      } else if ([what hasPrefix:@"ext="]) {
+        // An extension's button, by its name.
+        said = @"no such extension";
+        for (NSDictionary* e in me->_extensions) {
+          if (![e[@"name"] isEqual:[what substringFromIndex:4]]) continue;
+          [me.delegate tsubasaExtension:e[@"id"] action:0];
+          said = @"pressed";
+        }
+      } else if ([what isEqualToString:@"side"]) {
+        // The side panels showing: their page, and their frame in the window.
+        for (NSNumber* t in me->_sides) {
+          NSView* v = me->_sides[t];
+          const NSRect f = v.window ? [v convertRect:v.bounds toView:nil] : NSZeroRect;
+          said = [said stringByAppendingFormat:@"[page %@ of %u: %@, page at %@]", t, [me tsubasaTestPageCount], NSStringFromRect(f), NSStringFromRect([me windowFrameOfTab:t.unsignedLongLongValue])];
+        }
+      } else if ([what isEqualToString:@"peek"]) {
+        [me peekTab:tab];
+      } else if ([what isEqualToString:@"sideclose"]) {
+        for (NSNumber* t in [me->_sides copy]) [me closeSideOfTab:t.unsignedLongLongValue];
+      } else if ([what isEqualToString:@"next"]) {
+        // The next page takes the focus.
+        NSArray<NSString*>* order = [[me tsubasaTestOrder] componentsSeparatedByString:@" "];
+        const NSUInteger i = [order indexOfObject:[NSString stringWithFormat:@"%llu", tab]];
+        if (i != NSNotFound) tsubasa_core_focus(me->_core, order[(i + 1) % order.count].longLongValue);
+        [me wake];
+      } else if ([what isEqualToString:@"panel"]) {
+        said = me->_panel.shown ? @"open" : @"closed";
       } else if ([what isEqualToString:@"close"]) {
         [me->_window performClose:nil];
       } else if ([what hasPrefix:@"snap="]) {
@@ -2108,6 +2210,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   TsubasaStartShield([path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Shield"]);
   // Once per launch, with the real browser (not tests or benches, which have no store).
   TsubasaStartUpdates();
+  TsubasaStartCrashReports();
   {
     // Unseen pages go to sleep: a look every 5 minutes. TSUBASA_TEST_AUTOSLEEP=<s> looks every 2 s,
     // for pages out of sight that long, and says how many.
@@ -2342,6 +2445,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   [_fitGaveUp removeObjectForKey:@(tab)];
   TsubasaLoginAssistTabClosed(_logins, tab);
   [_devtools removeObjectForKey:@(tab)];
+  [_sides removeObjectForKey:@(tab)];
   [_developer removeObjectForKey:@(tab)];
   [_strip removeTab:tab];
   [_favicons removeObjectForKey:@(tab)];
@@ -2704,6 +2808,12 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
   } else {
     [_strip setFindResultIn:tab ordinal:ordinal count:count];
   }
+}
+
+- (void)showNewPage {
+  if (!_core) return;
+  tsubasa_core_panel_open(_core, 0);
+  [self wake];
 }
 
 - (void)showHistory {
@@ -3900,6 +4010,10 @@ static NSString* TsubasaClipboardText(void) {
   }
   // Esc lets go of pages picked in the tab bar.
   if (!panel && key == kKeyEscape && [_bar clearPicked]) return YES;
+  if (key == kKeyEscape && _strip.movingTab) {
+    [self endMovingTab:NO];
+    return YES;
+  }
   if (!panel && key == kKeyEscape && _strip.overviewShown) {
     [_strip setOverview:NO look:_look];
     return YES;

@@ -90,6 +90,7 @@ typedef struct {
   TsubasaRgb fav_rgb;
   float dev;          // the developer pane's room after the page this frame (0: none)
   float dev_w;        // the room it's opening to (0: closing or closed)
+  float side_w;       // how much of dev_w is an extension's side panel (after the developer tools)
 } TsubasaPageInfo;
 
 typedef struct {
@@ -399,6 +400,9 @@ void tsubasa_core_tab_float(TsubasaCore*, TsubasaId id, uint32_t float_);
 void tsubasa_core_tab_devtools(TsubasaCore*, TsubasaId id, float width);
 // Dragging the developer drawer's far edge: its width (points) follows at once, without a spring.
 void tsubasa_core_tab_devtools_drag(TsubasaCore*, TsubasaId id, float width);
+// An extension's side panel beside a page, after its developer tools: the same two calls.
+void tsubasa_core_tab_side(TsubasaCore*, TsubasaId id, float width);
+void tsubasa_core_tab_side_drag(TsubasaCore*, TsubasaId id, float width);
 // Opens text (an address or a search) as a new page right of the focused one.
 void tsubasa_core_open(TsubasaCore*, const char* text);
 // A link from another app (Tsubasa as the default browser): opens in the mini window.

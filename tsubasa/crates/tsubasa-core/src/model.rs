@@ -160,6 +160,8 @@ pub struct Page {
     /// strip makes room for it. 0: closed; otherwise the pane's visible width (points), or
     /// `DEV_DEFAULT` for the default (`dev_width`).
     pub devtools: f32,
+    /// An extension's side panel beside the page: as `devtools` (0 none, `DEV_DEFAULT`, or a width).
+    pub side: f32,
     /// Unread items its title shows ("(3) Inbox"), and how many there were when its space was last
     /// in front: more than that is something new to check (a dot on the spaces button).
     pub unread: u32,
@@ -231,6 +233,16 @@ pub fn dev_width(devtools: f32, avail: f32) -> f32 {
     } else {
         devtools.clamp(DEV_MIN, DEV_MAX.min(avail * 0.8)).round()
     }
+}
+
+/// The room an extension's side panel takes beside its page.
+pub fn side_width(side: f32, avail: f32) -> f32 {
+    if side < 0.0 { 400.0f32.min(avail * 0.8).round() } else { dev_width(side, avail) }
+}
+
+/// A page's drawers: its developer tools, then its side panel.
+pub fn drawer_width(p: &Page, avail: f32) -> f32 {
+    dev_width(p.devtools, avail) + side_width(p.side, avail)
 }
 
 impl Page {
@@ -1110,6 +1122,7 @@ impl Model {
                         && p.loading.is_none()
                         && p.float == Float::None
                         && p.devtools == 0.0
+                        && p.side == 0.0
                 })
             })
             .map(|p| p.id)

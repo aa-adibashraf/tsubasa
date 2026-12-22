@@ -2,7 +2,7 @@
 //! scrolling, y from the strip area's top). Pure maths, shared by both hosts: tsubasa-dev draws
 //! stand-in pages at these rects; Helium moves each page's native view to them.
 
-use crate::model::{COMFORT_WIDTH, FolderId, Metrics, PageId, Space, Width, dev_width};
+use crate::model::{COMFORT_WIDTH, FolderId, Metrics, PageId, Space, Width, drawer_width};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -108,7 +108,7 @@ pub fn layout(space: &Space, m: &Metrics, strip_w: f32, strip_h: f32) -> Layout 
                         x += m.gap;
                     }
                     let w = col_width(q.width, avail, m.gap);
-                    let dev = dev_width(q.devtools, avail);
+                    let dev = drawer_width(q, avail);
                     out.cols.push(Col { id: q.id, rect: Rect { x, y, w, h }, hidden: false, dev });
                     x += w + dev;
                 }
@@ -128,7 +128,7 @@ pub fn layout(space: &Space, m: &Metrics, strip_w: f32, strip_h: f32) -> Layout 
             continue;
         } else {
             let w = col_width(p.width, avail, m.gap);
-            let dev = dev_width(p.devtools, avail);
+            let dev = drawer_width(p, avail);
             out.cols.push(Col { id: p.id, rect: Rect { x, y: top, w, h: bottom - top }, hidden: false, dev });
             x += w + dev + m.gap;
             if p.pinned && pages.get(i + 1).is_some_and(|n| !n.pinned) {

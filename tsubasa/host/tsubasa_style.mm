@@ -237,6 +237,33 @@ CATransform3D TsubasaScaleAboutCentre(CGSize size, CGFloat scale, CGFloat dy) {
 }
 @end
 
+// The words showing in a view: its labels, not a favicon's letter, a shortcut's keycaps or the words
+// of a control inside it.
+static void TsubasaWordsIn(NSView* view, NSMutableArray<NSString*>* out) {
+  for (NSView* v in view.subviews) {
+    if (v.hidden || [v isKindOfClass:TsubasaControl.class] || [v isKindOfClass:TsubasaFavicon.class] ||
+        [v.identifier isEqualToString:@"keycaps"]) {
+      continue;
+    }
+    if ([v isKindOfClass:NSTextField.class]) {
+      NSString* s = [((NSTextField*)v).stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+      if (s.length) [out addObject:s];
+    } else {
+      TsubasaWordsIn(v, out);
+    }
+  }
+}
+static void TsubasaControlsIn(NSView* view, NSMutableArray<TsubasaControl*>* out) {
+  for (NSView* v in view.subviews) {
+    if (v.hidden) continue;
+    if ([v isKindOfClass:TsubasaControl.class]) {
+      if (((TsubasaControl*)v).action) [out addObject:(TsubasaControl*)v];
+    } else {
+      TsubasaControlsIn(v, out);
+    }
+  }
+}
+
 @implementation TsubasaControl {
   BOOL _pressed;
 }
@@ -246,6 +273,7 @@ CATransform3D TsubasaScaleAboutCentre(CGSize size, CGFloat scale, CGFloat dy) {
     self.wantsLayer = YES;
     self.layer.cornerCurve = kCACornerCurveContinuous;
     _pressScale = 0.94;
+    self.accessibilityRole = NSAccessibilityButtonRole;
     _enabled = YES;
     _cornerRadius = 8;
     self.layer.cornerRadius = 8;
@@ -309,6 +337,62 @@ CATransform3D TsubasaScaleAboutCentre(CGSize size, CGFloat scale, CGFloat dy) {
   if (self.onHover) self.onHover(self, hovered);
 }
 
+// --- VoiceOver ---
+//
+// A control is a button, called by the label its owner gave it, else by the words in it, else by its
+// tooltip (without the shortcut at its end). The controls inside it are its actions.
+
+- (BOOL)isAccessibilityElement {
+  return self.action != nil;
+}
+- (BOOL)isAccessibilityEnabled {
+  return _enabled;
+}
+- (NSString*)accessibilityLabel {
+  NSString* given = [super accessibilityLabel];
+  if (given.length) return given;
+  NSMutableArray<NSString*>* words = [NSMutableArray array];
+  TsubasaWordsIn(self, words);
+  if (words.count) return [words componentsJoinedByString:@", "];
+  NSString* tip = [self.toolTip componentsSeparatedByString:@"\n"].firstObject;
+  const NSRange keys = [tip rangeOfString:@" (" options:NSBackwardsSearch];
+  return keys.location != NSNotFound && [tip hasSuffix:@")"] ? [tip substringToIndex:keys.location] : tip;
+}
+- (NSString*)accessibilityHelp {
+  return [self.toolTip isEqualToString:self.accessibilityLabel] ? nil : self.toolTip;
+}
+- (NSArray*)accessibilityChildren {
+  // Only what can be typed in (a name being changed).
+  NSMutableArray* fields = [NSMutableArray array];
+  for (NSView* v in self.subviews) {
+    if (!v.hidden && [v isKindOfClass:NSTextField.class] && ((NSTextField*)v).editable) [fields addObject:v];
+  }
+  return NSAccessibilityUnignoredChildren(fields);
+}
+- (BOOL)accessibilityPerformPress {
+  if (!_enabled || !self.action) return NO;
+  self.action(self);
+  return YES;
+}
+- (BOOL)accessibilityPerformShowMenu {
+  NSMenu* menu = self.menuProvider ? self.menuProvider() : nil;
+  if (!menu) return NO;
+  [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSMaxY(self.bounds)) inView:self];
+  return YES;
+}
+- (NSArray<NSAccessibilityCustomAction*>*)accessibilityCustomActions {
+  NSMutableArray<TsubasaControl*>* inner = [NSMutableArray array];
+  TsubasaControlsIn(self, inner);
+  NSMutableArray* actions = [NSMutableArray array];
+  for (TsubasaControl* c in inner) {
+    NSString* name = c.accessibilityLabel;
+    if (!name.length) continue;
+    __weak TsubasaControl* weak = c;
+    [actions addObject:[[NSAccessibilityCustomAction alloc] initWithName:name handler:^BOOL { return [weak accessibilityPerformPress]; }]];
+  }
+  return actions;
+}
+
 - (void)setPressed:(BOOL)pressed {
   if (pressed == _pressed) return;
   _pressed = pressed;
@@ -363,6 +447,13 @@ CATransform3D TsubasaScaleAboutCentre(CGSize size, CGFloat scale, CGFloat dy) {
   NSImageView* _image;
   NSTextField* _letter;
 }
+// A picture of what its row or tab already says.
+- (BOOL)isAccessibilityElement {
+  return NO;
+}
+- (NSArray*)accessibilityChildren {
+  return @[];
+}
 
 - (instancetype)initWithFrame:(NSRect)frame {
   if ((self = [super initWithFrame:frame])) {
@@ -412,6 +503,7 @@ CATransform3D TsubasaScaleAboutCentre(CGSize size, CGFloat scale, CGFloat dy) {
 
 NSView* TsubasaKeycaps(NSString* keys, const TsubasaLook& look, CGFloat height) {
   TsubasaPassView* row = [[TsubasaPassView alloc] initWithFrame:NSZeroRect];
+  row.identifier = @"keycaps";
   CGFloat x = 0;
   for (NSString* k in [keys componentsSeparatedByString:@" "]) {
     if (!k.length) continue;
@@ -492,6 +584,8 @@ BOOL TsubasaForgetForeignResponder(NSWindow* window) {
     TsubasaControl* c = [[TsubasaControl alloc] initWithFrame:NSMakeRect(x, inset, w, ih)];
     c.cornerRadius = ih / 2;
     c.pressScale = 0.96;
+    c.accessibilityRole = NSAccessibilityRadioButtonRole;
+    c.accessibilityValue = @NO;
     NSTextField* l = labels[i];
     const CGFloat lh = l.intrinsicContentSize.height;
     l.frame = NSMakeRect(0, (ih - lh) / 2, w, lh);
@@ -509,6 +603,8 @@ BOOL TsubasaForgetForeignResponder(NSWindow* window) {
   }
   _items = items;
   _labels = labels;
+  self.accessibilityElement = YES;
+  self.accessibilityRole = NSAccessibilityRadioGroupRole;
   self.frameSize = NSMakeSize(x + inset, h);
   _track.frame = self.bounds;
   _track.layer.cornerRadius = h / 2;
@@ -546,6 +642,7 @@ BOOL TsubasaForgetForeignResponder(NSWindow* window) {
   _selected = index;
   const NSRect to = _items[static_cast<NSUInteger>(index)].frame;
   for (NSUInteger i = 0; i < _labels.count; ++i) {
+    _items[i].accessibilityValue = @(static_cast<NSInteger>(i) == index);
     _labels[i].textColor = static_cast<NSInteger>(i) == index ? NSColor.labelColor : NSColor.secondaryLabelColor;
   }
   if (!animated || NSIsEmptyRect(_lens.frame)) {

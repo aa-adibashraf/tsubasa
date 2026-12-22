@@ -1,0 +1,468 @@
+Index: src/chrome/browser/app_controller_mac.mm
+===================================================================
+--- src.orig/chrome/browser/app_controller_mac.mm
++++ src/chrome/browser/app_controller_mac.mm
+@@ -74,6 +74,7 @@
+ #include "chrome/browser/shortcuts/chrome_webloc_file.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/task_manager/task_manager_metrics_recorder.h"
++#include "chrome/browser/tsubasa/window_hook.h"
+ #include "chrome/browser/ui/browser_command_controller.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_live_tab_context.h"
+@@ -1755,6 +1756,11 @@ class AppControllerProfileObserver : pub
+       }
+       [[fallthrough]];  // To create new window.
+     case IDC_NEW_WINDOW:
++      // Tsubasa: a new page in its window (a window first if it's gone).
++      if (tsubasa::g_new_page_hook &&
++          tsubasa::g_new_page_hook(tsubasa::OwnWindow(profile))) {
++        break;
++      }
+       CreateBrowser(profile->GetOriginalProfile());
+       break;
+     case IDC_FOCUS_LOCATION:
+@@ -1968,7 +1974,10 @@ class AppControllerProfileObserver : pub
+   NSMenu* mainMenu = [NSApp mainMenu];
+   NSMenuItem* profileMenu = [mainMenu itemWithTag:IDC_PROFILE_MAIN_MENU];
+ 
+-  if (!profiles::IsMultipleProfilesEnabled()) {
++  // Tsubasa has spaces with their own logins; another Chrome profile would open in a plain
++  // Chromium window.
++  if (!profiles::IsMultipleProfilesEnabled() || tsubasa::g_extension_window_hook ||
++      base::CommandLine::ForCurrentProcess()->HasSwitch("tsubasa-browser")) {
+     [mainMenu removeItem:profileMenu];
+     return;
+   }
+Index: src/chrome/browser/extensions/api/identity/web_auth_flow.cc
+===================================================================
+--- src.orig/chrome/browser/extensions/api/identity/web_auth_flow.cc
++++ src/chrome/browser/extensions/api/identity/web_auth_flow.cc
+@@ -26,6 +26,7 @@
+ #include "chrome/browser/infobars/infobar_features.h"
+ #include "chrome/browser/infobars/infobar_spec.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/tsubasa/window_hook.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -104,7 +105,12 @@ WebAuthFlow::~WebAuthFlow() {
+       web_contents()
+           ? browser_window_util::GetBrowserForTabContents(*web_contents())
+           : nullptr;
+-  if (popup_browser) {
++  if (popup_browser && tsubasa::IsOwnWindow(popup_browser)) {
++    // Tsubasa: it's a page in Peek there, not a window: only the page closes.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&content::WebContents::ClosePage,
++                                  web_contents()->GetWeakPtr()));
++  } else if (popup_browser) {
+     popup_browser->GetWindow()->Close();
+   }
+ 
+@@ -293,6 +299,19 @@ bool WebAuthFlow::DisplayAuthPageInPopup
+     return false;
+   }
+ 
++  // Tsubasa: an extension's sign-in is a page in Peek, not a plain Chromium window.
++  if (BrowserWindowInterface* own = tsubasa::InsteadOfNewWindow(profile_)) {
++    content::WebContents* contents = web_contents_.get();
++    own->GetTabStripModel()->AddWebContents(
++        std::move(web_contents_), /*index=*/-1,
++        ui::PageTransition::PAGE_TRANSITION_AUTO_TOPLEVEL,
++        AddTabTypes::ADD_ACTIVE);
++    if (tsubasa::g_peek_contents_hook) {
++      tsubasa::g_peek_contents_hook(contents);
++    }
++    return true;
++  }
++
+ #if BUILDFLAG(ENABLE_EXTENSIONS)
+   BrowserWindowCreateParams browser_params(BrowserWindowInterface::TYPE_POPUP,
+                                            profile_, user_gesture_);
+@@ -524,7 +543,12 @@ void WebAuthFlow::OnProfileWillBeDestroy
+       web_contents()
+           ? browser_window_util::GetBrowserForTabContents(*web_contents())
+           : nullptr;
+-  if (popup_browser) {
++  if (popup_browser && tsubasa::IsOwnWindow(popup_browser)) {
++    // Tsubasa: it's a page in Peek there, not a window: only the page closes.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&content::WebContents::ClosePage,
++                                  web_contents()->GetWeakPtr()));
++  } else if (popup_browser) {
+     popup_browser->GetWindow()->Close();
+   }
+ 
+Index: src/chrome/browser/extensions/api/tabs/windows_api.cc
+===================================================================
+--- src.orig/chrome/browser/extensions/api/tabs/windows_api.cc
++++ src/chrome/browser/extensions/api/tabs/windows_api.cc
+@@ -33,6 +33,7 @@
+ #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/tab_list/tab_list_interface.h"
++#include "chrome/browser/tsubasa/window_hook.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+@@ -713,6 +714,25 @@ ExtensionFunction::ResponseAction Window
+     }
+   }
+ 
++  // Tsubasa: a page taken "to a new window" stays where it is, in the only window there is
++  // (tsubasa/window_hook.h); the extension gets that window, with any other pages it asked for.
++  if (source_window && !is_locked_fullscreen) {
++    BrowserWindowInterface* own = source_window->GetBrowserWindowInterface();
++    if (tsubasa::IsOwnWindow(own)) {
++      for (const GURL& url : urls_) {
++        NavigateParams navigate_params(own, url, ui::PAGE_TRANSITION_LINK);
++        navigate_params.disposition = WindowOpenDisposition::kNewForegroundTab;
++        navigate_params.web_app_navigation_data.emplace();
++        navigate_params.web_app_navigation_data
++            ->SetNavigationCapturingForceOff(true);
++        Navigate(&navigate_params);
++      }
++      return RespondNow(
++          WithArguments(ExtensionTabUtil::CreateWindowValueForExtension(
++              *own, extension(), WindowController::kPopulateTabs,
++              source_context_type())));
++    }
++  }
+   // Create a new BrowserWindow if possible.
+   if (GetBrowserWindowCreationStatusForProfile(*window_profile) !=
+       BrowserWindowInterface::CreationStatus::kOk) {
+Index: src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+===================================================================
+--- src.orig/chrome/browser/renderer_context_menu/render_view_context_menu.cc
++++ src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+@@ -115,6 +115,7 @@
+ #include "chrome/browser/translate/chrome_translate_client.h"
+ #include "chrome/browser/tsubasa/extension_window_hook.h"
+ #include "chrome/browser/translate/translate_service.h"
++#include "chrome/browser/tsubasa/window_hook.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+@@ -3065,6 +3066,10 @@ void RenderViewContextMenu::AppendMediaR
+ }
+ 
+ void RenderViewContextMenu::AppendReadAnythingItem() {
++  // Tsubasa has its own Reader; Chrome's opens in its side panel.
++  if (tsubasa::IsOwnWindow(GetBrowser())) {
++    return;
++  }
+   if (menu_model_.GetIndexOfCommandId(IDC_CONTENT_CONTEXT_OPEN_IN_READING_MODE)
+           .has_value()) {
+     return;
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -27,6 +27,7 @@
+ #include "chrome/browser/printing/print_view_manager_common.h"
+ #include "components/policy/core/common/policy_pref_names.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/tsubasa/window_hook.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+ #include "third_party/blink/public/mojom/window_features/window_features.mojom.h"
+@@ -2756,8 +2757,11 @@ void PageHost::AttachToBrowser(Profile*
+   if (@available(macOS 14, *)) {
+     const base::CommandLine& command_line =
+         *base::CommandLine::ForCurrentProcess();
+-    BrowserWindowInterface* browser = CreateBrowserWindow(
+-        BrowserWindowCreateParams(window_profile, /*from_user_gesture=*/true));
++    BrowserWindowInterface* browser = nullptr;
++    {
++      base::AutoReset<bool> own(&tsubasa::g_making_own_window, true);
++      browser = CreateBrowserWindow(BrowserWindowCreateParams(window_profile, /*from_user_gesture=*/true));
++    }
+     window_strip.browser_ = browser;
+     window_strip.model_ = browser->GetTabStripModel();
+     const std::vector<std::string> urls =
+@@ -3729,11 +3733,16 @@ void PageHost::AttachToBrowser(Profile*
+       // sign-in windows): a page in Tsubasa instead (another browser window would be a plain
+       // Chromium one). Popups float in Peek; they keep their opener (window.opener, close()).
+       const bool popup = params->disposition == WindowOpenDisposition::kNewPopup;
+-      if ((params->disposition != WindowOpenDisposition::kNewWindow && !popup) || !params->source_contents) {
++      if (params->disposition != WindowOpenDisposition::kNewWindow && !popup) {
+         return false;
+       }
+       BrowserStrip* owner = StripOf(params->source_contents);
+       if (!owner) {
++        // Not one of its pages (an extension's popup, side panel or background): Tsubasa's window
++        // for that profile.
++        owner = StripIn(tsubasa::OwnWindow(params->initiating_profile));
++      }
++      if (!owner) {
+         return false;
+       }
+       if (@available(macOS 14, *)) {
+@@ -3787,6 +3796,22 @@ void PageHost::AttachToBrowser(Profile*
+       g_page_host->OpenPrivateWindow(GURL());
+       return true;
+     };
++    // Chrome's New Tab and New Window (its menus, the Dock's): ⌘T.
++    tsubasa::g_new_page_hook = [](BrowserWindowInterface* browser) -> bool {
++      BrowserStrip* in = StripIn(browser);
++      if (!in) {
++        return false;
++      }
++      if (@available(macOS 14, *)) {
++        TsubasaWindowController* controller = in->controller_;
++        if ([controller respondsToSelector:@selector(showNewPage)]) {
++          [controller.window makeKeyAndOrderFront:nil];
++          [controller showNewPage];
++          return true;
++        }
++      }
++      return false;
++    };
+     // Debugging: TSUBASA_TEST_PRIVATE=<url> opens it in a private window 5 s in.
+     if (const char* test = is_private ? nullptr : getenv("TSUBASA_TEST_PRIVATE")) {
+       base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+Index: src/chrome/browser/tsubasa/window_hook.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/window_hook.h
+@@ -0,0 +1,96 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++//
++// One window: whatever in Chrome would open a browser window of its own (an extension's
++// chrome.windows.create, Move Tab to New Window, a restored window, a link that asks for one)
++// gets Tsubasa's instead, since another would be a plain Chromium window. Commands that only
++// make sense in Chrome's own interface do nothing in Tsubasa's window, and leave the menus.
++
++#ifndef CHROME_BROWSER_TSUBASA_WINDOW_HOOK_H_
++#define CHROME_BROWSER_TSUBASA_WINDOW_HOOK_H_
++
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/tsubasa/extension_window_hook.h"
++#include "chrome/browser/tsubasa/navigate_hook.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++
++namespace tsubasa {
++
++// Set while Tsubasa makes the window under its own interface (its main one, a private one).
++inline bool g_making_own_window = false;
++
++// Chrome's New Tab and New Window (its menus, the Dock): Tsubasa's new page (⌘T). True when done.
++using NewPageHook = bool (*)(BrowserWindowInterface* browser);
++inline NewPageHook g_new_page_hook = nullptr;
++
++// Tsubasa's window for `profile`, or null when Tsubasa isn't running or has none.
++inline BrowserWindowInterface* OwnWindow(Profile* profile) {
++  return g_extension_window_hook && profile ? g_extension_window_hook(profile) : nullptr;
++}
++
++inline bool IsOwnWindow(BrowserWindowInterface* browser) {
++  return browser && OwnWindow(browser->GetProfile()) == browser;
++}
++
++// The window to use instead of a new one for `profile`; null to make it. A private one is opened
++// if there isn't one yet.
++inline BrowserWindowInterface* InsteadOfNewWindow(Profile* profile) {
++  if (g_making_own_window || !profile) {
++    return nullptr;
++  }
++  BrowserWindowInterface* own = OwnWindow(profile);
++  if (!own && profile->IsPrimaryOTRProfileWithRegularParent() && OwnWindow(profile->GetOriginalProfile()) &&
++      g_private_window_hook && g_private_window_hook()) {
++    own = OwnWindow(profile);
++  }
++  return own && !own->IsDeleteScheduled() ? own : nullptr;
++}
++
++// Commands for Chrome's own tab strip, toolbar, side panel and windows.
++inline bool IsChromeOnlyCommand(int command) {
++  switch (command) {
++    case IDC_MOVE_TAB_TO_NEW_WINDOW:
++    case IDC_NAME_WINDOW:
++    case IDC_SHOW_AS_TAB:
++    case IDC_NEW_SPLIT_TAB:
++    case IDC_TAB_SEARCH:
++    case IDC_TAB_SEARCH_CLOSE:
++    case IDC_TOGGLE_VERTICAL_TABS:
++    case IDC_TOGGLE_VERTICAL_TABS_COLLAPSE:
++    case IDC_WINDOW_GROUP_TAB:
++    case IDC_GROUP_TARGET_TAB:
++    case IDC_ADD_NEW_TAB_TO_GROUP:
++    case IDC_CREATE_NEW_TAB_GROUP:
++    case IDC_CLOSE_TAB_GROUP:
++    case IDC_FOCUS_NEXT_TAB_GROUP:
++    case IDC_FOCUS_PREV_TAB_GROUP:
++    case IDC_GROUP_UNGROUPED_TABS:
++    case IDC_ADD_NEW_TAB_RECENT_GROUP:
++    case IDC_SHOW_BOOKMARK_BAR:
++    case IDC_TOGGLE_FULLSCREEN_TOOLBAR:
++    case IDC_SHOW_FULL_URLS:
++    case IDC_SHOW_GOOGLE_LENS_SHORTCUT:
++    case IDC_SHOW_AI_MODE_OMNIBOX_BUTTON:
++    case IDC_SHOW_SEARCH_TOOLS:
++    case IDC_NEW_ISOLATED_WINDOW:
++    case IDC_CREATE_SHORTCUT:
++    case IDC_INSTALL_PWA:
++    case IDC_OPEN_IN_PWA_WINDOW:
++    case IDC_SHOW_READING_MODE:
++    case IDC_SHOW_READING_MODE_KEYBOARD:
++    case IDC_SHOW_BOOKMARK_SIDE_PANEL:
++    case IDC_SHOW_CUSTOMIZE_CHROME_SIDE_PANEL:
++    case IDC_SHOW_HISTORY_SIDE_PANEL:
++    case IDC_SHOW_HISTORY_CLUSTERS_SIDE_PANEL:
++    case IDC_SHOW_COMMENTS_SIDE_PANEL:
++    case IDC_SHOW_TABS_FROM_OTHER_DEVICES_SIDE_PANEL:
++      return true;
++    default:
++      return false;
++  }
++}
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_WINDOW_HOOK_H_
+Index: src/chrome/browser/ui/browser_command_controller.cc
+===================================================================
+--- src.orig/chrome/browser/ui/browser_command_controller.cc
++++ src/chrome/browser/ui/browser_command_controller.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "chrome/browser/tsubasa/window_hook.h"
+ #include "chrome/browser/ui/browser_command_controller.h"
+ 
+ #include <stddef.h>
+@@ -677,6 +678,15 @@ bool BrowserCommandController::ExecuteCo
+ 
+   DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;
+ 
++  // Tsubasa: nothing of Chrome's own interface opens under or beside it (tsubasa/window_hook.h).
++  if (tsubasa::IsChromeOnlyCommand(id) && tsubasa::IsOwnWindow(browser_)) {
++    return true;
++  }
++  if (id == IDC_NEW_TAB && tsubasa::g_new_page_hook &&
++      tsubasa::g_new_page_hook(browser_)) {
++    return true;
++  }
++
+   return command_updater_->ExecuteCommandWithDisposition(
+       id, disposition, std::move(context), time_stamp);
+ }
+Index: src/chrome/browser/ui/browser_commands.cc
+===================================================================
+--- src.orig/chrome/browser/ui/browser_commands.cc
++++ src/chrome/browser/ui/browser_commands.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "chrome/browser/tsubasa/window_hook.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ 
+ #include "chrome/browser/tsubasa/navigate_hook.h"
+@@ -1298,6 +1299,9 @@ void Stop(BrowserWindowInterface* browse
+ }
+ 
+ void NewWindow(BrowserWindowInterface* browser) {
++  if (tsubasa::g_new_page_hook && tsubasa::g_new_page_hook(browser)) {
++    return;
++  }
+   Profile* const profile = browser->GetProfile();
+ #if BUILDFLAG(IS_MAC)
+   // Web apps should open a window to their launch page.
+@@ -1660,6 +1664,9 @@ void MoveActiveTabToNewWindow(BrowserWin
+ 
+ bool CanMoveTabsToNewWindow(BrowserWindowInterface* browser,
+                             const std::vector<int>& tab_indices) {
++  if (tsubasa::IsOwnWindow(browser)) {
++    return false;
++  }
+   if (browser->GetType() == BrowserWindowInterface::TYPE_APP) {
+     for (int index : tab_indices) {
+       if (web_app::IsPinnedHomeTab(browser->GetTabStripModel(), index)) {
+@@ -1673,6 +1680,11 @@ bool CanMoveTabsToNewWindow(BrowserWindo
+ 
+ void MoveGroupToNewWindow(BrowserWindowInterface* browser,
+                           tab_groups::TabGroupId group) {
++  // Tsubasa: its window is the only one (tsubasa/window_hook.h).
++  if (tsubasa::IsOwnWindow(browser)) {
++    return;
++  }
++
+   BrowserWindowInterface* new_browser;
+   if (browser->GetType() == BrowserWindowInterface::Type::TYPE_APP &&
+       web_app::AppBrowserController::From(browser)->has_tab_strip()) {
+@@ -1695,6 +1707,11 @@ void MoveTabsToNewWindow(BrowserWindowIn
+     return;
+   }
+ 
++  // Tsubasa: its window is the only one (tsubasa/window_hook.h).
++  if (tsubasa::IsOwnWindow(browser)) {
++    return;
++  }
++
+   BrowserWindowInterface* new_browser;
+   if (browser->GetType() == BrowserWindowInterface::Type::TYPE_APP &&
+       web_app::AppBrowserController::From(browser)->has_tab_strip()) {
+Index: src/chrome/browser/ui/browser_window/internal/create_browser_window_non_android.cc
+===================================================================
+--- src.orig/chrome/browser/ui/browser_window/internal/create_browser_window_non_android.cc
++++ src/chrome/browser/ui/browser_window/internal/create_browser_window_non_android.cc
+@@ -11,6 +11,7 @@
+ #include "chrome/browser/prefs/incognito_mode_prefs.h"
+ #include "chrome/browser/profiles/nuke_profile_directory_utils.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/tsubasa/window_hook.h"
+ #include "chrome/browser/ui/browser.h"
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+ 
+@@ -145,6 +146,14 @@ BrowserWindowInterface* CreateBrowserWin
+   CHECK(!create_params.is_pip() ||
+         create_params.type == BrowserWindowInterface::TYPE_FLOATING);
+ 
++  // Tsubasa: a tabbed window is Tsubasa's own (tsubasa/window_hook.h).
++  if (create_params.type == BrowserWindowInterface::TYPE_NORMAL) {
++    if (BrowserWindowInterface* own =
++            tsubasa::InsteadOfNewWindow(&*create_params.profile)) {
++      return own;
++    }
++  }
++
+   return Browser::Create(std::move(create_params));
+ }
+ 
+Index: src/chrome/browser/ui/cocoa/main_menu_builder.mm
+===================================================================
+--- src.orig/chrome/browser/ui/cocoa/main_menu_builder.mm
++++ src/chrome/browser/ui/cocoa/main_menu_builder.mm
+@@ -6,6 +6,7 @@
+ 
+ #include <AvailabilityVersions.h>
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/i18n/rtl.h"
+ #include "base/mac/mac_util.h"
+@@ -14,6 +15,7 @@
+ #include "chrome/browser/browser_features.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/feedback/report_unsafe_site_dialog.h"
++#include "chrome/browser/tsubasa/window_hook.h"
+ #include "chrome/browser/ui/cocoa/accelerators_cocoa.h"
+ #include "chrome/browser/ui/cocoa/history_menu_bridge.h"
+ #include "chrome/browser/ui/toolbar/app_menu_model.h"
+@@ -665,6 +667,11 @@ NSMenuItem* MenuItemBuilder::Build() con
+   if (is_removed_) {
+     return nil;
+   }
++  // Tsubasa: not the items for Chrome's own interface.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("tsubasa-browser") &&
++      tsubasa::IsChromeOnlyCommand(tag_)) {
++    return nil;
++  }
+ 
+   if (is_separator_) {
+     NSMenuItem* item = [NSMenuItem separatorItem];

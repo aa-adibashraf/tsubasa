@@ -435,7 +435,7 @@ int main(int argc, const char** argv) {
       BOOL folderTest = NO, peekTest = NO, spacesPopTest = NO, unreadTest = NO, pinAwayTest = NO;
       BOOL anywhereTest = NO, settingsTest = NO, manyTabsTest = NO, tabWidthTest = NO, fullscreenTest = NO, cornerTest = NO;
       BOOL completeTest = NO, bookmarkTest = NO, privateTest = NO;
-      BOOL onMain = NO, script = NO, clicks = NO, typing = NO, m5 = NO, sleeps = NO, spaces = NO, themes = NO, panelKeys = NO, segments = NO, overviewSpaces = NO, historyTest = NO, moveTest = NO, findTest = NO, downloadTest = NO, mediaTest = NO, passwordsTest = NO, popupTest = NO, linkTest = NO, pickerTest = NO, renameTest = NO, loginsTest = NO, devTest = NO, closeTest = NO, edgeTest = NO, themeType = NO, deleteSpace = NO, pickFolders = NO, copyLink = NO, appIcons = NO, miniKeys = NO;
+      BOOL onMain = NO, script = NO, clicks = NO, typing = NO, m5 = NO, sleeps = NO, spaces = NO, themes = NO, panelKeys = NO, segments = NO, overviewSpaces = NO, historyTest = NO, moveTest = NO, findTest = NO, downloadTest = NO, mediaTest = NO, passwordsTest = NO, popupTest = NO, linkTest = NO, pickerTest = NO, renameTest = NO, loginsTest = NO, devTest = NO, closeTest = NO, edgeTest = NO, themeType = NO, deleteSpace = NO, pickFolders = NO, copyLink = NO, appIcons = NO, miniKeys = NO, sideTest = NO, gripTest = NO, axTest = NO, crashTest = NO;
       for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--snap") && i + 1 < argc) snap = @(argv[++i]);
         else if (!strcmp(argv[i], "--main")) onMain = YES;
@@ -472,6 +472,10 @@ int main(int argc, const char** argv) {
         else if (!strcmp(argv[i], "--historytest")) historyTest = YES;
         else if (!strcmp(argv[i], "--movetest")) moveTest = YES;
         else if (!strcmp(argv[i], "--devtest")) devTest = YES;
+        else if (!strcmp(argv[i], "--sidetest")) sideTest = YES;
+        else if (!strcmp(argv[i], "--griptest")) gripTest = YES;
+        else if (!strcmp(argv[i], "--axtest")) axTest = YES;
+        else if (!strcmp(argv[i], "--crashtest")) crashTest = YES;
         else if (!strcmp(argv[i], "--closetest")) closeTest = YES;
         else if (!strcmp(argv[i], "--edgetest")) edgeTest = YES;
         else if (!strcmp(argv[i], "--findtest")) findTest = YES;
@@ -509,6 +513,10 @@ int main(int argc, const char** argv) {
       // TSUBASA_WHATS_NEW=1: the bar as after an update (What's New where Update goes).
       if (getenv("TSUBASA_WHATS_NEW")) {
         auto start = reinterpret_cast<void (*)()>(dlsym(dlopen(dylib.fileSystemRepresentation, RTLD_NOW | RTLD_NOLOAD), "_Z19TsubasaStartUpdatesv"));
+        if (start) start();
+      }
+      if (getenv("TSUBASA_CRASH_REPORTS")) {
+        auto start = reinterpret_cast<void (*)()>(dlsym(dlopen(dylib.fileSystemRepresentation, RTLD_NOW | RTLD_NOLOAD), "_Z24TsubasaStartCrashReportsv"));
         if (start) start();
       }
       TestDelegate* delegate = [[TestDelegate alloc] init];
@@ -1567,7 +1575,8 @@ int main(int argc, const char** argv) {
             const CGFloat now = [tsubasa windowFrameOfTab:tab].size.width;
             const CGFloat want = w0 - 20 * i;
             fprintf(stderr, "test_host: edgetest step %d width %.0f (pointer wants %.0f)\n", i, now, want);
-            if (std::abs(now - want) > 12 && want >= 320) ++failures;
+            // It may be drawn a frame behind the pointer (one step), never more, and ends up with it.
+            if (std::abs(now - want) > (i == 10 ? 2 : 22) && want >= 320) ++failures;
           });
         }
         at(2.2, ^{ mouse(NSEventTypeLeftMouseUp, NSMakePoint(grab.x - 200, grab.y)); });
@@ -1705,6 +1714,7 @@ int main(int argc, const char** argv) {
         at(4.6, ^{ [tsubasa setTab:tab devtools:frontend]; });
         at(5.8, ^{
           const NSRect f = [frontend convertRect:frontend.bounds toView:nil];
+          fprintf(stderr, "test_host: devtest reopened %.0f\n", f.size.width);
           check(std::abs(f.size.width - widthBefore - 120) < 3, "DevTools opens again at the dragged width");
           [tsubasa setTab:tab devtools:nil];
         });
@@ -1717,6 +1727,250 @@ int main(int argc, const char** argv) {
           shot(@"4-closed");
           fprintf(stderr, "test_host: devtest %s\n", failures ? "FAILED" : "passed");
           [NSApp terminate:nil];
+        });
+      } else if (sideTest && snap) {
+        // An extension's side panel beside a page: slides out like DevTools, after them when both
+        // are open, and closes by its ✕ (which asks the browser).
+        auto at = ^(double secs, dispatch_block_t b) {
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), b);
+        };
+        __block int failures = 0;
+        auto check = ^(BOOL ok, const char* what) {
+          if (!ok) ++failures;
+          fprintf(stderr, "test_host: sidetest %s %s\n", ok ? "ok" : "FAIL", what);
+        };
+        auto shot = ^(NSString* name) { [tsubasa snapshotTo:[NSString stringWithFormat:@"%@-%@.png", snap, name]]; };
+        auto stand = ^NSView*(CGFloat r, CGFloat g, CGFloat b) {
+          NSView* v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
+          v.wantsLayer = YES;
+          v.layer.backgroundColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:1].CGColor;
+          return v;
+        };
+        NSView* side = stand(0.98, 0.97, 0.94);
+        NSView* dev = stand(0.16, 0.17, 0.2);
+        NSView* other = stand(0.2, 0.4, 0.9);
+        auto in = ^NSRect(NSView* v) { return v.window ? [v convertRect:v.bounds toView:nil] : NSZeroRect; };
+        __block TsubasaTab tab = 0;
+        at(1.0, ^{
+          tab = [tsubasa tsubasaTestFocused];
+          [tsubasa setTab:tab side:side extension:@"none" name:@"Side panel"];
+        });
+        at(1.12, ^{ check(side.window && NSMinX(in(side)) < NSMaxX([tsubasa windowFrameOfTab:tab]) - 1, "it starts behind the page"); });
+        at(2.0, ^{
+          const NSRect p = [tsubasa windowFrameOfTab:tab], f = in(side);
+          check(std::abs(NSMinX(f) - NSMaxX(p) - 6) < 1.5 && f.size.width > 380, "open beside the page at its width");
+          shot(@"1-open");
+          [tsubasa setTab:tab devtools:dev];
+        });
+        at(3.0, ^{
+          const NSRect p = [tsubasa windowFrameOfTab:tab], d = in(dev), f = in(side);
+          fprintf(stderr, "test_host: sidetest page %s dev %s side %s\n", NSStringFromRect(p).UTF8String, NSStringFromRect(d).UTF8String, NSStringFromRect(f).UTF8String);
+          check(std::abs(NSMinX(d) - NSMaxX(p) - 6) < 1.5 && NSMinX(f) >= NSMaxX(d), "DevTools between the page and the panel");
+          shot(@"2-both");
+          [tsubasa setTab:tab devtools:nil];
+        });
+        at(4.0, ^{
+          const NSRect p = [tsubasa windowFrameOfTab:tab];
+          check(std::abs(NSMinX(in(side)) - NSMaxX(p) - 6) < 1.5, "DevTools closed: the panel is back at the page");
+          // Another extension's takes its place; the first one's end then changes nothing.
+          [tsubasa setTab:tab side:other extension:@"none" name:@"Another"];
+          [tsubasa closeSide:side];
+        });
+        at(4.4, ^{
+          check(!side.superview && other.window && std::abs(NSMinX(in(other)) - NSMaxX([tsubasa windowFrameOfTab:tab]) - 6) < 1.5, "another panel takes its place");
+          [tsubasa closeSide:other];
+        });
+        at(5.4, ^{
+          check(!other.superview, "closed: out of the strip");
+          fprintf(stderr, "test_host: sidetest %s\n", failures ? "FAILED" : "passed");
+          exit(failures ? 1 : 0);
+        });
+      } else if (axTest) {
+        auto at = ^(double secs, dispatch_block_t b) {
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), b);
+        };        // What VoiceOver meets: every button in the window has a name, and pressing one works.
+        __block int failures = 0;
+        auto check = ^(BOOL ok, const char* what) {
+          if (!ok) ++failures;
+          fprintf(stderr, "test_host: axtest %s %s\n", ok ? "ok" : "FAIL", what);
+        };
+        auto collect = ^NSArray*(NSString* where) {
+          NSMutableArray* found = [NSMutableArray array];
+          __block __weak void (^weakWalk)(id, int);
+          void (^walk)(id, int) = ^(id e, int depth) {
+            if (depth > 40) return;
+            for (id child in [e accessibilityChildren]) {
+              NSAccessibilityRole role = [child accessibilityRole];
+              if ([child isAccessibilityElement] && role) {
+                NSString* label = [child accessibilityLabel];
+                if (!label.length && [child respondsToSelector:@selector(accessibilityTitle)]) label = [child accessibilityTitle];
+                [found addObject:@{@"e" : child, @"role" : role, @"label" : label ?: @""}];
+                fprintf(stderr, "  %s %*s%s \"%s\"%s\n", where.UTF8String, depth * 2, "", role.UTF8String, label.UTF8String ?: "",
+                        [child accessibilityValue] ? [NSString stringWithFormat:@" = %@", [[child accessibilityValue] description]].UTF8String : "");
+              }
+              weakWalk(child, depth + 1);
+            }
+          };
+          weakWalk = walk;
+          walk(tsubasa.window.contentView, 0);
+          NSMutableArray* unnamed = [NSMutableArray array];
+          for (NSDictionary* f in found) {
+            if ([f[@"label"] length] || [[f[@"e"] className] isEqualToString:@"NSAccessibilityScrollerPart"]) continue;  // the system's own
+            if ([@[ NSAccessibilityButtonRole, NSAccessibilityRadioButtonRole, NSAccessibilityTextFieldRole ] containsObject:f[@"role"]] &&
+                ![f[@"e"] accessibilityPlaceholderValue]) {
+              [unnamed addObject:[f[@"e"] className]];
+            }
+          }
+          check(unnamed.count == 0, [NSString stringWithFormat:@"%@: %lu elements, every control named %@", where, (unsigned long)found.count,
+                                                               [unnamed componentsJoinedByString:@" "]].UTF8String);
+          return found;
+        };
+        auto find = ^id(NSArray* in, NSString* label) {
+          for (NSDictionary* f in in) {
+            if ([f[@"label"] hasPrefix:label]) return f[@"e"];
+          }
+          return nil;
+        };
+        auto order = ^{ return [tsubasa tsubasaTestOrder]; };
+        __block NSString* before = nil;
+        at(1.0, ^{
+          NSArray* all = collect(@"window");
+          id grip = find(all, @"Page controls");
+          check(grip != nil, "the page's grip is there");
+          before = order();
+          for (NSAccessibilityCustomAction* a in [grip accessibilityCustomActions]) {
+            if ([a.name isEqualToString:@"Move right"]) a.handler();
+          }
+          [grip accessibilityPerformPress];
+        });
+        at(1.8, ^{
+          check(![order() isEqualToString:before], "Move right moves the page");
+          NSArray* all = collect(@"grip open");
+          check(find(all, @"Reload") != nil && find(all, @"Close") != nil, "its controls are there once it's open");
+          [find(all, @"Search") accessibilityPerformPress];
+        });
+        at(2.8, ^{
+          NSArray* all = collect(@"panel");
+          check(find(all, @"Commands") != nil, "Search opened the panel");
+          NSUInteger pages = [order() componentsSeparatedByString:@" "].count;
+          before = [NSString stringWithFormat:@"%lu", (unsigned long)pages];
+          for (NSDictionary* f in all) {
+            if (![f[@"role"] isEqual:NSAccessibilityRadioButtonRole] || ![f[@"e"] respondsToSelector:NSSelectorFromString(@"onClose")]) continue;
+            [[[f[@"e"] accessibilityCustomActions] firstObject] handler]();
+            break;
+          }
+        });
+        at(3.8, ^{
+          check([order() componentsSeparatedByString:@" "].count + 1 == (NSUInteger)before.integerValue, "a tab's Close page closes it");
+          fprintf(stderr, "test_host: axtest %s\n", failures ? "FAILED" : "passed");
+          exit(failures ? 1 : 0);
+        });
+      } else if (crashTest && snap) {
+        auto at = ^(double secs, dispatch_block_t b) {
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), b);
+        };        // Run with TSUBASA_CRASH_REPORTS=a folder with a report: the bar says so, and the report holds
+        // nothing private.
+        auto shot = ^(NSString* name) { [tsubasa snapshotTo:[NSString stringWithFormat:@"%@-%@.png", snap, name]]; };
+        at(3.5, ^{
+          void* lib = dlopen(dylib.fileSystemRepresentation, RTLD_NOW | RTLD_NOLOAD);
+          auto crash = reinterpret_cast<NSDictionary* (*)()>(dlsym(lib, "_Z12TsubasaCrashv"));
+          auto url = reinterpret_cast<NSString* (*)(NSString*)>(dlsym(lib, "_Z20TsubasaCrashIssueURLP8NSString"));
+          NSString* text = crash ? crash()[@"text"] : nil;
+          fprintf(stderr, "%s\n%lu characters of address\n", text.UTF8String ?: "no report", (unsigned long)(url && text ? url(text).length : 0));
+          __block BOOL said = NO;
+          __block __weak void (^weakLook)(NSView*);
+          void (^look)(NSView*) = ^(NSView* v) {
+            for (NSView* sub in v.subviews) {
+              if (sub.hidden) continue;
+              said |= [sub.accessibilityLabel isEqualToString:@"Crash Report"];
+              weakLook(sub);
+            }
+          };
+          weakLook = look;
+          look(tsubasa.window.contentView);
+          if (!said) fprintf(stderr, "test_host: the bar doesn't say so\n");
+          const BOOL ok = said && text.length && ![text containsString:@"/"] && ![text containsString:NSUserName()] && [text containsString:@"EXC_"];
+          shot(@"bar");
+          fprintf(stderr, "test_host: crashtest %s\n", ok ? "passed" : "FAILED");
+          exit(ok ? 0 : 1);
+        });
+      } else if (gripTest && snap) {
+        // A page dragged by its grip's handle: the strip zooms out, a gap opens where it would go,
+        // it lands there and the strip zooms back in; esc puts it back.
+        auto at = ^(double secs, dispatch_block_t b) {
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), b);
+        };
+        __block int failures = 0;
+        auto check = ^(BOOL ok, const char* what) {
+          if (!ok) ++failures;
+          fprintf(stderr, "test_host: griptest %s %s\n", ok ? "ok" : "FAIL", what);
+        };
+        auto shot = ^(NSString* name) { [tsubasa snapshotTo:[NSString stringWithFormat:@"%@-%@.png", snap, name]]; };
+        NSWindow* w = tsubasa.window;
+        auto mouse = ^(NSEventType t, NSPoint p) {
+          [w sendEvent:[NSEvent mouseEventWithType:t location:p modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                      windowNumber:w.windowNumber context:nil eventNumber:0 clickCount:1
+                                          pressure:t == NSEventTypeLeftMouseUp ? 0 : 1]];
+        };
+        auto order = ^NSArray<NSString*>*() { return [[tsubasa tsubasaTestOrder] componentsSeparatedByString:@" "]; };
+        __block TsubasaTab tab = 0;
+        __block NSArray<NSString*>* before = nil;
+        __block NSPoint grab;
+        __block NSRect home;
+        auto place = ^NSUInteger() { return [order() indexOfObject:[NSString stringWithFormat:@"%llu", tab]]; };
+        __block NSUInteger from = 0;
+        // Its grip: 7 pt under the page's top, in the middle.
+        auto press = ^{
+          home = [tsubasa windowFrameOfTab:tab];
+          grab = NSMakePoint(NSMidX(home), NSMaxY(home) - 7 - 8);
+          mouse(NSEventTypeLeftMouseDown, grab);
+        };
+        auto drag = ^(double start, CGFloat dx, int steps) {
+          for (int i = 1; i <= steps; ++i) at(start + i * 0.02, ^{ mouse(NSEventTypeLeftMouseDragged, NSMakePoint(grab.x + dx * i / steps, grab.y - 10)); });
+        };
+        at(1.0, ^{
+          tab = [tsubasa tsubasaTestFocused];
+          before = order();
+          from = place();
+          press();
+        });
+        drag(1.0, 420, 20);
+        at(1.2, ^{ shot(@"0-lifting"); });
+        at(1.9, ^{ shot(@"1-dragging"); });
+        at(2.0, ^{ mouse(NSEventTypeLeftMouseUp, NSMakePoint(grab.x + 420, grab.y - 10)); });
+        at(3.2, ^{
+          fprintf(stderr, "test_host: griptest %s → %s\n", [before componentsJoinedByString:@" "].UTF8String, [order() componentsJoinedByString:@" "].UTF8String);
+          check(place() > from, "dropped further right, the page is there");
+          check(order().count == before.count, "every page is still there");
+          const NSRect f = [tsubasa windowFrameOfTab:tab];
+          NSView* col = nil;
+          for (NSView* v = [w.contentView hitTest:[w.contentView.superview convertPoint:NSMakePoint(NSMidX(f), NSMidY(f)) fromView:nil]]; v; v = v.superview) {
+            if ([NSStringFromClass(v.class) isEqual:@"TsubasaColumnView"]) col = v;
+          }
+          check(std::abs(f.size.width - home.size.width) < 1 && NSMinX(f) >= 0 && col && CATransform3DIsIdentity(col.layer.transform), "zoomed back in, the page on screen at its size");
+          shot(@"2-dropped");
+          before = order();
+          press();
+        });
+        drag(3.2, -500, 20);
+        at(4.0, ^{
+          [w sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                    windowNumber:w.windowNumber context:nil characters:@"\x1b" charactersIgnoringModifiers:@"\x1b" isARepeat:NO keyCode:53]];
+        });
+        at(4.1, ^{ mouse(NSEventTypeLeftMouseDragged, NSMakePoint(grab.x - 520, grab.y)); });
+        at(4.2, ^{ mouse(NSEventTypeLeftMouseUp, NSMakePoint(grab.x - 520, grab.y)); });
+        at(5.2, ^{
+          check([order() isEqual:before], "esc: back where it was");
+          // A click without a drag still only opens the grip.
+          press();
+          mouse(NSEventTypeLeftMouseUp, grab);
+        });
+        at(5.5, ^{ shot(@"4-grip"); });
+        at(5.8, ^{
+          check([order() isEqual:before], "a click moves nothing");
+          shot(@"3-open");
+          fprintf(stderr, "test_host: griptest %s\n", failures ? "FAILED" : "passed");
+          exit(failures ? 1 : 0);
         });
       } else if (moveTest && snap) {
         // Rearranging: ⌘⇧⌥→ moves the focused page right; a drag in the dock puts the first page

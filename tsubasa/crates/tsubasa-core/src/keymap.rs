@@ -136,6 +136,9 @@ pub const KEYMAP: &[Binding] = &[
     b(K::Text("r"), true, false, Action::Cmd(Cmd::Reload), Chrome),
     b(K::Text("p"), true, false, Action::Cmd(Cmd::Print), Chrome),
     Binding { key: K::Text("n"), cmd: true, alt: false, ctrl: false, shift: true, action: Action::Cmd(Cmd::PrivateWindow), owner: Chrome, shown: true },
+    // One window: Chrome's New Window key opens a page too (after ⇧⌘N: a text
+    // binding takes shift).
+    Binding { key: K::Text("n"), cmd: true, alt: false, ctrl: false, shift: false, action: Action::Cmd(Cmd::NewPage), owner: R, shown: false },
     // The panel's, while it's open (its field keeps ⌘A, ⌘C, ⌘V, ⌘X, ⌘Z; ⌘1–9 are the pins).
     panel(K::Text("p"), Action::PreviewPin),
     panel(K::Text("s"), Action::PreviewSleep),
@@ -192,7 +195,7 @@ impl Binding {
 }
 
 /// Tsubasa's binding for a key, if Tsubasa takes it.
-pub fn tsubasa_binding(key: &Key, m: Mods) -> Option<&'static Binding> { KEYMAP.iter().find(|b| b.owner == Owner::Tsubasa && b.matches(key, m)) }
+pub fn tsubasa_binding(key: &Key, m: Mods) -> Option<&'static Binding> { KEYMAP.iter().find(|b| b.owner != Owner::Panel && b.matches(key, m)).filter(|b| b.owner == Owner::Tsubasa) }
 
 /// The panel's binding for a key, while it's open.
 pub fn panel_binding(key: &Key, m: Mods) -> Option<&'static Binding> { KEYMAP.iter().find(|b| b.owner == Owner::Panel && b.matches(key, m)) }
@@ -236,6 +239,9 @@ mod tests {
         let cmd_alt = Mods { cmd: true, alt: true, ..Mods::default() };
         assert!(tsubasa_binding(&Key::Text("s".into()), cmd_alt).is_some());
         assert!(tsubasa_binding(&Key::Text("r".into()), Mods { cmd: true, ..Mods::default() }).is_none());
+        let cmd = Mods { cmd: true, ..Mods::default() };
+        assert_eq!(tsubasa_binding(&Key::Text("n".into()), cmd).map(|b| b.action), Some(Action::Cmd(Cmd::NewPage)));
+        assert_ne!(tsubasa_binding(&Key::Text("n".into()), Mods { shift: true, ..cmd }).map(|b| b.action), Some(Action::Cmd(Cmd::NewPage)));
         assert_eq!(tsubasa_binding(&Key::Text("3".into()), Mods { ctrl: true, ..Mods::default() }).map(|b| b.action), Some(Action::Space(2)));
     }
 

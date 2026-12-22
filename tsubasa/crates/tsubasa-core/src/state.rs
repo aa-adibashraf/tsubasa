@@ -225,6 +225,7 @@ pub fn blank_page(id: PageId) -> Page {
         float: Float::None,
         partition: None,
         devtools: 0.0,
+        side: 0.0,
         unread: 0,
         unread_seen: 0,
         pin_url: String::new(),
@@ -839,6 +840,29 @@ impl Tsubasa {
         }
     }
 
+    /// An extension's side panel opened (`DEV_DEFAULT` or a width), resized, or closed (0) for a page: the
+    /// strip makes room for its pane, and shows it if it's the focused page.
+    pub fn set_side(&mut self, id: PageId, width: f32) {
+        let Some(si) = self.m.space_of(id) else { return };
+        let Some(p) = self.m.spaces[si].page_mut(id) else { return };
+        if p.side == width {
+            return;
+        }
+        let opening = p.side == 0.0 && width != 0.0;
+        p.side = width;
+        self.changed = true;
+        if si != self.m.current {
+            return;
+        }
+        if opening && self.m.space().focus == Some(id) {
+            self.reveal_focus(false);
+        } else {
+            let l = self.layout();
+            self.scroll = self.scroll.clamp(0.0, l.max_scroll(self.m.size.0));
+            self.anim.retarget(&l, self.m.space().focus, self.scroll, false);
+        }
+    }
+
     /// Dragging a page's right edge: it becomes `points` wide (no narrower than MIN_CUSTOM_WIDTH, no
     /// wider than the strip), kept as a share of the strip so it follows the window's size; dragged
     /// narrower than COMFORT_WIDTH, it keeps those points instead (a phone-width page stays one on
@@ -948,6 +972,23 @@ impl Tsubasa {
             return;
         }
         p.devtools = width.clamp(crate::model::DEV_MIN, crate::model::DEV_MAX);
+        self.changed = true;
+        if si == self.m.current {
+            let l = self.layout();
+            self.scroll = self.scroll.clamp(0.0, l.max_scroll(self.m.size.0));
+            self.anim.retarget(&l, self.m.space().focus, self.scroll, true);
+        }
+    }
+
+    /// Dragging the side panel's far edge: its width follows the pointer at once (no
+    /// spring), and the pages after it with it.
+    pub fn drag_side(&mut self, id: PageId, width: f32) {
+        let Some(si) = self.m.space_of(id) else { return };
+        let Some(p) = self.m.spaces[si].page_mut(id) else { return };
+        if p.side == 0.0 {
+            return;
+        }
+        p.side = width.clamp(crate::model::DEV_MIN, crate::model::DEV_MAX);
         self.changed = true;
         if si == self.m.current {
             let l = self.layout();
@@ -2484,6 +2525,22 @@ mod tests {
         assert_eq!(r.layout().col(1).unwrap().dev, 700.0f32.min(1440.0 * 0.8));
         r.set_devtools(1, 0.0);
         assert_eq!(r.layout().col(2).unwrap().rect.x, next_x);
+    }
+
+    #[test]
+    fn a_side_panel_sits_after_the_developer_tools() {
+        let mut r = tsubasa_with_tabs(2);
+        r.reveal_focus(true);
+        let next = r.layout().col(2).unwrap().rect.x;
+        r.set_side(1, 420.0);
+        assert_eq!(r.layout().col(2).unwrap().rect.x, next + 420.0);
+        r.set_devtools(1, 500.0);
+        assert_eq!(r.layout().col(1).unwrap().dev, 920.0);
+        r.drag_side(1, 100.0);
+        assert_eq!(r.layout().col(1).unwrap().dev, 500.0 + crate::model::DEV_MIN);
+        r.set_devtools(1, 0.0);
+        r.set_side(1, 0.0);
+        assert_eq!(r.layout().col(2).unwrap().rect.x, next);
     }
 
     #[test]

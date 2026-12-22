@@ -39,3 +39,8 @@ tsubasa/auto-sleep.patch
 tsubasa/printing.patch
 tsubasa/bookmarks.patch
 tsubasa/private-windows.patch
+tsubasa/test-offscreen.patch
+tsubasa/no-tips.patch
+tsubasa/one-window.patch
+tsubasa/side-panels.patch
+tsubasa/extension-signin.patch

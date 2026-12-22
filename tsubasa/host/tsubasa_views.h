@@ -148,6 +148,15 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)devToolsOpenForTab:(TsubasaTab)tab;
 // The drawer's width was dragged (points) or reset (-1): the next DevTools opens at it.
 - (void)devToolsWidthChosen:(CGFloat)width;
+// The same for an extension's side panel; and its ✕.
+- (void)sideWidthChosen:(CGFloat)width;
+- (void)closeSideOfTab:(TsubasaTab)tab;
+// Dragging a page by its grip (window points): the strip zooms out, the others make room; it goes
+// where it's dropped (NO: back where it was) and the strip zooms back in.
+- (void)beginMovingTab:(TsubasaTab)tab from:(NSPoint)windowPoint;
+- (void)moveTabTo:(NSPoint)windowPoint;
+- (void)moveTab:(TsubasaTab)tab by:(int)step;  // one place left (-1) or right (1)
+- (void)endMovingTab:(BOOL)drop;
 // Fits a page to its site's width (a double-click on its edge, its menu's Width › Fit); `done`
 // gets NO when the page couldn't be measured (asleep, a new tab page) and nothing changed.
 - (void)fitTab:(TsubasaTab)tab done:(nullable void (^)(BOOL fitted))done;
@@ -268,6 +277,13 @@ struct TsubasaLists {
 // page, a click goes there, Esc or a click outside closes it.
 @property(readonly) BOOL overviewShown;
 - (void)setOverview:(BOOL)on look:(const TsubasaLook&)look;
+// An extension's side panel beside a page (nil: closed).
+- (void)setSide:(nullable NSView*)view name:(nullable NSString*)name icon:(nullable NSImage*)icon forTab:(TsubasaTab)tab;
+// A page being dragged along the strip (root points); 0: none.
+@property(readonly) TsubasaTab movingTab;
+- (void)beginMove:(TsubasaTab)tab from:(NSPoint)point;
+- (void)moveTo:(NSPoint)point;
+- (void)endMove:(BOOL)drop;
 - (void)removeTab:(TsubasaTab)tab;
 - (nullable NSView*)columnOf:(TsubasaTab)tab;
 // The link under the pointer in a page (empty: none): shown at the bottom left inside its frame.
@@ -434,6 +450,7 @@ NSMenu* TsubasaBarItemsMenu(void);
 - (NSRect)peekCardNow;
 @property(readonly) BOOL switcherShown;
 - (BOOL)ownsWindow:(NSWindow*)window;  // the mini window
+@property(readonly) TsubasaTab peekTab;  // the page in Peek (0: none)
 @property(readonly) TsubasaTab miniTab;  // the mini window's page (0: none)
 @property(readonly, nullable) NSWindow* miniWindow;
 - (void)focusMini;           // the mini window takes the keyboard again (⌘L's panel closed)
@@ -483,6 +500,13 @@ void TsubasaRestartToUpdate(void);
 NSString* TsubasaChangelogURL(void);
 BOOL TsubasaWhatsNew(void);
 void TsubasaDismissWhatsNew(void);
+// A crash since the last time it was asked about ({when, text, path}, or nil), the sheet that shows
+// the report and offers to open it as a GitHub issue, and forgetting it (tsubasa_crashes.mm).
+void TsubasaStartCrashReports(void);
+NSDictionary* _Nullable TsubasaCrash(void);
+void TsubasaShowCrashReport(NSWindow* _Nullable window, void (^open)(NSString* url));
+void TsubasaForgetCrash(void);
+NSString* TsubasaCrashIssueURL(NSString* text);
 
 // Search from anywhere (tsubasa_anywhere.mm): the person's shortcut opens ⌘T over any app.
 // TsubasaStartAnywhere registers it (again when Settings changes it); `fired` runs on the main

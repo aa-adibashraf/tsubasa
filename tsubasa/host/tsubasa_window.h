@@ -141,6 +141,8 @@ typedef uint64_t TsubasaTab;
 // scheme: the system's, light, dark; 40 / 41 motion as is / reduced. Answered with
 // setTab:developer:.
 - (void)tsubasaDeveloper:(TsubasaTab)tab action:(uint32_t)action;
+// The ✕ on an extension's side panel (the view given to setTab:side:extension:name:).
+- (void)tsubasaCloseSide:(NSView*)view;
 - (void)tsubasaSetSearchEngine:(NSUInteger)index;
 // Settings' Preload pages: whether links likely to be opened next are connected to, or loaded,
 // ahead of the click (@YES, @NO), and turning it on or off.
@@ -268,6 +270,8 @@ API_AVAILABLE(macos(14.0))
 // Opens the command panel on its History scope (⌘Y does; so should the
 // browser's own way to show history, e.g. a chrome://history navigation).
 - (void)showHistory;
+// A new page: ⌘T, as from the keyboard (Chrome's New Tab and New Window menu items).
+- (void)showNewPage;
 // Whose storage a tab has (when it's added and after a reopen): 0 the shared
 // one, or the space id it was opened for.
 - (void)setTab:(TsubasaTab)tab partition:(uint64_t)partition;
@@ -326,6 +330,11 @@ API_AVAILABLE(macos(14.0))
 // A page's DevTools frontend (its view, shown in a pane sliding out from behind the page), or nil
 // when it closed.
 - (void)setTab:(TsubasaTab)tab devtools:(nullable NSView*)view;
+// An extension's side panel beside a page (chrome.sidePanel): its page's view in a drawer like
+// DevTools', with the extension's icon and `name`. A second one on the same page takes its place.
+- (void)setTab:(TsubasaTab)tab side:(NSView*)view extension:(NSString*)extensionId name:(NSString*)name;
+// That view's panel closed (nothing if another has taken its place).
+- (void)closeSide:(NSView*)view;
 // A page's developer settings as they stand: @"errors" (console errors since it loaded),
 // @"cacheOff", @"reduceMotion" (BOOL), @"network" (0–4), @"scheme" (0–2), as in
 // tsubasaDeveloper:action:.

@@ -88,6 +88,7 @@ pub struct TsubasaPageInfo {
     pub fav_rgb: TsubasaRgb,
     pub dev: f32,
     pub dev_w: f32,
+    pub side_w: f32,
 }
 
 #[repr(C)]
@@ -390,6 +391,7 @@ pub unsafe extern "C" fn tsubasa_core_pages(p: *mut TsubasaCore, all: u32, out: 
                 fav_rgb: rgb(pg.fav.rgb),
                 dev: col.map_or(0.0, |cl| cl.dev),
                 dev_w: if si == r.m.current { rest.col(pg.id).map_or(0.0, |cl| cl.dev) } else { 0.0 },
+                side_w: if si == r.m.current { crate::model::side_width(pg.side, r.m.size.0 - 2.0 * r.m.metrics().pad) } else { 0.0 },
             };
             out[n] = info;
             n += 1;
@@ -1384,6 +1386,22 @@ pub extern "C" fn tsubasa_core_tab_devtools(p: *mut TsubasaCore, id: Id, width: 
 pub extern "C" fn tsubasa_core_tab_devtools_drag(p: *mut TsubasaCore, id: Id, width: f32) {
     if let Some(c) = core(p) {
         c.r.drag_devtools(id, width);
+    }
+}
+
+/// An extension's side panel beside a page: 0 closed, -1 the default width, or its width.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_tab_side(p: *mut TsubasaCore, id: Id, width: f32) {
+    if let Some(c) = core(p) {
+        c.r.set_side(id, width);
+    }
+}
+
+/// Dragging the side panel's edge: its width (points) follows at once.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_tab_side_drag(p: *mut TsubasaCore, id: Id, width: f32) {
+    if let Some(c) = core(p) {
+        c.r.drag_side(id, width);
     }
 }
 

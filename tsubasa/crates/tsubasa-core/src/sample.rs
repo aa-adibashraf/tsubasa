@@ -29,6 +29,7 @@ fn page(id: u64, p: P, now: f64) -> Page {
         float: Float::None,
         partition: Some(0),
         devtools: 0.0,
+        side: 0.0,
         unread: 0,
         unread_seen: 0,
         pin_url: String::new(),

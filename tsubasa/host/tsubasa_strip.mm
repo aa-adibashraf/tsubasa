@@ -945,12 +945,15 @@ NSColor* AuroraColour(int i) {
 // On a developer drawer's far edge instead: dragging sets the drawer's width (pageWidth is its
 // width now); a double-click puts the default back.
 @property BOOL devtools;
+// The same on an extension's side panel.
+@property BOOL side;
 @end
 
 @implementation TsubasaEdgeHandle {
   CALayer* _pill;
   CGFloat _downX, _downW;
   CGFloat _lastX;   // the pointer now (superview)
+  CGFloat _dragW;   // the width dragged to
   CGFloat _extra;   // width added by scrolling the strip at the window's edge
   NSTimer* _edgeScroll;
   CFTimeInterval _edgeTick;
@@ -1009,6 +1012,12 @@ NSColor* AuroraColour(int i) {
   if (!_dragging) [self showPill:hovered];
 }
 - (void)mouseDown:(NSEvent*)event {
+  if (_side && event.clickCount == 2) {
+    tsubasa_core_tab_side(_host.core, _tab, -1);
+    [_host sideWidthChosen:-1];
+    [_host wake];
+    return;
+  }
   if (_devtools && event.clickCount == 2) {
     tsubasa_core_tab_devtools(_host.core, _tab, -1);
     [_host devToolsWidthChosen:-1];
@@ -1037,17 +1046,20 @@ NSColor* AuroraColour(int i) {
   _downX = [self.superview convertPoint:event.locationInWindow fromView:nil].x;
   _lastX = _downX;
   _extra = 0;
-  _downW = _pageWidth;
+  _downW = _dragW = _pageWidth;
   _dragging = YES;
   // A page's edge focuses its page; a drawer's doesn't (focusing scrolls to show the page and its
   // drawer, which would move the strip out from under the pointer).
-  if (!_devtools) tsubasa_core_focus(_host.core, _tab);
+  if (!_devtools && !_side) tsubasa_core_focus(_host.core, _tab);
   [_host wake];
   [self showPill:YES];
 }
 - (void)applyWidth {
   const float w = static_cast<float>(_downW + (_lastX - _downX) + _extra);
-  if (_devtools) {
+  _dragW = std::clamp<CGFloat>(w, 300, 900);  // the core's limits for a drawer
+  if (_side) {
+    tsubasa_core_tab_side_drag(_host.core, _tab, w);
+  } else if (_devtools) {
     tsubasa_core_tab_devtools_drag(_host.core, _tab, w);
   } else {
     tsubasa_core_page_drag_width(_host.core, _tab, w);
@@ -1086,7 +1098,7 @@ NSColor* AuroraColour(int i) {
   _edgeTick = now;
   const CGFloat v = _dragging ? [self edgeSpeed] : 0;
   // Done: away from the edges, or the page can't grow (shrink) any further.
-  const BOOL stuck = _devtools ? NO : (v > 0 ? _pageWidth >= _stripWidth - 0.5 : _pageWidth <= 320.5);
+  const BOOL stuck = _devtools || _side ? NO : (v > 0 ? _pageWidth >= _stripWidth - 0.5 : _pageWidth <= 320.5);
   if (v == 0 || stuck) {
     [_edgeScroll invalidate];
     _edgeScroll = nil;
@@ -1099,7 +1111,9 @@ NSColor* AuroraColour(int i) {
   [_host wake];
 }
 - (void)mouseUp:(NSEvent*)event {
-  if (_devtools && _dragging) [_host devToolsWidthChosen:_pageWidth];
+  // As dragged, not as last drawn (a frame or more behind the pointer).
+  if (_devtools && _dragging) [_host devToolsWidthChosen:_dragW];
+  if (_side && _dragging) [_host sideWidthChosen:_dragW];
   _dragging = NO;
   [_edgeScroll invalidate];
   _edgeScroll = nil;
@@ -1127,10 +1141,19 @@ static const CGFloat kDevRing = 6;
 }
 @end
 
-@interface TsubasaDevPane : NSView
+// What a drawer beside a page is to the strip (placeDrawer:): DevTools' or a side panel's.
+@protocol TsubasaDrawer
+@property(nonatomic, nullable) NSView* frontend;  // what it shows; nil once it closed
+@property CGFloat full;  // the room it last opened to (it slides back from there)
+@property CGFloat room;  // the room it has this frame
+- (void)placeCard:(NSRect)cardFrame radius:(CGFloat)radius;
+@end
+
+@interface TsubasaDevPane : NSView <TsubasaDrawer>
 @property(readonly) NSView* card;
 @property(nonatomic, nullable) NSView* frontend;  // DevTools' view; nil once it closed
 @property CGFloat full;  // the room it last opened to (it slides back from there)
+@property CGFloat room;
 @property TsubasaTab tab;
 @property(weak) id<TsubasaViewsHost> host;
 - (void)placeCard:(NSRect)cardFrame radius:(CGFloat)radius;
@@ -1361,6 +1384,148 @@ static const CGFloat kDevRing = 6;
 }
 @end
 
+// An extension's side panel (chrome.sidePanel): a drawer like DevTools', out from behind the page (or
+// behind its DevTools). Its header has the extension's icon and name, and closes it.
+@interface TsubasaSidePane : NSView <TsubasaDrawer>
+@property(readonly) NSView* card;
+@property(nonatomic, nullable) NSView* frontend;
+@property CGFloat full;
+@property CGFloat room;
+- (void)setName:(NSString*)name icon:(nullable NSImage*)icon ui:(CGFloat)ui;
+@property(copy) void (^onClose)(void);
+@end
+
+@implementation TsubasaSidePane {
+  NSView* _header;
+  CALayer* _rule;
+  NSImageView* _icon;
+  NSTextField* _name;
+  TsubasaControl* _close;
+  CGFloat _ui;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+  if (!(self = [super initWithFrame:frame])) return nil;
+  _ui = 1;
+  self.wantsLayer = YES;
+  self.layer.masksToBounds = YES;
+  _card = [[TsubasaDevCard alloc] initWithFrame:NSZeroRect];
+  _card.wantsLayer = YES;
+  _card.layer.masksToBounds = YES;
+  _card.layer.cornerCurve = kCACornerCurveContinuous;
+  _card.layer.maskedCorners = kCALayerMaxXMinYCorner | kCALayerMaxXMaxYCorner;
+  _card.layer.backgroundColor = [NSColor colorWithSRGBRed:0.110 green:0.114 blue:0.133 alpha:1].CGColor;
+  _card.layer.borderWidth = 0.5;
+  _card.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
+  [self addSubview:_card];
+  _header = [[NSView alloc] initWithFrame:NSZeroRect];
+  _header.wantsLayer = YES;
+  _header.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.045].CGColor;
+  _rule = [CALayer layer];
+  _rule.backgroundColor = [NSColor colorWithWhite:1 alpha:0.09].CGColor;
+  _rule.actions = @{@"bounds" : NSNull.null, @"position" : NSNull.null};
+  [_header.layer addSublayer:_rule];
+  [_card addSubview:_header];
+  _icon = [[NSImageView alloc] initWithFrame:NSZeroRect];
+  _icon.imageScaling = NSImageScaleProportionallyUpOrDown;
+  _icon.contentTintColor = [NSColor colorWithWhite:1 alpha:0.72];
+  [_header addSubview:_icon];
+  _name = TsubasaLabel(@"", TsubasaFont(12, NSFontWeightSemibold), [NSColor colorWithWhite:1 alpha:0.92]);
+  _name.lineBreakMode = NSLineBreakByTruncatingTail;
+  [_header addSubview:_name];
+  _close = [[TsubasaControl alloc] initWithFrame:NSZeroRect];
+  _close.cornerRadius = 7;
+  _close.hoverFill = [NSColor colorWithWhite:1 alpha:0.10];
+  _close.toolTip = @"Close side panel";
+  __weak TsubasaSidePane* weak = self;
+  _close.action = ^(TsubasaControl*) {
+    if (TsubasaSidePane* me = weak; me && me.onClose) me.onClose();
+  };
+  [_header addSubview:_close];
+  return self;
+}
+- (BOOL)isFlipped {
+  return YES;
+}
+- (BOOL)mouseDownCanMoveWindow {
+  return NO;
+}
+- (void)setFrontend:(NSView*)frontend {
+  if (frontend == _frontend) return;
+  if (_frontend.superview == _card) [_frontend removeFromSuperview];
+  _frontend = frontend;
+  if (!frontend) return;
+  [frontend removeFromSuperview];
+  frontend.autoresizingMask = NSViewNotSizable;
+  frontend.hidden = NO;
+  [_card addSubview:frontend positioned:NSWindowBelow relativeTo:_header];
+}
+- (void)setName:(NSString*)name icon:(NSImage*)icon ui:(CGFloat)ui {
+  if (ui > 0) _ui = ui;
+  _name.stringValue = name ?: @"";
+  _name.font = TsubasaFont(12 * _ui, NSFontWeightSemibold);
+  _icon.image = icon ?: TsubasaSymbol(@"puzzlepiece.extension", 11 * _ui, NSFontWeightSemibold);
+  [_close.subviews.firstObject removeFromSuperview];
+  [_close addSubview:TsubasaSymbolView(@"xmark", 11.5 * _ui, NSFontWeightSemibold, [NSColor colorWithWhite:1 alpha:0.72])];
+  [self layoutHeader];
+}
+- (void)layoutHeader {
+  const NSRect hb = _header.bounds;
+  const CGFloat h = hb.size.height, b = round(24 * _ui), i = round(16 * _ui);
+  _close.frame = NSMakeRect(hb.size.width - 6 - b, (h - b) / 2, b, b);
+  _close.subviews.firstObject.frame = _close.bounds;
+  _icon.frame = NSMakeRect(12, (h - i) / 2, i, i);
+  const CGFloat lh = _name.intrinsicContentSize.height, x = 12 + i + 8;
+  _name.frame = NSMakeRect(x, (h - lh) / 2, std::max<CGFloat>(0, NSMinX(_close.frame) - 6 - x), lh);
+  _rule.frame = CGRectMake(0, h - 0.5, hb.size.width, 0.5);
+}
+- (void)placeCard:(NSRect)cardFrame radius:(CGFloat)radius {
+  if (!NSEqualRects(_card.frame, cardFrame)) _card.frame = cardFrame;
+  if (_card.layer.cornerRadius != radius) _card.layer.cornerRadius = radius;
+  const CGFloat left = kDevTuck + kDevRing, hh = round(34 * _ui);
+  const NSRect header = NSMakeRect(left, 0, std::max<CGFloat>(0, cardFrame.size.width - left), hh);
+  if (!NSEqualRects(_header.frame, header)) {
+    _header.frame = header;
+    [self layoutHeader];
+  }
+  const NSRect f = NSMakeRect(left, hh, header.size.width, std::max<CGFloat>(0, cardFrame.size.height - hh));
+  if (_frontend && !NSEqualRects(_frontend.frame, f)) _frontend.frame = f;
+}
+@end
+
+// In an open grip, before the site: six dots to drag the page by (the grip takes the events).
+@interface TsubasaGripHandle : NSView <TsubasaCursorView>
+@property(nonatomic) NSColor* ink;
+@end
+@implementation TsubasaGripHandle
+- (BOOL)isFlipped {
+  return YES;
+}
+- (BOOL)mouseDownCanMoveWindow {
+  return NO;
+}
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+  return YES;
+}
+- (NSCursor*)tsubasaCursor {
+  return NSCursor.openHandCursor;
+}
+- (void)setInk:(NSColor*)ink {
+  _ink = ink;
+  self.needsDisplay = YES;
+}
+- (void)drawRect:(NSRect)dirty {
+  const NSSize b = self.bounds.size;
+  const CGFloat u = b.height / 22, d = 2.4 * u, step = 4.6 * u;
+  [(_ink ?: NSColor.secondaryLabelColor) setFill];
+  for (int c = 0; c < 2; ++c) {
+    for (int r = 0; r < 3; ++r) {
+      const NSRect dot = NSMakeRect(b.width / 2 - step / 2 + c * step - d / 2, b.height / 2 + (r - 1) * step - d / 2, d, d);
+      [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
+    }
+  }
+}
+@end
+
 @interface TsubasaGrip : NSView <TsubasaHoverable, NSTextFieldDelegate>
 @property TsubasaTab tab;
 @property(weak) id<TsubasaViewsHost> host;
@@ -1498,6 +1663,9 @@ static const CGFloat kDevRing = 6;
   NSImageView* _pin;
   TsubasaPassView* _controls;
   TsubasaFavicon* _fav;
+  TsubasaGripHandle* _handle;
+  NSPoint _downAt;  // where the button went down (window); a drag from there moves the page
+  BOOL _pressed, _moving;
   TsubasaControl* _address;
   TsubasaControl* _site;  // the site card: pop out, copy link, zoom, notifications and the rest
   NSTextField* _domain;
@@ -1564,6 +1732,9 @@ static const CGFloat kDevRing = 6;
     _controls.wantsLayer = YES;
     _controls.alphaValue = 0;
     [self addSubview:_controls];
+    _handle = [[TsubasaGripHandle alloc] initWithFrame:NSZeroRect];
+    _handle.toolTip = @"Drag to move the page along the strip";
+    [_controls addSubview:_handle];
     __weak TsubasaGrip* weak = self;
     _address = [self control:^(TsubasaGrip* g) {
       TsubasaCore* core = g.host.core;
@@ -1586,11 +1757,14 @@ static const CGFloat kDevRing = 6;
     _reload = [self control:^(TsubasaGrip* g) { [g page:2]; }];
     _width = [self control:^(TsubasaGrip* g) { [g stepWidth]; }];
     _width.toolTip = @"Width: ⌥⌘= wider, ⌥⌘− narrower (or drag the page's right edge)";
+    _width.accessibilityLabel = @"Page width";
+    _site.accessibilityLabel = @"Site";
+    _address.accessibilityLabel = @"Address";
     _back.toolTip = @"Back (⌘[)";
     _forward.toolTip = @"Forward (⌘])";
     _reload.toolTip = @"Reload (⌘R)";
-    _close.toolTip = @"Close (⌘W)";
     _close = [self control:^(TsubasaGrip* g) { [g page:3]; }];
+    _close.toolTip = @"Close (⌘W)";
     _shield = [self control:^(TsubasaGrip* g) {
       [g.host toggleShieldForTab:g.tab];
     }];
@@ -1900,7 +2074,32 @@ static const CGFloat kDevRing = 6;
   [NSMenu popUpContextMenu:TsubasaPageMenu(self.host, self.tab) withEvent:event forView:self];
 }
 
+// Dragged by its handle (or the closed pill), the page moves along the strip: the strip zooms out
+// under the pointer, the others make room, and it zooms back in where the page is let go.
+- (void)mouseDown:(NSEvent*)event {
+  _downAt = event.locationInWindow;
+  _pressed = !_finding && !_toasting;
+}
+- (void)mouseDragged:(NSEvent*)event {
+  if (!_pressed) return;
+  const NSPoint p = event.locationInWindow;
+  if (!_moving) {
+    if (std::hypot(p.x - _downAt.x, p.y - _downAt.y) < 4) return;
+    _moving = YES;
+    [self.host beginMovingTab:self.tab from:_downAt];
+  }
+  [NSCursor.closedHandCursor set];
+  [self.host moveTabTo:p];
+}
 - (void)mouseUp:(NSEvent*)event {
+  const BOOL moved = _moving;
+  _pressed = _moving = NO;
+  if (moved) {
+    [NSCursor.arrowCursor set];
+    [self.host endMovingTab:YES];
+    [self setOpen:NO];
+    return;
+  }
   if (_finding) return;
   tsubasa_core_focus(self.host.core, self.tab);
   [self.host wake];
@@ -2002,7 +2201,9 @@ static const CGFloat kDevRing = 6;
   _shieldCount.textColor = TsubasaFg(look, 0.7);
   // The open layout, left to right.
   const CGFloat h = kGripOpenH - 6, pad = 3, fs = round(14 * ui);
-  CGFloat x = pad;
+  _handle.ink = TsubasaFg(look, 0.55);
+  _handle.frame = NSMakeRect(pad, 3, round(16 * ui), h);
+  CGFloat x = NSMaxX(_handle.frame);
   const CGFloat dw = std::min<CGFloat>(180 * ui, TsubasaTextWidth(_domain));
   _address.frame = NSMakeRect(x, 3, 8 + fs + 6 + dw + 8, h);
   _fav.frame = NSMakeRect(8, (h - fs) / 2, fs, fs);
@@ -2159,9 +2360,47 @@ static const CGFloat kDevRing = 6;
   });
 }
 
+// To VoiceOver: a button named for the page, with its controls once it's open. What they do most is
+// on it closed too, as actions, with the drag's moves.
+- (BOOL)isAccessibilityElement {
+  return YES;
+}
+- (NSAccessibilityRole)accessibilityRole {
+  return _open ? NSAccessibilityGroupRole : NSAccessibilityButtonRole;
+}
+- (NSString*)accessibilityLabel {
+  return [@"Page controls, " stringByAppendingString:_domain.stringValue ?: @""];
+}
+- (NSArray*)accessibilityChildren {
+  return _open ? NSAccessibilityUnignoredChildren(_finding ? @[ _find ] : @[ _controls ]) : @[];
+}
+- (BOOL)accessibilityPerformPress {
+  tsubasa_core_focus(self.host.core, self.tab);
+  [self.host wake];
+  [self setOpen:YES];
+  return YES;
+}
+- (NSArray<NSAccessibilityCustomAction*>*)accessibilityCustomActions {
+  __weak TsubasaGrip* weak = self;
+  auto action = ^(NSString* name, void (^run)(TsubasaGrip*)) {
+    return [[NSAccessibilityCustomAction alloc] initWithName:name handler:^BOOL {
+      TsubasaGrip* g = weak;
+      if (g) run(g);
+      return g != nil;
+    }];
+  };
+  return @[
+    _open ? action(@"Hide controls", ^(TsubasaGrip* g) { [g setOpen:NO]; }) : action(@"Show controls", ^(TsubasaGrip* g) { [g setOpen:YES]; }),
+    action(@"Back", ^(TsubasaGrip* g) { [g page:0]; }), action(@"Forward", ^(TsubasaGrip* g) { [g page:1]; }),
+    action(@"Reload", ^(TsubasaGrip* g) { [g page:2]; }), action(@"Move left", ^(TsubasaGrip* g) { [g.host moveTab:g.tab by:-1]; }),
+    action(@"Move right", ^(TsubasaGrip* g) { [g.host moveTab:g.tab by:1]; }), action(@"Close page", ^(TsubasaGrip* g) { [g page:3]; }),
+  ];
+}
+
 - (void)setOpen:(BOOL)open {
   if (open == _open) return;
   _open = open;
+  NSAccessibilityPostNotification(self, NSAccessibilityLayoutChangedNotification);
   if (open) [self.superview addSubview:self];  // above its neighbours
   [self layoutPill:YES];
 }
@@ -2353,6 +2592,8 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   TsubasaPassView* _devView;  // developer panes: under the pages and their shadows
   NSMutableDictionary<NSNumber*, TsubasaDevPane*>* _devPanes;
   NSMutableDictionary<NSNumber*, TsubasaEdgeHandle*>* _devEdges;  // their far edges (drag to resize)
+  NSMutableDictionary<NSNumber*, TsubasaSidePane*>* _sidePanes;   // extensions' side panels
+  NSMutableDictionary<NSNumber*, TsubasaEdgeHandle*>* _sideEdges;
   TsubasaPassView* _shadowsView;
   TsubasaPassView* _columnsView;
   NSView* _ring;
@@ -2385,6 +2626,15 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   std::unordered_map<TsubasaTab, NSRect> _ovRects;  // where each page shows (root points)
   TsubasaOverviewCatcher* _catcher;
   NSView* _ovLabel;
+  // A page being dragged by its grip: Overview's zoomed-out strip, closer in, under the pointer.
+  TsubasaTab _moveTab;
+  NSPoint _moveFrom, _movePointer;  // root points
+  BOOL _moveStarted;                // its first placement is done (the values below are set)
+  CGFloat _moveScale, _moveLeft, _moveTop, _moveGrabX, _moveGrabY;  // the rail's left edge and top; where the page is held
+  size_t _moveSlot, _moveHome;      // among the other pages: where it would go, where it was
+  TsubasaTab _moveBefore;           // the page it would go before (0: the end)
+  CFTimeInterval _moveTick, _moveSettle, _moveBegan;
+  BOOL _moveLanding;                // zooming back in after a drop
   // A page in full screen: its column is out of the strip, filling the window (setFullscreen:in:).
   TsubasaTab _fullTab;
   __weak NSView* _fullFrom;  // where its column was (the strip, Peek or the mini window)
@@ -2419,6 +2669,8 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   _devView = layer();
   _devPanes = [NSMutableDictionary dictionary];
   _devEdges = [NSMutableDictionary dictionary];
+  _sidePanes = [NSMutableDictionary dictionary];
+  _sideEdges = [NSMutableDictionary dictionary];
   _shadowsView = layer();
   _columnsView = layer();
   _ring = [[TsubasaPassView alloc] initWithFrame:NSZeroRect];
@@ -2501,7 +2753,30 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   pane.frontend = view;
 }
 
+- (void)setSide:(NSView*)view name:(NSString*)name icon:(NSImage*)icon forTab:(TsubasaTab)tab {
+  TsubasaSidePane* pane = _sidePanes[@(tab)];
+  if (!view && !pane) return;
+  if (!pane) {
+    pane = [[TsubasaSidePane alloc] initWithFrame:NSZeroRect];
+    pane.hidden = YES;  // until the strip places it
+    _sidePanes[@(tab)] = pane;
+    // Behind DevTools' drawers: with both open it comes out from under that one.
+    [_devView addSubview:pane positioned:NSWindowBelow relativeTo:nil];
+    __weak id<TsubasaViewsHost> host = _host;
+    pane.onClose = ^{
+      [host closeSideOfTab:tab];
+    };
+  }
+  if (view) [pane setName:name icon:icon ui:_look.ui > 0 ? _look.ui : 1];
+  pane.frontend = view;
+}
+
 - (void)removeTab:(TsubasaTab)tab {
+  if (tab == _moveTab) [self endMove:NO];
+  [_sideEdges[@(tab)] removeFromSuperview];
+  [_sideEdges removeObjectForKey:@(tab)];
+  [_sidePanes[@(tab)] removeFromSuperview];
+  [_sidePanes removeObjectForKey:@(tab)];
   if (tab == _fullTab) {
     _fullTab = 0;
     _fullFrom = nil;
@@ -2853,6 +3128,13 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
       _edges[key] = e;
       [_gripsView addSubview:e positioned:NSWindowBelow relativeTo:nil];
     }
+    TsubasaColumnView* column = _columns[key];
+    if (column) {
+      NSString* title = Str(p.title);
+      column.accessibilityElement = YES;
+      column.accessibilityRole = NSAccessibilityGroupRole;
+      column.accessibilityLabel = title.length ? title : Str(p.domain);
+    }
     TsubasaGrip* g = _grips[key];
     if (!g) {
       g = [[TsubasaGrip alloc] initWithFrame:NSZeroRect];
@@ -3104,7 +3386,7 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
     _catcher.frame = root.bounds;
     [_catcher removeFromSuperview];
     [root addSubview:_catcher positioned:NSWindowAbove relativeTo:_gripsView];
-    [self buildOverviewLabel:look fade:YES];
+    if (!_moveTab) [self buildOverviewLabel:look fade:YES];
   } else {
     NSView* label = _ovLabel;
     _ovLabel = nil;
@@ -3234,6 +3516,10 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   const BOOL leaving = !_overview && CACurrentMediaTime() < _ovUntil;
   _foldsView.hidden = _overview;
   _devView.hidden = _overview;
+  if (_overview && _moveTab) {
+    [self placeMove:pages count:count look:look];
+    return;
+  }
   if (_overview) {
     [self placeOverview:pages count:count look:look animate:animate];
     return;
@@ -3266,7 +3552,10 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
       const BOOL showing = (visible || leaving) && p.rect.w > 1 && !(p.flags & kTsubasaPageFolded);
       if (column.hidden != !showing) column.hidden = !showing;
       if (showing && !column.superview) [_columnsView addSubview:column];
-      if (showing) TsubasaMoveColumn(column, frame, CATransform3DIdentity, animate);
+      // Dropped somewhere else, the strip is still springing to its new order: aim at where each
+      // page is going each frame.
+      const CFTimeInterval slide = _moveLanding && leaving ? std::max<CFTimeInterval>(_ovUntil - CACurrentMediaTime(), 0.06) : animate;
+      if (showing) TsubasaMoveColumn(column, frame, CATransform3DIdentity, slide);
       column.layer.borderWidth = 0.5;
       column.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.16].CGColor;
       _shadows[key].hidden = YES;
@@ -3443,68 +3732,264 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
 // Developer panes: each a card a little shorter than its page, its left edge tucked under the
 // page's right edge, as far out as the page's developer room has opened this frame.
 - (void)placeDevPanes:(const TsubasaPageInfo*)pages count:(uint32_t)count look:(const TsubasaLook&)look {
-  if (!_devPanes.count) return;
+  if (!_devPanes.count && !_sidePanes.count) return;
   std::unordered_map<TsubasaTab, const TsubasaPageInfo*> byTab;
   for (uint32_t i = 0; i < count; ++i) byTab[pages[i].id] = &pages[i];
-  for (NSNumber* key in [_devPanes.allKeys copy]) {
-    TsubasaDevPane* pane = _devPanes[key];
+  NSMutableSet<NSNumber*>* keys = [NSMutableSet setWithArray:_devPanes.allKeys];
+  [keys addObjectsFromArray:_sidePanes.allKeys];
+  for (NSNumber* key in keys) {
     auto it = byTab.find(key.unsignedLongLongValue);
     const TsubasaPageInfo* p = it == byTab.end() ? nullptr : it->second;
-    if (p && p->dev_w > 0) pane.full = p->dev_w;
-    const CGFloat room = p ? p->dev : 0;
-    // Closed and slid all the way back: gone.
-    TsubasaEdgeHandle* edge = _devEdges[key];
-    if (!pane.frontend && room < 0.5 && (!p || p->dev_w <= 0)) {
-      [pane removeFromSuperview];
+    TsubasaDevPane* dev = _devPanes[key];
+    TsubasaSidePane* side = _sidePanes[key];
+    // One spring opens the room for both: what's already out keeps its place, the other gets the rest.
+    const CGFloat room = p ? p->dev : 0, sideTo = p ? p->side_w : 0, devTo = p ? p->dev_w - p->side_w : 0;
+    CGFloat devRoom = 0, sideRoom = 0;
+    if (!side) {
+      devRoom = room;
+    } else if (!dev) {
+      sideRoom = room;
+    } else if (devTo <= 0 || (sideTo > 0 && side.room > sideTo - 1 && dev.room < devTo - 1)) {
+      sideRoom = std::min(room, sideTo);
+      devRoom = room - sideRoom;
+    } else {
+      devRoom = std::min(room, devTo);
+      sideRoom = room - devRoom;
+    }
+    if (dev && ![self placeDrawer:dev edges:_devEdges key:key page:p room:devRoom to:devTo from:0 look:look]) {
+      [dev removeFromSuperview];
       [_devPanes removeObjectForKey:key];
-      [edge removeFromSuperview];
-      [_devEdges removeObjectForKey:key];
+    }
+    if (side && ![self placeDrawer:side edges:_sideEdges key:key page:p room:sideRoom to:sideTo from:devRoom look:look]) {
+      [side removeFromSuperview];
+      [_sidePanes removeObjectForKey:key];
+    }
+  }
+}
+
+// One drawer, `from` points past its page's right edge, `room` points out of the `to` it opens to.
+// NO once it has closed and slid all the way back.
+- (BOOL)placeDrawer:(NSView<TsubasaDrawer>*)pane
+              edges:(NSMutableDictionary<NSNumber*, TsubasaEdgeHandle*>*)edges
+                key:(NSNumber*)key
+               page:(const TsubasaPageInfo*)p
+               room:(CGFloat)room
+                 to:(CGFloat)to
+               from:(CGFloat)from
+               look:(const TsubasaLook&)look {
+  if (to > 0) pane.full = to;
+  pane.room = room;
+  TsubasaEdgeHandle* edge = edges[key];
+  if (!pane.frontend && room < 0.5 && to <= 0) {
+    [edge removeFromSuperview];
+    [edges removeObjectForKey:key];
+    return NO;
+  }
+  if (!edge && pane.frontend) {
+    const BOOL side = edges == _sideEdges;
+    edge = [[TsubasaEdgeHandle alloc] initWithFrame:NSZeroRect];
+    edge.tab = key.unsignedLongLongValue;
+    edge.host = _host;
+    edge.devtools = !side;
+    edge.side = side;
+    edge.toolTip = side ? @"Drag to resize the side panel · double-click for the default width"
+                        : @"Drag to resize DevTools · double-click for the default width";
+    edges[key] = edge;
+    [_gripsView addSubview:edge positioned:NSWindowBelow relativeTo:nil];
+  }
+  // On screen by its own rect, not its page's: scrolled along, the page can be gone off the left
+  // while its drawer still shows.
+  const CGFloat stripW = _root.bounds.size.width;
+  const BOOL onScreen = p && p->rect.x + p->rect.w + from + room > 0 && p->rect.x < stripW;
+  const BOOL visible = p && onScreen && !(p->flags & (kTsubasaPageFolded | kTsubasaPagePeek | kTsubasaPageMini)) &&
+                       p->rect.w > 1 && room > 0.5 && pane.full > 0;
+  if (pane.hidden != !visible) pane.hidden = !visible;
+  // The far edge drags only once the drawer is out (and while it's open).
+  const BOOL draggable = visible && pane.frontend && to > 0 && room > to - 2;
+  if (edge && edge.hidden != !draggable) edge.hidden = !draggable;
+  if (!visible) return YES;
+  const NSRect page = NSMakeRect(p->rect.x, p->rect.y, p->rect.w, p->rect.h);
+  const CGFloat anchor = NSMaxX(page) + from;
+  // "A bit smaller than the page": inset top and bottom.
+  const CGFloat inset = round(std::max<CGFloat>(6, page.size.height * 0.012));
+  const CGFloat cardW = pane.full + kDevTuck;
+  const CGFloat cardX = anchor + room - cardW;
+  // Clipped to start inside the page (behind it), so a card wider than its room never shows past
+  // the page's left edge while it's tucked away.
+  const CGFloat clipL = std::max(cardX, NSMinX(page) + look.radius);
+  const NSRect clip = NSMakeRect(clipL, NSMinY(page) + inset, std::max<CGFloat>(0, anchor + room - clipL),
+                                 std::max<CGFloat>(0, page.size.height - 2 * inset));
+  if (!NSEqualRects(pane.frame, clip)) pane.frame = clip;
+  const CGFloat r = std::max<CGFloat>(6, look.radius * 0.85);
+  [pane placeCard:NSMakeRect(cardX - clipL, 0, cardW, clip.size.height) radius:r];
+  if (edge && !edge.hidden) {
+    // Over the drawer's far edge and the gap after it, clear of its header and corners.
+    const NSRect ef = NSMakeRect(round(NSMaxX(clip) - 6), NSMinY(clip) + 44, 12, std::max<CGFloat>(0, clip.size.height - 88));
+    if (!NSEqualRects(edge.frame, ef)) edge.frame = ef;
+    edge.pageWidth = room;
+  }
+  // Its page closing: it fades with the page.
+  const CGFloat t = (p->flags & kTsubasaPageClosing) && p->content_w > 1 ? std::clamp<CGFloat>(p->rect.w / p->content_w, 0, 1) : 1;
+  const float opacity = static_cast<float>(p->alpha * t * t * (3 - 2 * t));
+  if (pane.layer.opacity != opacity) pane.layer.opacity = opacity;
+  return YES;
+}
+
+// --- Moving a page by its grip ---
+
+- (TsubasaTab)movingTab {
+  return _moveTab;
+}
+
+- (void)beginMove:(TsubasaTab)tab from:(NSPoint)point {
+  if (_overview || !_columns[@(tab)]) return;
+  _moveTab = tab;
+  _moveFrom = _movePointer = point;
+  _moveStarted = NO;
+  _moveLanding = NO;
+  _moveBegan = CACurrentMediaTime();
+  [self setOverview:YES look:_look];
+}
+
+- (void)moveTo:(NSPoint)point {
+  if (!_moveTab) return;
+  _movePointer = point;
+  [_host wake];
+}
+
+- (void)endMove:(BOOL)drop {
+  const TsubasaTab tab = _moveTab;
+  if (!tab) return;
+  _moveTab = 0;
+  TsubasaColumnView* column = _columns[@(tab)];
+  column.layer.zPosition = 0;
+  _grips[@(tab)].alphaValue = 1;
+  if (drop && _moveStarted && _moveSlot != _moveHome) tsubasa_core_page_place(_host.core, tab, _moveBefore);
+  if (drop) tsubasa_core_go(_host.core, tab);
+  _moveLanding = YES;
+  [self setOverview:NO look:_look];
+}
+
+// The strip zoomed out around the pointer, the dragged page in the hand and a gap where it would go.
+- (void)placeMove:(const TsubasaPageInfo*)pages count:(uint32_t)count look:(const TsubasaLook&)look {
+  std::vector<const TsubasaPageInfo*> others;
+  const TsubasaPageInfo* mine = nullptr;
+  size_t home = 0, pins = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const TsubasaPageInfo& p = pages[i];
+    if ((p.flags & (kTsubasaPagePeek | kTsubasaPageMini | kTsubasaPageClosing | kTsubasaPageFolded)) || p.rect.w <= 1) continue;
+    if (p.id == _moveTab) {
+      mine = &p;
+      home = others.size();
       continue;
     }
-    if (!edge && pane.frontend) {
-      edge = [[TsubasaEdgeHandle alloc] initWithFrame:NSZeroRect];
-      edge.tab = key.unsignedLongLongValue;
-      edge.host = _host;
-      edge.devtools = YES;
-      edge.toolTip = @"Drag to resize DevTools · double-click for the default width";
-      _devEdges[key] = edge;
-      [_gripsView addSubview:edge positioned:NSWindowBelow relativeTo:nil];
-    }
-    // On screen by its own rect, not its page's: scrolled along, the page can be gone off the left
-    // while its drawer still shows.
-    const CGFloat stripW = _root.bounds.size.width;
-    const BOOL onScreen = p && NSMaxX(NSMakeRect(p->rect.x, 0, p->rect.w + room, 1)) > 0 && p->rect.x < stripW;
-    const BOOL visible = p && onScreen && !(p->flags & (kTsubasaPageFolded | kTsubasaPagePeek | kTsubasaPageMini)) &&
-                         p->rect.w > 1 && room > 0.5 && pane.full > 0;
-    if (pane.hidden != !visible) pane.hidden = !visible;
-    // The far edge drags only once the drawer is out (and while DevTools is open).
-    const BOOL draggable = visible && pane.frontend && p->dev_w > 0 && room > p->dev_w - 2;
-    if (edge && edge.hidden != !draggable) edge.hidden = !draggable;
-    if (!visible) continue;
-    const NSRect page = NSMakeRect(p->rect.x, p->rect.y, p->rect.w, p->rect.h);
-    // "A bit smaller than the page": inset top and bottom.
-    const CGFloat inset = round(std::max<CGFloat>(6, page.size.height * 0.012));
-    const CGFloat cardW = pane.full + kDevTuck;
-    const CGFloat cardX = NSMaxX(page) + room - cardW;
-    // Clipped to start inside the page (behind it), so a card wider than its room never shows past
-    // the page's left edge while it's tucked away.
-    const CGFloat clipL = std::max(cardX, NSMinX(page) + look.radius);
-    const NSRect clip = NSMakeRect(clipL, NSMinY(page) + inset, std::max<CGFloat>(0, NSMaxX(page) + room - clipL),
-                                   std::max<CGFloat>(0, page.size.height - 2 * inset));
-    if (!NSEqualRects(pane.frame, clip)) pane.frame = clip;
-    const CGFloat r = std::max<CGFloat>(6, look.radius * 0.85);
-    [pane placeCard:NSMakeRect(cardX - clipL, 0, cardW, clip.size.height) radius:r];
-    if (edge && !edge.hidden) {
-      // Over the drawer's far edge and the gap after it, clear of its header and corners.
-      const NSRect ef = NSMakeRect(round(NSMaxX(clip) - 6), NSMinY(clip) + 44, 12, std::max<CGFloat>(0, clip.size.height - 88));
-      if (!NSEqualRects(edge.frame, ef)) edge.frame = ef;
-      edge.pageWidth = room;
-    }
-    // Its page closing: it fades with the page.
-    const CGFloat t = (p->flags & kTsubasaPageClosing) && p->content_w > 1 ? std::clamp<CGFloat>(p->rect.w / p->content_w, 0, 1) : 1;
-    const float opacity = static_cast<float>(p->alpha * t * t * (3 - 2 * t));
-    if (pane.layer.opacity != opacity) pane.layer.opacity = opacity;
+    if (p.flags & kTsubasaPagePinned) ++pins;
+    others.push_back(&p);
   }
+  if (!mine) {
+    [self endMove:NO];
+    return;
+  }
+  const CGFloat W = _root.bounds.size.width, gap = mine->rect.w + mine->dev + look.pad;
+  const CFTimeInterval now = CACurrentMediaTime();
+  const CGFloat x0 = std::min<CGFloat>(others.empty() ? CGFLOAT_MAX : others.front()->rect.x, mine->rect.x);
+  // Where each of the others sits with the dragged page taken out (rail points, from the first page).
+  auto base = [&](size_t i) { return others[i]->rect.x - x0 - (i >= home ? gap : 0); };
+  CGFloat railW = gap;
+  if (!others.empty()) railW += base(others.size() - 1) + others.back()->rect.w + others.back()->dev;
+  if (!_moveStarted) {
+    _moveStarted = YES;
+    _moveHome = _moveSlot = home;
+    // All of it when it's short, else close enough to tell the pages apart (it scrolls at the edges).
+    _moveScale = std::clamp<CGFloat>((W - 80) / railW, 0.34, 0.62);
+    _moveGrabX = std::clamp<CGFloat>(_moveFrom.x - mine->rect.x, 0, mine->rect.w);
+    _moveGrabY = _moveFrom.y - mine->rect.y;
+    // Zoomed about the pointer: what's under it stays under it.
+    _moveLeft = _moveFrom.x - (mine->rect.x - x0 + _moveGrabX) * _moveScale;
+    _moveTop = _moveFrom.y - _moveGrabY * _moveScale;
+    _moveTick = now;
+    _moveSettle = now + 0.42;
+  }
+  const CGFloat s = _moveScale, fit = W - 80 - railW * s;
+  // Near the window's edges a longer strip scrolls along.
+  const CFTimeInterval dt = std::min<CFTimeInterval>(now - _moveTick, 0.05);
+  _moveTick = now;
+  const CGFloat zone = 90, px = _movePointer.x;
+  if (fit < 0 && now - _moveBegan > 0.3) {
+    const CGFloat depth = px > W - zone ? (px - (W - zone)) / zone : px < zone ? (px - zone) / zone : 0;
+    if (depth != 0) {
+      const CGFloat d = std::clamp<CGFloat>(depth, -1.3, 1.3);
+      _moveLeft -= (180 + 900 * std::abs(d)) * d * dt;
+    }
+  }
+  const CGFloat was = _moveLeft;
+  if (fit >= 0) _moveLeft = 40 + fit / 2;
+  else _moveLeft = std::clamp<CGFloat>(_moveLeft, 40 + fit, 40);
+  if (fit < 0 && was == _moveLeft && (px < zone || px > W - zone)) [_host wake];  // still scrolling
+  // The slot: past the middle of a page as it's drawn now, on either side of the gap.
+  const BOOL pinned = (mine->flags & kTsubasaPagePinned) != 0;
+  const size_t lo = pinned ? 0 : pins, hi = pinned ? pins : others.size();
+  size_t slot = std::clamp(_moveSlot, lo, hi);
+  auto middle = [&](size_t i) { return self->_moveLeft + (base(i) + (i >= slot ? gap : 0) + others[i]->rect.w / 2) * s; };
+  while (slot < hi && px > middle(slot)) ++slot;
+  while (slot > lo && px < middle(slot - 1)) --slot;
+  if (slot != _moveSlot) {
+    _moveSlot = slot;
+    _moveSettle = now + 0.3;
+    [NSHapticFeedbackManager.defaultPerformer performFeedbackPattern:NSHapticFeedbackPatternAlignment
+                                                      performanceTime:NSHapticFeedbackPerformanceTimeNow];
+  }
+  _moveBefore = slot < others.size() ? others[slot]->id : 0;
+  _ovRects.clear();
+  _ring.hidden = YES;
+  auto put = [&](const TsubasaPageInfo& p, CGFloat x, CGFloat y, CGFloat scale, CFTimeInterval animate, BOOL held) {
+    NSNumber* key = @(p.id);
+    TsubasaColumnView* column = self->_columns[key];
+    if (!column) return;
+    const BOOL onScreen = held || (x < W + 40 && x + p.rect.w * scale > -40);
+    if (!onScreen && animate <= 0) {
+      if (!column.hidden) column.hidden = YES;
+      return;
+    }
+    if (!column.superview) [self->_columnsView addSubview:column];
+    column.hidden = NO;
+    column.layer.cornerRadius = look.radius;
+    column.layer.cornerCurve = look.continuous ? kCACornerCurveContinuous : kCACornerCurveCircular;
+    NSView* page = column.subviews.firstObject;
+    const NSRect pageFrame = NSMakeRect(0, 0, std::max(p.content_w, p.rect.w), p.rect.h);
+    if (page && !NSEqualRects(page.frame, pageFrame)) page.frame = pageFrame;
+    if (animate <= 0) {
+      [column.layer removeAnimationForKey:@"tsubasa-move"];
+      [column.layer removeAnimationForKey:@"tsubasa-scale"];
+    }
+    TsubasaMoveColumn(column, NSMakeRect(x, y, p.rect.w, p.rect.h), CATransform3DMakeScale(scale, scale, 1), animate);
+    column.layer.zPosition = held ? 1 : 0;
+    column.layer.borderWidth = (held ? 2.5 : 0.5) / scale;
+    column.layer.borderColor = held ? TsubasaColor(look.accent, 1).CGColor : [NSColor colorWithWhite:1 alpha:0.16].CGColor;
+    self->_ovRects[p.id] = NSMakeRect(x, y, p.rect.w * scale, p.rect.h * scale);
+  };
+  const CFTimeInterval left = _moveSettle - now;
+  for (uint32_t i = 0; i < count; ++i) {
+    NSNumber* key = @(pages[i].id);
+    _shadows[key].hidden = YES;
+    // The one held stays, unseen: hidden, it would get no more of the drag.
+    if (pages[i].id == _moveTab) _grips[key].alphaValue = 0;
+    else _grips[key].hidden = YES;
+    _edges[key].hidden = YES;
+  }
+  for (size_t i = 0; i < others.size(); ++i) {
+    const CGFloat x = _moveLeft + (base(i) + (i >= slot ? gap : 0)) * s;
+    put(*others[i], round(x), round(_moveTop), s, left > 0 ? std::max<CFTimeInterval>(left, 0.1) : 0, NO);
+  }
+  const CFTimeInterval lift = _moveBegan + 0.3 - now;
+  const CGFloat hs = s * 1.03;
+  put(*mine, round(px - _moveGrabX * hs), round(_movePointer.y - _moveGrabY * hs), hs, lift > 0 ? std::max<CFTimeInterval>(lift, 0.08) : 0, YES);
+  for (NSNumber* key in _columns) {
+    if (_ovRects.count(key.unsignedLongLongValue)) continue;
+    TsubasaColumnView* c = _columns[key];
+    if (c.superview == _columnsView && !c.hidden) c.hidden = YES;
+  }
+  if (left > 0) [_host wake];
 }
 
 // Overview: the whole strip scaled to fit the width (at most 0.82) and centred; each column keeps

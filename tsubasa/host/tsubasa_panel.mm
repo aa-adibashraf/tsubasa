@@ -345,6 +345,7 @@ NSString* VisitWhen(double seconds) {
   [_content addSubview:_glass];
 
   _field = [[TsubasaPanelField alloc] initWithFrame:NSZeroRect];
+  _field.accessibilityLabel = @"Search or address";
   _field.bezeled = NO;
   _field.bordered = NO;
   _field.drawsBackground = NO;
@@ -1021,6 +1022,14 @@ NSString* VisitWhen(double seconds) {
   }
   if (_info.sel != _lastSel) {
     _lastSel = _info.sel;
+    // The typing stays in the field: VoiceOver says the row the arrows came to.
+    if (_shown && _info.sel < _rows.count && NSWorkspace.sharedWorkspace.voiceOverEnabled) {
+      NSString* said = _rows[_info.sel].accessibilityLabel;
+      if (said.length && _list.window) {
+        NSAccessibilityPostNotificationWithUserInfo(_list.window, NSAccessibilityAnnouncementRequestedNotification,
+                                                    @{NSAccessibilityAnnouncementKey : said, NSAccessibilityPriorityKey : @(NSAccessibilityPriorityHigh)});
+      }
+    }
     [self scrollSelectionVisible];
   }
 }

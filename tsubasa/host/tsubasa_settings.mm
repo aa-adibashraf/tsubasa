@@ -1100,6 +1100,18 @@ static NSString* HostOrURL(NSString* url) {
                                                 return [me button:@"Report a Problem" press:^(NSButton*) { open(@"https://github.com/aa-adibashraf/tsubasa/issues"); }];
                                               }],
                                         ]];
+    if (NSDictionary* crash = TsubasaCrash()) {
+      NSString* on = [NSDateFormatter localizedStringFromDate:crash[@"when"] dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle];
+      project.rows = [@[ [me row:@"Tsubasa quit unexpectedly"
+                          detail:[on stringByAppendingString:@". See the report, and send it if you like."]
+                           words:@"crash report quit unexpectedly"
+                         control:^NSView* {
+                           return [me button:@"See Report…" press:^(NSButton*) {
+                             TsubasaSettingsWindow* m = weak;
+                             if (m) TsubasaShowCrashReport(m->_window, open);
+                           }];
+                         }] ] arrayByAddingObjectsFromArray:project.rows];
+    }
     NSArray* groups = @[ project, [me group:nil
                    rows:@[
                      [me row:@"Tsubasa" detail:@"Pages side by side on a strip. Built on ungoogled-chromium." words:@"about version tsubasa helium" control:nil],

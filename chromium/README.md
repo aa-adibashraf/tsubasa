@@ -24,6 +24,9 @@ any script at another tree, such as a new Chromium version prepared beside the c
 | `boosts`, `panel-history`, `duplicate-page` | Boosts (your own changes to sites), history for the ⌘T panel, and Duplicate Page (a copy beside the page, with its history). |
 | `passkeys`, `apple-signin` | Passkeys from iCloud Keychain with Touch ID (the page's window found in Tsubasa's own windows), and Sign in with Apple with macOS's own sheet (`apple_signin`: Apple's sign-in runs in a WebKit view, which hands it to macOS; Apple's answer goes back to the page). Both need Apple's web browser passkey entitlement (below). |
 | `printing`, `bookmarks`, `private-windows` | macOS's own print panel; Chrome's bookmarks behind ⌘D and ⌘T › Bookmarks; and private windows: Tsubasa's window over an off-the-record profile, with nothing kept. |
+| `one-window`, `side-panels`, `no-tips` | Only Tsubasa's windows: whatever would open a Chrome window (an extension's `windows.create`, a menu, a tab "moved to a new window") uses Tsubasa's, and Chrome-only menu items are gone. An extension's side panel is a drawer beside its page. No Chrome tips, tutorials or first-run page. |
+| `extension-signin` | Extensions' sign-ins (`identity.launchWebAuthFlow`) with the real redirect address, which ungoogled's domain substitution rewrites. |
+| `test-offscreen` | With `TSUBASA_TEST_OFFSCREEN` set, no window can leave the bench display (below). |
 
 ## Outside the patches
 
@@ -96,6 +99,9 @@ are best run in a terminal window of their own.
   Apple notarize it, and makes `$TSUBASA_WORK/chromium/releases/<tag>/`: `Tsubasa.dmg` for
   downloads, plus Sparkle's zip and `appcast.xml`, signed with the EdDSA key "tsubasa" in the
   login keychain. `release.sh publish <tag>` uploads them as a GitHub release, marked latest.
+- **Small updates.** `prepare` also makes a `.delta` from each of the last three releases
+  (`TSUBASA_DELTAS`), about a tenth of the zip's size, from the zips kept in `releases/`. A copy
+  that's further behind, or doesn't match, downloads the zip. This adds a few minutes to a release.
 - **The changelog.** Add the release's notes to the website's `changelog.html` (the
   tsubasa-site repo) and deploy it: after updating, Tsubasa's bar shows **What's New** for a
   week, and it opens that page.
@@ -117,8 +123,18 @@ are best run in a terminal window of their own.
   the restart while no other Tsubasa runs: Sparkle relaunches the copy without its arguments, so it
   opens with the usual profile and hands off to a running Tsubasa (a stray window there). Afterwards,
   `chromium/lsclean.sh`.
+- **Crashes.** After a crash the bar shows **Crash Report** (`tsubasa/host/tsubasa_crashes.mm`): a
+  short text made from macOS's own report, with no pages, addresses or names in it. It's sent only if
+  the person opens it as a GitHub issue and submits it there. Its offsets are into the framework
+  whose UUID it ends with (`atos -o "Tsubasa Framework" -arch arm64 -offset 0x…`).
 - **Chromium point releases.** `point-release.sh` prepares a new ungoogled-chromium tag, builds and
   packages it, and never installs or publishes it. `launchd/` holds a template for running it
   daily. The procedure is in `tsubasa/docs/chromium-updates.md`.
 - **The old local feed.** `publish-update.sh` and `updates-server.sh` (127.0.0.1:8790) served
   copies made before releases moved to GitHub.
+
+## Checks off-screen
+
+`tsubasa/scripts/checks.sh OUT_DIR sidetest griptest axtest …` runs the test host's checks five at a
+time on an invisible display and fails if one fails or if any of their windows showed on a real one.
+Run a browser under test with `TSUBASA_TEST_OFFSCREEN=1`, for the same guard.
