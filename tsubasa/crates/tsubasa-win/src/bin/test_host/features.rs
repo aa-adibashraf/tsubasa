@@ -479,6 +479,60 @@ pub fn step(t: &SelfTest, step: u32) -> Option<u32> {
             let r = hit_rect(|h| matches!(h, Hit::Prompt(_, 2)))?;
             w.test_click(r.cx(), r.cy());
             log(format!("app prompts after: {}", w.test_prompts()));
+            // Pages' pictures: made up here (the real ones come from the browser).
+            for (n, p) in w.test_pages().iter().enumerate() {
+                let (iw, ih) = (286u32, 337u32);
+                let px: Vec<u8> = (0..iw * ih).flat_map(|i| {
+                    let (x, y) = (i % iw, i / iw);
+                    if y < 60 { [(60 + 40 * n).min(250) as u8, 90, 200, 255] } else if (y / 14) % 2 == 0 && x > 20 && x < 220 { [90, 90, 90, 255] } else { [245, 248, 250, 255] }
+                }).collect();
+                w.image("snapshot", &p.id.to_string(), &px, iw, ih);
+            }
+            press(VK_TAB, true, false, false);
+            w.frame_now();
+            shot("88-switcher");
+            press(VK_ESCAPE, false, false, false);
+            press(VK_O, true, false, true);
+            w.frame_now();
+            Some(400)
+        }
+        315 => {
+            shot("89-overview");
+            press(VK_ESCAPE, false, false, false);
+            let id = t.other.get();
+            let r = hit_rect(|h| *h == Hit::Dock(id))?;
+            w.test_hover(r.cx(), r.cy());
+            Some(700)
+        }
+        316 => {
+            shot("90-dock-preview");
+            w.test_hover(400.0, 400.0);
+            w.test_core(|c| c.sleep(t.other.get()));
+            w.frame_now();
+            Some(500)
+        }
+        317 => {
+            shot("91-asleep-cover");
+            // Developer tools beside a page: a plain window stands in for them.
+            let id = w.test_pages()[3].id;
+            w.test_core(|c| c.focus(id));
+            let tools = unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::*;
+                CreateWindowExW(WS_EX_TOOLWINDOW, windows::core::w!("EDIT"), windows::core::w!("Elements  Console  Sources  Network"), WS_POPUP | WINDOW_STYLE(ES_MULTILINE as u32), 0, 0, 400, 300, None, None, None, None).unwrap_or_default()
+            };
+            w.answer("devtools", id, &format!("{{\"window\":{}}}", tools.0 as isize));
+            w.answer("developer", id, r#"{"errors":3,"network":2,"scheme":2,"reduceMotion":false,"cacheOff":true}"#);
+            Some(1200)
+        }
+        318 => {
+            let id = w.test_pages()[3].id;
+            log(format!("devtools open: {:?}", w.test_with(|st| st.devtools_state(id).to_string())));
+            shot("92-devtools");
+            w.answer("devtools", id, r#"{"window":0}"#);
+            Some(1200)
+        }
+        319 => {
+            log(format!("devtools left: {:?}", w.test_with(|st| st.devtools.len())));
             None
         }
         _ => None,

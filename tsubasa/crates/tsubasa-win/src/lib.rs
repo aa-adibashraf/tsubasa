@@ -24,6 +24,8 @@ pub mod import;
 pub mod md;
 pub mod menus;
 pub mod notify;
+pub mod devtools;
+pub mod pictures;
 pub mod pipe;
 pub mod prefs;
 pub mod probe;

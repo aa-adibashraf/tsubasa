@@ -1346,6 +1346,10 @@ impl State {
 
 /// The card an agent waits on, over its page.
 pub fn page_card(st: &mut State, tab: u64, r: R) {
+    // The chat asks for it itself.
+    if st.chat.shown && st.chat.running() && st.agents.needs.is_some() && st.agents.needs_on == tab {
+        return;
+    }
     let Some(card) = st.agents.cards.get(&tab).cloned() else { return };
     let w = 340.0f32.min(r.w - 24.0);
     if w < 160.0 {

@@ -50,6 +50,9 @@ pub struct Page {
     pub flags: u32,
     pub rect: Rect,
     pub content_w: f32,
+    /// Room beside it for its developer tools: this frame's, and once settled.
+    pub dev: f32,
+    pub dev_w: f32,
     pub alpha: f32,
     pub width: u32,
     pub audio: u32,
@@ -208,6 +211,8 @@ impl Core {
                 flags: p.flags,
                 rect: p.rect,
                 content_w: p.content_w,
+                dev: p.dev,
+                dev_w: p.dev_w,
                 alpha: p.alpha,
                 width: p.width,
                 audio: p.audio,
@@ -504,6 +509,7 @@ impl Core {
     }
     /// A page one place left (-1) or right (1).
     pub fn page_shift(&self, id: u64, by: i32) -> bool { tsubasa_core_page_shift(self.0, id, by) != 0 }
+    pub fn tab_devtools_drag(&self, id: u64, width: f32) { tsubasa_core_tab_devtools_drag(self.0, id, width) }
     pub fn tab_devtools(&self, id: u64, width: f32) { tsubasa_core_tab_devtools(self.0, id, width) }
     pub fn shield_site(&self, url: &str, on: bool) {
         let u = c(url);

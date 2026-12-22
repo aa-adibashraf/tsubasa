@@ -236,7 +236,7 @@ impl State {
         let st = self.ex.developer.get(&id).cloned().unwrap_or_default();
         let act = move |action: u32| move |st: &mut State| st.developer(id, action);
         if dev {
-            let open = st["open"].as_bool().unwrap_or(false);
+            let open = self.devtools_open(id);
             m.extend([
                 Item::new(if open { "Hide Developer Tools" } else { "Developer Tools" }, act(0)).keyed("F12"),
                 Item::new("Console", act(1)).keyed("Ctrl+Shift+J"),

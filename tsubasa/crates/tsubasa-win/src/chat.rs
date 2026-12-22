@@ -247,6 +247,7 @@ pub struct Chat {
     body_h: f32,
     /// The end comes into view once it's known how tall it is.
     to_end: bool,
+    opened: bool,
 }
 
 impl Chat {
@@ -349,6 +350,7 @@ impl State {
         self.chat.unseen = false;
         self.chat.note = None;
         self.chat_to_end();
+        self.chat.opened = true;
         self.ui_focus(ui::key(FIELD));
     }
 
@@ -917,6 +919,7 @@ impl State {
                 self.chat.pick = (self.chat.pick + if v == VK_DOWN { 1 } else { n - 1 }) % n;
             }
             VK_RETURN | VK_TAB if self.chat.picks.is_some() => self.chat_choose(self.chat.pick),
+            VK_RETURN if !shift => self.chat_send(),
             VK_BACK if empty && !self.chat.chips.is_empty() => {
                 self.chat.chips.pop();
             }
@@ -1121,7 +1124,12 @@ pub fn draw(st: &mut State) {
         st.chat.doc_h = tall;
         st.chat.body_h = part.h;
         if std::mem::take(&mut st.chat.to_end) {
-            st.ui.scroll.insert(ui::key("chat/body"), (tall - part.h).max(0.0));
+            let (k, end) = (ui::key("chat/body"), (tall - part.h).max(0.0));
+            st.ui.scroll.insert(k, end);
+            // (Opened again: it's there at once, not on its way.)
+            if std::mem::take(&mut st.chat.opened) {
+                st.eases.insert(k, end);
+            }
             st.drew_moving = true;
         }
     }

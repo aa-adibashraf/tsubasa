@@ -317,6 +317,8 @@ pub fn front(st: &mut State) {
         }
     }
 
+    crate::devtools::drawers(st);
+
     // The focus ring.
     if let Some(r) = st.ring.filter(|_| look.ring != 3 && !st.modal) {
         let a = C::rgb(look.accent, 1.0);
@@ -354,11 +356,16 @@ pub fn front(st: &mut State) {
                 continue;
             }
             let Some(r) = st.page_frame(p) else { continue };
-            let er = R::new(r.right(), r.y + 24.0, gap, (r.h - 48.0).max(10.0));
+            // With its developer tools beside it there's no gap: a narrow line over both.
+            let tools = st.drawer(p).is_some();
+            let er = if tools { R::new(r.right() - 3.0, r.y + 48.0, 6.0, (r.h - 96.0).max(10.0)) } else { R::new(r.right(), r.y + 24.0, gap, (r.h - 48.0).max(10.0)) };
+            if tools {
+                st.over_pages.push(er);
+            }
             hit(st, er, Hit::Edge(p.id));
             let active = st.hover == Hit::Edge(p.id) || st.drag == Some(Drag::Edge(p.id, r.x));
             if active {
-                let hr = R::new(r.right() + gap / 2.0 - 2.0, r.cy() - 30.0, 4.0, 60.0);
+                let hr = R::new(if tools { r.right() - 2.0 } else { r.right() + gap / 2.0 - 2.0 }, r.cy() - 30.0, 4.0, 60.0);
                 st.g.round(hr, 2.0, C::white(0.85));
             }
         }
@@ -398,6 +405,7 @@ pub fn front(st: &mut State) {
 
     bar(st);
     crate::cards::hover_link(st);
+    crate::pictures::preview(st);
 
     if st.overview {
         overview(st);
@@ -427,7 +435,7 @@ pub fn front(st: &mut State) {
     let _ = full;
 }
 
-fn corners(st: &State, p: &Page, r: R, rad: f32) {
+pub fn corners(st: &State, p: &Page, r: R, rad: f32) {
     let g = &st.g;
     let Some(geom) = g.corners_geometry(r, rad) else { return };
     match &st.wall {
@@ -444,16 +452,16 @@ fn corners(st: &State, p: &Page, r: R, rad: f32) {
 }
 
 fn asleep_cover(st: &mut State, p: &Page, r: R, rad: f32) {
-    // The Mac's cover (tsubasa_strip.mm): dark and even, a soft round shade behind the words, the
-    // title and address in the middle and a capsule saying how to wake it.
-    let g = &st.g;
-    g.round(r, rad, C(0.09, 0.09, 0.09, 1.0));
-    for i in 0..6 {
-        let k = i as f32 / 6.0;
-        let s = 1.0 - k;
-        let sr = R::new(r.cx() - r.w * 0.5 * s, r.cy() - r.h * 0.5 * s, r.w * s, r.h * s);
-        g.round(sr, sr.w.min(sr.h) / 2.0, C::black(0.05));
+    // The Mac's cover (tsubasa_strip.mm): the page's last picture under an even dim, a soft round
+    // shade behind the words, the title and address in the middle and a capsule saying how to wake it.
+    st.g.round(r, rad, C(0.09, 0.09, 0.09, 1.0));
+    if crate::pictures::fill(st, p.id, r, rad, 0.8) {
+        st.g.round(r, rad, C(0.03, 0.03, 0.03, 0.5));
     }
+    let g = &st.g;
+    g.push_round_clip(r, rad);
+    g.radial(r, r.cx(), r.cy(), r.w * 0.71, r.h * 0.71, &[(0.0, C::black(0.36)), (0.5, C::black(0.2)), (1.0, C::black(0.06))]);
+    g.pop_layer();
     let w = (r.w - 56.0).clamp(0.0, 640.0);
     let x = r.x + ((r.w - w) / 2.0).round();
     let size = if r.w < 360.0 { 20.0 } else { 26.0 };
@@ -505,6 +513,18 @@ fn grip(st: &mut State, p: &Page, r: R) {
         let a = 1.0 - ease / 0.35;
         for i in -1..=1 {
             g.circle(gr.cx() + i as f32 * 6.0, gr.cy(), 1.6, C::white(0.85 * a));
+        }
+        // Its developer tools are open: </> beside the pill, and its console's errors.
+        if p.has(PAGE_DEVELOPER) {
+            let errors = st.ex.developer.get(&id).and_then(|v| v["errors"].as_u64()).unwrap_or(0);
+            let text = if errors > 99 { "99+".to_string() } else { errors.to_string() };
+            let tw = if errors > 0 { g.text_w(&text, Font::Semi, 10.0) + 5.0 } else { 0.0 };
+            let m = R::new(gr.right() + 5.0, gr.y, 26.0 + tw, gr.h);
+            g.round(m, m.h / 2.0, C(0.10, 0.10, 0.11, 0.86 * a));
+            g.icon('\u{E943}', R::new(m.x, m.y, 26.0, m.h), 10.0, crate::devtools::COLOUR.a(a));
+            if errors > 0 {
+                g.text(&text, R::new(m.x + 23.0, m.y, tw, m.h), Font::Semi, 10.0, C(1.0, 0.50, 0.45, a), Align::Left);
+            }
         }
         return;
     }
@@ -1049,6 +1069,9 @@ fn bar(st: &mut State) {
                 } else if st.hover == h || st.hover == Hit::PinBack(p.id) {
                     st.g.round(r, ir, C::white(if focused { 0.04 } else { 0.10 }));
                 }
+                if p.has(PAGE_DEVELOPER) && !st.picked.contains(&p.id) {
+                    st.g.stroke_round(r.inset(0.75, 0.75), ir - 0.75, crate::devtools::COLOUR.a(0.9), 1.5);
+                }
                 let alpha = if p.has(PAGE_ASLEEP) { 0.5 } else { 1.0 };
                 // Pinned and away from its address: "icon /" is a button back to it.
                 let mut tx = r.x + it;
@@ -1358,45 +1381,50 @@ fn popover(st: &mut State) {
 // --- The switcher (Ctrl+Tab) ---
 
 fn switcher(st: &mut State) {
+    // The Mac's: a card a page (its picture, top-aligned, its name underneath), on a soft shade
+    // over the window (tsubasa_overlays.mm's buildSwitcher).
     let Some(sw) = &st.switcher else { return };
     let (ids, idx) = (sw.ids.clone(), sw.idx);
     let full = R::new(0.0, 0.0, st.w, st.h);
     hit(st, full, Hit::PopScrim);
-    st.g.fill(full, C::black(0.25));
-    let cw = 210.0;
-    let ch = 132.0;
-    let gap = 12.0;
-    let fit = (((st.w - 80.0) / (cw + gap)) as usize).clamp(1, 7);
+    st.g.radial(full, st.w / 2.0, st.h / 2.0, st.w * 0.72, st.h * 0.72, &[(0.0, C::black(0.72)), (0.6, C::black(0.5)), (1.0, C::black(0.3))]);
+    let gap = 22.0;
+    let cw = 286.0f32.min(st.w - 40.0);
+    let (ph, lh) = (186.0, 36.0);
+    let fit = (((st.w - 80.0 + gap) / (cw + gap)) as usize).max(1);
     let n = ids.len();
-    let start = if n <= fit { 0 } else { idx.saturating_sub(fit / 2).min(n - fit) };
     let count = n.min(fit);
-    let total = count as f32 * (cw + gap) - gap + 32.0;
-    let card = R::new((st.w - total) / 2.0, st.strip_top() + (st.strip_h() - ch - 32.0) / 2.0, total, ch + 32.0);
-    st.g.round(card, 26.0, C(0.08, 0.08, 0.09, 0.95));
-    st.g.stroke_round(card.inset(0.5, 0.5), 25.5, C::white(0.1), 1.0);
-    let mut x = card.x + 16.0;
+    let start = if idx >= count { idx + 1 - count } else { 0 };
+    let total = count as f32 * (cw + gap) - gap;
+    let (mut x, y) = (((st.w - total) / 2.0).round(), ((st.h - ph - lh) / 2.0).round());
     for (i, id) in ids.iter().enumerate().skip(start).take(count) {
         let Some(p) = st.all_pages.iter().find(|p| p.id == *id).cloned() else { continue };
-        let r = R::new(x, card.y + 16.0, cw, ch);
-        hit(st, r, Hit::Switch(i));
-        let sel = i == idx;
-        st.g.round(r, 16.0, if sel { C::white(0.14) } else { C::white(0.05) });
-        if sel {
-            st.g.stroke_round(r.inset(1.0, 1.0), 15.0, C::rgb(st.look.accent, 1.0), 2.0);
-        }
-        let fav = st.tabs.get(&p.id).and_then(|t| t.favicon.clone());
-        fav_tile(st, R::new(r.cx() - 22.0, r.y + 22.0, 44.0, 44.0), &p.fav_letter, p.fav_rgb, fav.as_ref(), if p.has(PAGE_ASLEEP) { 0.5 } else { 1.0 });
-        let title = if p.title.is_empty() { &p.domain } else { &p.title };
-        st.g.text(title, R::new(r.x + 12.0, r.y + 76.0, r.w - 24.0, 22.0), Font::Semi, 12.5, C::WHITE, Align::Center);
-        let space = st.spaces.get(p.space as usize).map(|s| s.name.clone()).unwrap_or_default();
-        let sub = match (p.domain.is_empty(), st.spaces.len() > 1) {
-            (false, true) => format!("{} · {}", p.domain, space),
-            (true, true) => space,
-            _ => p.domain.clone(),
-        };
-        st.g.text(&sub, R::new(r.x + 12.0, r.y + 98.0, r.w - 24.0, 18.0), Font::Ui, 11.5, C::white(0.5), Align::Center);
+        let r = R::new(x, y, cw, ph);
+        hit(st, R::new(x, y, cw, ph + lh), Hit::Switch(i));
+        page_card(st, &p, r, i == idx, if i == idx { 1.0 } else { 0.82 });
         x += cw + gap;
     }
+}
+
+/// A page as a card: its picture (or its icon until there's one) in a frame, its name under it.
+fn page_card(st: &mut State, p: &Page, r: R, sel: bool, alpha: f32) {
+    let rad = 16.0;
+    let fav = st.tabs.get(&p.id).and_then(|t| t.favicon.clone());
+    let asleep = if p.has(PAGE_ASLEEP) { 0.5 } else { 1.0 };
+    st.g.round(r, rad, C(0.16, 0.16, 0.17, 0.9 * alpha));
+    if !crate::pictures::fill(st, p.id, r, rad, alpha * asleep) {
+        fav_tile(st, R::new(r.cx() - 26.0, r.cy() - 26.0, 52.0, 52.0), &p.fav_letter, p.fav_rgb, fav.as_ref(), asleep);
+    }
+    if sel {
+        st.g.stroke_round(r.inset(1.5, 1.5), rad - 1.5, C::rgb(st.look.accent, 1.0), 3.0);
+    } else {
+        st.g.stroke_round(r.inset(0.25, 0.25), rad, C::white(0.18), 0.5);
+    }
+    let title = if !p.title.is_empty() { &p.title } else if !p.domain.is_empty() { &p.domain } else { "New page" };
+    let tw = st.g.text_w(title, Font::Semi, 13.0).min(r.w - 26.0);
+    let x0 = (r.cx() - (tw + 24.0) / 2.0).round();
+    fav_tile(st, R::new(x0, r.bottom() + 9.0, 18.0, 18.0), &p.fav_letter, p.fav_rgb, fav.as_ref(), asleep);
+    st.g.text(title, R::new(x0 + 24.0, r.bottom() + 8.0, tw + 2.0, 20.0), Font::Semi, 13.0, C::white(if sel { 1.0 } else { 0.7 }), Align::Left);
 }
 
 // --- The command panel (Ctrl+T, Ctrl+L) ---
@@ -1509,7 +1537,8 @@ fn panel(st: &mut State) {
             hit(st, r, h);
             button_fill(st, r, h, 12.0);
             let letter: String = p.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-            fav_tile(st, R::new(r.cx() - 18.0, r.y + 6.0, 36.0, 36.0), &letter, p.rgb, None, 1.0);
+            let icon = st.ex.images.get(&format!("icon/{}", p.url)).cloned();
+            fav_tile(st, R::new(r.cx() - 18.0, r.y + 6.0, 36.0, 36.0), &letter, p.rgb, icon.as_ref(), 1.0);
             st.g.text(&p.name, R::new(r.x + 2.0, r.y + 46.0, r.w - 4.0, 18.0), Font::Ui, 11.0, C::white(0.75), Align::Center);
             x += 68.0;
         }
@@ -1694,7 +1723,7 @@ fn overview(st: &mut State) {
         x += w + 8.0;
     }
     let pages: Vec<Page> = st.pages.iter().filter(|p| !p.has(PAGE_CLOSING)).cloned().collect();
-    let (cw, ch, gap) = (232.0, 150.0, 16.0);
+    let (cw, ch, gap) = (252.0, 200.0, 18.0);
     let top = y + 56.0;
     let cols = (((st.w - 56.0 + gap) / (cw + gap)) as usize).max(1);
     let rows = (((st.h - top - 24.0 + gap) / (ch + gap)) as usize).max(1);
@@ -1709,21 +1738,21 @@ fn overview(st: &mut State) {
         let r = R::new(x0 + cx as f32 * (cw + gap), top + cy as f32 * (ch + gap), cw, ch);
         let h = Hit::Overview(p.id);
         hit(st, r, h);
-        st.g.round(r, 16.0, if st.hover == h { C::white(0.14) } else { C::white(0.07) });
-        if p.has(PAGE_FOCUSED) {
-            st.g.stroke_round(r.inset(1.0, 1.0), 15.0, C::rgb(st.look.accent, 1.0), 2.0);
-        }
-        let fav = st.tabs.get(&p.id).and_then(|t| t.favicon.clone());
-        let alpha = if p.has(PAGE_ASLEEP) { 0.5 } else { 1.0 };
-        fav_tile(st, R::new(r.x + 16.0, r.y + 16.0, 36.0, 36.0), &p.fav_letter, p.fav_rgb, fav.as_ref(), alpha);
-        if p.has(PAGE_PINNED) {
-            st.g.icon(I_PIN, R::new(r.right() - 30.0, r.y + 12.0, 20.0, 20.0), 11.0, C::white(0.6));
-        }
-        let title = if p.title.is_empty() { &p.domain } else { &p.title };
-        st.g.text(title, R::new(r.x + 16.0, r.y + 66.0, r.w - 32.0, 22.0), Font::Semi, 13.0, C::WHITE, Align::Left);
-        st.g.text(&p.domain, R::new(r.x + 16.0, r.y + 88.0, r.w - 32.0, 18.0), Font::Ui, 11.5, C::white(0.5), Align::Left);
+        let pic = R::new(r.x, r.y, cw, ch - 36.0);
+        page_card(st, p, pic, p.has(PAGE_FOCUSED), if st.hover == h || p.has(PAGE_FOCUSED) { 1.0 } else { 0.86 });
+        // In the picture's corners: a pin, and what it costs.
         let state = if p.has(PAGE_ASLEEP) { "Asleep".to_string() } else if p.mem_mb > 0 { megabytes(p.mem_mb) } else { String::new() };
-        st.g.text(&state, R::new(r.x + 16.0, r.bottom() - 32.0, r.w - 32.0, 18.0), Font::Ui, 11.5, C::white(0.4), Align::Left);
+        if !state.is_empty() {
+            let w = st.g.text_w(&state, Font::Medium, 10.5) + 14.0;
+            let c = R::new(pic.right() - w - 8.0, pic.bottom() - 28.0, w, 20.0);
+            st.g.round(c, 10.0, C::black(0.55));
+            st.g.text(&state, c, Font::Medium, 10.5, C::white(0.85), Align::Center);
+        }
+        if p.has(PAGE_PINNED) {
+            let c = R::new(pic.right() - 32.0, pic.y + 8.0, 24.0, 24.0);
+            st.g.round(c, 12.0, C::black(0.55));
+            st.g.icon(I_PIN, c, 10.5, C::white(0.9));
+        }
     }
     if pages.len() > fit {
         st.g.text(&format!("{} more in Ctrl+T", pages.len() - fit), R::new(0.0, st.h - 34.0, st.w, 20.0), Font::Ui, 12.0, C::white(0.5), Align::Center);

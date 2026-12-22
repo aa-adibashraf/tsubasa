@@ -84,6 +84,7 @@ pub enum Hit {
     /// The site's name on a grip: its card. And its boosts' wand.
     GripSite(u64),
     GripBoosts(u64),
+    DevEdge(u64),
     Asleep(u64),
     Fold(u64),
     PanelScrim,
@@ -155,6 +156,7 @@ impl Hit {
                 | Hit::FindField
                 | Hit::PopField
                 | Hit::Edge(_)
+                | Hit::DevEdge(_)
                 | Hit::Slider(_)
                 | Hit::OverviewScrim
                 | Hit::PanelScrim
@@ -169,7 +171,7 @@ impl Hit {
     fn cursor(self) -> PCWSTR {
         match self {
             Hit::PanelField | Hit::FindField | Hit::PopField | Hit::Edit(_) => IDC_IBEAM,
-            Hit::Edge(_) => IDC_SIZEWE,
+            Hit::Edge(_) | Hit::DevEdge(_) => IDC_SIZEWE,
             h if h.is_button() => IDC_HAND,
             _ => IDC_ARROW,
         }
@@ -217,6 +219,8 @@ pub enum Drag {
     Tab(u64),
     /// A page's right edge; the f32 is the page's left edge.
     Edge(u64, f32),
+    /// Its developer tools' far edge; the f32 is their left one.
+    DevEdge(u64, f32),
     Slider(u32),
     Slide(u64),
     Edit(u64),
@@ -480,6 +484,9 @@ pub struct State {
     pub boosts: crate::boosts::Boosts,
     pub watches: crate::watches::Watches,
     pub agents: crate::agents::Agents,
+    /// Developer tools beside their pages, by tab, and the width they open at (-1: the default).
+    pub devtools: HashMap<u64, crate::devtools::Drawer>,
+    pub dev_width: f32,
     pub chat: crate::chat::Chat,
     pub import: Option<crate::import::Import>,
     pipe: Option<std::sync::mpsc::Receiver<crate::pipe::Request>>,
@@ -487,7 +494,7 @@ pub struct State {
     pub notice: Option<(String, String, String)>,
     hotkey: bool,
     /// Values on their way to where they're drawn (`ease`), by key.
-    eases: HashMap<u64, f32>,
+    pub eases: HashMap<u64, f32>,
     /// Since when the pointer is over the same thing (tooltips).
     pub hover_since: Instant,
 }
@@ -699,6 +706,8 @@ impl Win {
                 notice: None,
                 hotkey: false,
                 eases: HashMap::new(),
+                devtools: HashMap::new(),
+                dev_width: -1.0,
                 hover_since: Instant::now(),
             };
             let clock = Clock::start(hwnd);
@@ -844,6 +853,7 @@ impl Win {
             st.grips.remove(&tab);
             st.prompts.remove(&tab);
             st.forget_page(tab);
+            st.forget_devtools(tab);
             st.boosts.forget(tab);
             st.agent_forget(tab);
             if st.fullscreen.as_ref().is_some_and(|f| f.0 == tab) {
@@ -1124,6 +1134,7 @@ impl Win {
     pub fn test_wheel(&self, x: f32, y: f32, by: f32) { self.with(|st| st.ui_wheel(x, y, by)); }
     pub fn test_settings(&self, page: &str) { self.with(|st| st.open_settings(page)); }
     pub fn test_state<T>(&self, f: impl FnOnce(&mut State) -> T) -> Option<T> { self.with(f) }
+    pub fn test_with<T>(&self, f: impl FnOnce(&State) -> T) -> Option<T> { self.with(|st| f(st)) }
     pub fn test_core<T>(&self, f: impl FnOnce(&Core) -> T) -> Option<T> { self.with(|st| f(&st.core)) }
     pub fn size_dip(&self) -> (f32, f32) {
         let st = self.st.borrow();
@@ -1243,10 +1254,8 @@ impl State {
 
     pub fn px(&self, v: f32) -> i32 { (v * self.scale).round() as i32 }
 
-    fn add_tab(&mut self, tab: u64, page: HWND, append: bool, active: bool) -> HWND {
-        if let Some(t) = self.tabs.get(&tab) {
-            return t.column;
-        }
+    /// A window for a page (or its tools) to sit in, under the others.
+    pub fn new_column(&self) -> HWND {
         let (_, column_class, _) = class_names();
         let column = unsafe {
             CreateWindowExW(
@@ -1268,6 +1277,14 @@ impl State {
         unsafe {
             let _ = SetWindowPos(column, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+        column
+    }
+
+    fn add_tab(&mut self, tab: u64, page: HWND, append: bool, active: bool) -> HWND {
+        if let Some(t) = self.tabs.get(&tab) {
+            return t.column;
+        }
+        let column = self.new_column();
         if !page.is_invalid() {
             adopt_page(page, column);
         }
@@ -1370,6 +1387,7 @@ impl State {
         let local = self.animate(dt);
         self.ask_wallpaper();
         self.place();
+        self.place_devtools();
         self.draw_back();
         self.draw_front();
         unsafe {
@@ -1399,7 +1417,12 @@ impl State {
     fn read(&mut self) {
         let was_open = self.panel.open;
         self.look = self.core.look();
+        let was = self.focused_id();
         self.pages = self.core.pages(false);
+        // The page the focus left is still on screen: its picture is kept for the switcher.
+        if let Some(id) = was.filter(|id| self.focused_id() != Some(*id)) {
+            self.refresh_picture(id);
+        }
         self.folds = self.core.folds();
         self.spaces = self.core.spaces();
         self.ring = self.core.ring().map(R::from);
@@ -1407,6 +1430,7 @@ impl State {
         if self.panel.open {
             self.rows = self.core.panel_rows();
             self.pins = if self.panel.show_pins { self.core.pins() } else { vec![] };
+            self.pin_icons();
             self.site = self.core.panel_site();
             self.completion = self.core.panel_completion();
             if !was_open {
@@ -1725,7 +1749,7 @@ impl State {
                 }
                 7 => self.out.push_back(Out::PanelQuery(c.text, c.id == 1)),
                 8 => self.out.push_back(Out::Restore(c.text, c.title, c.partition, c.id == 1)),
-                9 => self.out.push_back(Out::Sleep(c.id)),
+                9 => self.sleep_pictured(c.id),
                 10 => self.show(c.id as u32),
                 11 => {
                     self.float_next = Some(2);
@@ -2008,6 +2032,7 @@ impl State {
             0 => {
                 self.close_pop();
                 self.overview = true;
+                self.refresh_pictures();
             }
             4 => self.open_pop(Pop::Spaces),
             1 => self.open_settings(""),
@@ -2029,6 +2054,7 @@ impl State {
                             let idx = if step > 0 { 1 } else { ids.len() - 1 };
                             self.switcher = Some(Switcher { ids, idx });
                             self.all_pages = self.core.pages(true);
+                            self.refresh_pictures();
                             unsafe {
                                 let _ = SetFocus(Some(self.hwnd));
                             }
@@ -2094,7 +2120,7 @@ impl State {
 
     fn mouse_move(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
-        let h = if let Some(Drag::Edge(id, _)) = self.drag { Hit::Edge(id) } else { self.hit_at(x, y) };
+        let h = if let Some(Drag::Edge(id, _)) = self.drag { Hit::Edge(id) } else if let Some(Drag::DevEdge(id, _)) = self.drag { Hit::DevEdge(id) } else { self.hit_at(x, y) };
         if h != self.hover {
             self.hover = h;
             self.hover_since = Instant::now();
@@ -2137,6 +2163,11 @@ impl State {
                     self.drag = Some(Drag::Edge(id, p.rect.x));
                 }
             }
+            Hit::DevEdge(id) => {
+                if let Some(r) = self.pages.iter().find(|p| p.id == id).and_then(|p| self.drawer(p)) {
+                    self.drag = Some(Drag::DevEdge(id, r.x));
+                }
+            }
             Hit::Slider(k) => {
                 self.drag = Some(Drag::Slider(k));
                 self.slider(k, x);
@@ -2176,6 +2207,7 @@ impl State {
             }
             Hit::Dock(id) => self.open_rename(id),
             Hit::Edge(id) => self.fit_page(id, true),
+            Hit::DevEdge(id) => self.devtools_fit(id),
             Hit::Edit(k) => {
                 self.ui_focus(k);
                 self.ui_place(k, x, false);
@@ -2195,6 +2227,10 @@ impl State {
         match self.drag {
             Some(Drag::Edge(id, left)) => {
                 self.core.page_drag_width(id, x - left);
+                return;
+            }
+            Some(Drag::DevEdge(id, left)) => {
+                self.drag_devtools(id, x - left);
                 return;
             }
             Some(Drag::Slider(k)) => {
@@ -3172,7 +3208,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let _ = ScreenToClient(hwnd, &mut p);
             }
             if let Ok(st) = win.st.try_borrow() {
-                let h = if let Some(Drag::Edge(id, _)) = st.drag { Hit::Edge(id) } else { st.hit_at(p.x as f32 / st.scale, p.y as f32 / st.scale) };
+                let h = if let Some(Drag::Edge(id, _)) = st.drag { Hit::Edge(id) } else if let Some(Drag::DevEdge(id, _)) = st.drag { Hit::DevEdge(id) } else { st.hit_at(p.x as f32 / st.scale, p.y as f32 / st.scale) };
                 unsafe {
                     if let Ok(c) = LoadCursorW(None, h.cursor()) {
                         SetCursor(Some(c));
@@ -3335,7 +3371,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 /// Makes a browser's page window (a top-level one, as Chromium makes it) a child of a tab's column:
 /// child style first (then `SetParent` keeps it a child), at the column's corner rather than where
 /// its screen position lands in the column; `place` gives it its size.
-fn adopt_page(page: HWND, column: HWND) {
+pub fn adopt_page(page: HWND, column: HWND) {
     unsafe {
         let style = GetWindowLongW(page, GWL_STYLE) as u32;
         SetWindowLongW(page, GWL_STYLE, ((style & !(WS_POPUP.0 | WS_CAPTION.0 | WS_THICKFRAME.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0)) | WS_CHILD.0) as i32);

@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
-use crate::core::*;
 use crate::gfx::R;
 use crate::ui::{Act, ActOn};
 use crate::win::{Out, Prompt, State};
@@ -40,6 +39,10 @@ pub struct Extras {
     /// A link under the pointer in a page: its address.
     pub hover: Option<(u64, String)>,
     pub images: HashMap<String, ID2D1Bitmap1>,
+    /// Pinned sites whose icons were asked for.
+    pub icons: HashSet<String>,
+    /// The dock page whose preview shows, and since when it last did.
+    pub previewed: Option<(u64, Instant)>,
     /// A permission question covered by an app's.
     pub held: HashMap<u64, Prompt>,
 }
@@ -106,9 +109,9 @@ impl State {
             "extensions" => self.ex.extensions = v.as_array().cloned().unwrap_or_default(),
             "engines" => self.ex.engines = v,
             "developer" => {
-                self.core.tab_devtools(tab, v["width"].as_f64().unwrap_or(0.0) as f32);
                 self.ex.developer.insert(tab, v);
             }
+            "devtools" => self.devtools_said(tab, &v),
             "protocol" => self.protocol_answered(v),
             "protocol-event" => self.protocol_event(tab, v),
             "import-sources" => self.import_sources(v),
@@ -281,7 +284,6 @@ fn read_fit(v: &Value, last: bool, backing: f64) -> Fit {
 pub fn is_web(url: &str) -> bool { url.starts_with("http://") || url.starts_with("https://") }
 
 #[allow(unused)]
-pub fn developer_on(p: &Page) -> bool { p.has(PAGE_DEVELOPER) }
 
 #[cfg(test)]
 mod tests {
