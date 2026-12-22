@@ -95,10 +95,38 @@ NSColor* TsubasaGlassTint(void) {
   return [NSColor colorWithWhite:0.03 alpha:0.5];
 }
 
+// Glass whose corners can differ (macOS 27's corner configurations): the ones in the window's
+// corners follow the window's.
+API_AVAILABLE(macos(26.0))
+@interface TsubasaGlassView : NSGlassEffectView
+@property(nonatomic) CGFloat windowRadius;        // 0: every corner is cornerRadius
+@property(nonatomic) uint32_t windowCorners;      // 1 bottom left, 2 bottom right, 4 top left, 8 top right
+@end
+@implementation TsubasaGlassView
+- (NSViewCornerConfiguration*)cornerConfiguration API_AVAILABLE(macos(27.0)) {
+  if (self.windowRadius <= 0 || !self.windowCorners) return [super cornerConfiguration];
+  auto at = ^(uint32_t corner) {
+    return [NSViewCornerRadius fixedRadius:self.windowCorners & corner ? self.windowRadius : self.cornerRadius];
+  };
+  return [NSViewCornerConfiguration configurationWithTopLeftRadius:at(4) topRightRadius:at(8) bottomLeftRadius:at(1) bottomRightRadius:at(2)];
+}
+@end
+
+void TsubasaSetGlassWindowCorners(NSView* glass, uint32_t corners, CGFloat radius) {
+  if (@available(macOS 27.0, *)) {
+    if (![glass isKindOfClass:TsubasaGlassView.class]) return;
+    TsubasaGlassView* g = static_cast<TsubasaGlassView*>(glass);
+    if (g.windowCorners == corners && g.windowRadius == radius) return;
+    g.windowCorners = corners;
+    g.windowRadius = radius;
+    [g invalidateCornerConfiguration];
+  }
+}
+
 NSView* TsubasaMakeGlass(CGFloat radius, BOOL strong) {
   TsubasaPassView* content = [[TsubasaPassView alloc] initWithFrame:NSZeroRect];
   if (@available(macOS 26, *)) {
-    NSGlassEffectView* g = [[NSGlassEffectView alloc] initWithFrame:NSZeroRect];
+    NSGlassEffectView* g = [[TsubasaGlassView alloc] initWithFrame:NSZeroRect];
     g.cornerRadius = radius;
     g.contentView = content;
     if (strong) {

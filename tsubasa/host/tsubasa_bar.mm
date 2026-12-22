@@ -1380,6 +1380,7 @@ NSMenu* TsubasaBarItemsMenu(void) {
     _plusButton.cornerRadius = itemR;
     for (TsubasaControl* c in _extPins) c.cornerRadius = itemR;
     _extSignature = nil;
+    _rightKey = nil;  // the new controls need placing, whatever else stayed the same
     for (TsubasaControl* c in _right) [c removeFromSuperview];
     [_right removeAllObjects];
     _built = NO;
@@ -3303,16 +3304,20 @@ static void TsubasaSpringScale(NSView* v, CGFloat scale, CGFloat stiffness, CGFl
   const NSRect frame = look.bar_top ? NSMakeRect(0, 0, W, band) : NSMakeRect(0, H - band, W, band);
   if (!NSEqualRects(_band.frame, frame)) _band.frame = frame;
   _groups.frame = _band.bounds;
-  const CGFloat y = round((band - kGroupH) / 2);
+  // Concentric with the window: as far from its end as from its sides, the corner there included.
+  const CGFloat y = look.concentric ? (look.bar_top ? pad : band - pad - kGroupH) : round((band - kGroupH) / 2);
   // The window's buttons first, bare like the system's, then the space button.
   const CGFloat lx = pad + 8;
   // Without them (Settings), the space button starts at the left edge.
   const BOOL lights = look.window_buttons != 0;
   if (_lights.hidden != !lights) _lights.hidden = !lights;
-  _lights.frame = NSMakeRect(lx, round((band - 12) / 2), 52, 12);
+  _lights.frame = NSMakeRect(lx, y + round((kGroupH - 12) / 2), 52, 12);
   _spaceGlass.frame = NSMakeRect(lights ? lx + 52 + 10 : pad, y, _spaceWidth, kGroupH);
   _rightGlass.frame = NSMakeRect(W - pad - _rightWidth, y, _rightWidth, kGroupH);
   if (_rightGlass.hidden != (_rightWidth <= 0)) _rightGlass.hidden = _rightWidth <= 0;
+  const CGFloat outer = look.concentric && look.window_radius > pad ? std::min<CGFloat>(look.window_radius - pad, kGroupH - kGroupR) : 0;
+  TsubasaSetGlassWindowCorners(_rightGlass, look.bar_top ? 8 : 2, outer);
+  TsubasaSetGlassWindowCorners(_spaceGlass, lights ? 0 : look.bar_top ? 4 : 1, outer);
   // The agent's capsule takes what the tabs leave: its words in full, else its name, else the star.
   if (_agentFull) {
     const CGFloat left = NSMaxX(_spaceGlass.frame) + 10 + (_mediaWidth > 0 ? _mediaWidth + 10 : 0);
