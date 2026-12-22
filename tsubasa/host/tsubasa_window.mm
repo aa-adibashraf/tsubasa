@@ -277,6 +277,8 @@ BOOL TsubasaCanNameDownloads(void) {
   CADisplayLink* _link;
   CFTimeInterval _lastTick;
   BOOL _needsLists;
+  TsubasaTab _switchTo;  // the page Chrome switches to once this frame is out (0: none)
+  BOOL _switchWake, _switchQueued;
   TsubasaLook _look;
   std::vector<TsubasaPageInfo> _pages;
   std::vector<TsubasaFoldInfo> _folds;
@@ -315,6 +317,7 @@ BOOL TsubasaCanNameDownloads(void) {
   std::vector<double> _benchTimes;   // display link timestamps
   std::vector<double> _benchWork;    // seconds of work in that frame
   std::vector<double> _benchRefresh; // the link's frame duration
+  std::vector<double> _benchCpu;     // the main thread's own processor time so far
   // Per-part time while recording (seconds, summed): commands, lists by part, placing.
   double _tCmd, _tStrip, _tBar, _tOther, _tPlace;
   size_t _nReload;
@@ -1208,7 +1211,15 @@ static NSString* TsubasaFavSite(NSString* url) {
 
 // Makes the tab the browser's active one with the keyboard. `wake` NO: an asleep page stays asleep
 // (the keyboard only comes back to it: a popover closed, the app came back to the front).
+- (void)switchNow {
+  const TsubasaTab tab = _switchTo;
+  _switchQueued = NO;
+  _switchTo = 0;
+  if (tab) [self activate:tab wake:_switchWake];
+}
+
 - (void)activate:(TsubasaTab)tab wake:(BOOL)wake {
+  if (_switchTo && _switchTo != tab) _switchTo = 0;  // asked for since
   id<TsubasaWindowDelegate> d = self.delegate;
   if ([d respondsToSelector:@selector(tsubasaActivateTab:wake:)]) {
     [d tsubasaActivateTab:tab wake:wake];
@@ -2168,6 +2179,8 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
           const NSRect f = v.window ? [v convertRect:v.bounds toView:nil] : NSZeroRect;
           said = [said stringByAppendingFormat:@"[page %@ of %u: %@, page at %@]", t, [me tsubasaTestPageCount], NSStringFromRect(f), NSStringFromRect([me windowFrameOfTab:t.unsignedLongLongValue])];
         }
+      } else if ([what isEqualToString:@"title"]) {
+        said = me->_window.title;
       } else if ([what isEqualToString:@"peek"]) {
         [me peekTab:tab];
       } else if ([what isEqualToString:@"sideclose"]) {
@@ -2905,6 +2918,7 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
     _benchTimes.push_back(link.timestamp);
     _benchWork.push_back(CACurrentMediaTime() - w0);
     _benchRefresh.push_back(link.targetTimestamp - link.timestamp);
+    _benchCpu.push_back(static_cast<double>(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1e9);
   }
   if (!(flags & (kTickMoved | kTickChanged)) && !_benchRecording) {
     link.paused = YES;
@@ -2940,6 +2954,7 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
   TsubasaCommand c;
   while (tsubasa_core_command(_core, &c)) {
     id<TsubasaWindowDelegate> d = self.delegate;
+    if (c.kind != kTsubasaCmdActivate) [self switchNow];  // in the order they were asked for
     switch (c.kind) {
       case kTsubasaCmdActivate: {
         // Focus moved to the page: it wakes now, or (Settings › Asleep pages wake: When clicked)
@@ -2948,7 +2963,15 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
         tsubasa_core_settings(_core, &st);
         const BOOL wake = st.wake_on_focus || c.id == _wakeClick;
         if (c.id == _wakeClick) _wakeClick = 0;
-        [self activate:c.id wake:wake];
+        // Once this frame is out: with many tabs Chrome takes a frame's time to switch, and the
+        // strip has already begun to move. Passing over several pages at once switches once.
+        _switchTo = c.id;
+        _switchWake = wake;
+        if (!_switchQueued) {
+          _switchQueued = YES;
+          __weak TsubasaWindowController* weak = self;
+          dispatch_async(dispatch_get_main_queue(), ^{ [weak switchNow]; });
+        }
         break;
       }
       case kTsubasaCmdClose: [d tsubasaCloseTab:c.id]; break;
@@ -3232,7 +3255,7 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
 - (void)place {
   if (_pages.size() < 64) _pages.resize(64);
   uint32_t n;
-  while ((n = tsubasa_core_pages(_core, 0, _pages.data(), static_cast<uint32_t>(_pages.size()))) == _pages.size()) {
+  while ((n = tsubasa_core_pages(_core, 2, _pages.data(), static_cast<uint32_t>(_pages.size()))) == _pages.size()) {
     _pages.resize(_pages.size() * 2);
   }
   if (_folds.size() < 64) _folds.resize(64);
@@ -3726,7 +3749,14 @@ static NSString* TsubasaClipboardText(void) {
   for (size_t i = 1; i < n; ++i) {
     const double gap = _benchTimes[i] - _benchTimes[i - 1];
     worstGap = std::max(worstGap, gap);
-    if (gap > period * 1.5) missed += static_cast<size_t>(std::lround(gap / period)) - 1;
+    if (gap > period * 1.5) {
+      missed += static_cast<size_t>(std::lround(gap / period)) - 1;
+      // Which: when after the last step (one each half second), and how long the frame before worked.
+      if (getenv("TSUBASA_BENCH_GAPS")) {
+        fprintf(stderr, "tsubasa-gap: %.0f ms long, %.0f ms after a step, frame before it worked %.1f ms, main thread ran %.1f ms\n", gap * 1000,
+                std::fmod(_benchTimes[i - 1] - _benchTimes[0], 0.5) * 1000, _benchWork[i - 1] * 1000, (_benchCpu[i] - _benchCpu[i - 1]) * 1000);
+      }
+    }
   }
   std::vector<double> work = _benchWork;
   std::sort(work.begin(), work.end());
@@ -3756,6 +3786,7 @@ static NSString* TsubasaClipboardText(void) {
   _benchTimes.clear();
   _benchWork.clear();
   _benchRefresh.clear();
+  _benchCpu.clear();
 }
 
 - (void)pageOverscrolled:(CGFloat)dx {

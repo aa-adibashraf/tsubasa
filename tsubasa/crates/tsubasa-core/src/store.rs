@@ -660,7 +660,7 @@ impl Tsubasa {
 #[cfg(test)]
 mod tests {
     /// A stress profile: `TSUBASA_STRESS_STORE=<path> cargo test -p tsubasa-core stress_store --
-    /// --ignored` writes a store with 5 spaces of 100 pages each (addresses on
+    /// --ignored` writes a store with 5 spaces of 100 pages each (or `TSUBASA_STRESS_PAGES`; addresses on
     /// `TSUBASA_STRESS_HOST`, default bench.test), for launching the browser with.
     #[test]
     #[ignore]
@@ -668,9 +668,10 @@ mod tests {
         let path = std::env::var("TSUBASA_STRESS_STORE").expect("TSUBASA_STRESS_STORE");
         let host = std::env::var("TSUBASA_STRESS_HOST").unwrap_or_else(|_| "bench.test".into());
         let mut m = crate::model::Model::new(Vec::new(), (1512.0, 945.0), 2.0);
+        let pages: usize = std::env::var("TSUBASA_STRESS_PAGES").ok().and_then(|n| n.parse().ok()).unwrap_or(100);
         for s in 0..5 {
             let si = m.new_space(&format!("Space {}", s + 1));
-            for n in 0..100 {
+            for n in 0..pages {
                 let id = m.id();
                 let mut p = crate::state::blank_page(id);
                 p.url = format!("http://{host}/link.html?s={s}&n={n}");

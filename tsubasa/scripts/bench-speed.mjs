@@ -4,7 +4,8 @@
 //
 // Page speed: Speedometer 3.1 (browserbench.org), headless, in a throwaway profile. Give two or
 // more builds to compare them: each round runs them one after the other, so a busy Mac slows all
-// of them alike. Differences within the ± it prints aren't differences.
+// of them alike. --together runs a round's builds at the same time: scores are lower, but on a Mac
+// that's in use they compare better (no more than three). Differences within the ± it prints aren't differences.
 //
 //   node tsubasa/scripts/bench-speed.mjs [--rounds N] [--iterations N] <binary>[,--flag…] …
 //
@@ -22,6 +23,7 @@ const number = (name, fallback) => {
 };
 const rounds = number('--rounds', 1);
 const iterations = number('--iterations', 10);
+const together = args.includes('--together') && !!args.splice(args.indexOf('--together'), 1);
 if (!args.length) {
   console.error('bench-speed.mjs [--rounds N] [--iterations N] <binary>[,--flag…] …');
   process.exit(2);
@@ -29,7 +31,7 @@ if (!args.length) {
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 async function run(spec) {
-  const [binary, ...flags] = spec.split(',');
+  const [binary, ...flags] = spec.split(/,(?=--)/);  // a flag's own commas stay
   const profile = mkdtempSync(join(tmpdir(), 'tsubasa-speed-'));
   const browser = spawn(binary, ['--headless=new', `--user-data-dir=${profile}`, '--use-mock-keychain', '--no-first-run',
     '--remote-debugging-port=0', '--window-size=1400,900', ...flags, 'about:blank'], { stdio: 'ignore' });
@@ -74,8 +76,10 @@ async function run(spec) {
 }
 
 for (let r = 1; r <= rounds; r++) {
-  for (const spec of args) {
-    const name = spec.split('/').at(-1);
+  const one = async (spec) => {
+    const name = spec.slice(spec.split(',')[0].lastIndexOf('/') + 1);
     console.log(`${r}  ${name}: ${await run(spec).catch((e) => `failed: ${e.message}`)}`);
-  }
+  };
+  if (together) await Promise.all(args.map(one));
+  else for (const spec of args) await one(spec);
 }

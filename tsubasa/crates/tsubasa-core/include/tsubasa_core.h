@@ -239,6 +239,8 @@ uint32_t tsubasa_core_tick(TsubasaCore*, float dt);
 void tsubasa_core_look(TsubasaCore*, TsubasaLook* out);
 float tsubasa_core_scroll(TsubasaCore*);
 // The current space's pages in strip order (all = 0), or every space's (all = 1).
+// `all`: 1 every space's, 0 the current one's, 2 the same for placing them each frame (the texts of
+// pages out of sight are empty).
 uint32_t tsubasa_core_pages(TsubasaCore*, uint32_t all, TsubasaPageInfo* out, uint32_t capacity);
 uint32_t tsubasa_core_folds(TsubasaCore*, TsubasaFoldInfo* out, uint32_t capacity);
 // Folders: rename one, and put a page into one (of the page's space; after its last page).

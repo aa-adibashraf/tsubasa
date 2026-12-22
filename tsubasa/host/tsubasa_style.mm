@@ -54,9 +54,15 @@ void TsubasaSetAppearance(NSView* view, const TsubasaLook& look) {
 }
 
 NSString* TsubasaLookKey(const TsubasaLook& look) {
-  return [NSString stringWithFormat:@"%u|%.3f|%.3f,%.3f,%.3f|%.3f,%.3f,%.3f|%u|%u|%u|%u,%.1f", look.dark, look.ui, look.fg.r, look.fg.g,
+  // Every page's tab and grip asks for the same look's, each time the lists change.
+  static TsubasaLook last;
+  static NSString* key;
+  if (key && !memcmp(&last, &look, sizeof look)) return key;
+  last = look;
+  key = [NSString stringWithFormat:@"%u|%.3f|%.3f,%.3f,%.3f|%.3f,%.3f,%.3f|%u|%u|%u|%u,%.1f", look.dark, look.ui, look.fg.r, look.fg.g,
                                     look.fg.b, look.accent.r, look.accent.g, look.accent.b, look.bar_top, look.window_buttons,
                                     look.tab_titles * 2 + look.ai_tab_titles, look.concentric, look.radius];
+  return key;
 }
 
 NSAppearance* TsubasaAppearance(const TsubasaLook& look) {

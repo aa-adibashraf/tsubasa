@@ -44,3 +44,4 @@ tsubasa/no-tips.patch
 tsubasa/one-window.patch
 tsubasa/side-panels.patch
 tsubasa/extension-signin.patch
+tsubasa/hidden-chrome.patch

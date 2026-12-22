@@ -645,14 +645,7 @@ impl Metrics {
             Spacing::Airy => (10.0, 1.25),
         };
         let pad = 8.0;
-        let mut band = (40.0 * ui).round();
-        if s.concentric {
-            // The bar's groups sit as far from the window's end as from its sides (`pad`), so their
-            // corners can follow the window's; toward the pages the gap stays.
-            let group = (32.0 * ui).round();
-            let spare = band - group;
-            band = group + (spare / 2.0).round() + pad;
-        }
+        let band = (40.0 * ui).round();
         Metrics {
             gap,
             pad,
@@ -1212,8 +1205,8 @@ mod corner_tests {
         let round = Settings { corners: Corners::Round, ..Settings::default() };
         let m = Metrics::new(&round);
         assert_eq!((m.radius, m.window_corner(&round)), (13.0, Some(21.0)));
-        // The bar: its groups' 36 pt, the margin outside them, and the same gap as ever inside.
-        assert_eq!(Metrics::new(&s).band, 36.0 + 5.0 + 8.0);
+        // The bar is as tall either way: following the window's corner doesn't push it up.
+        assert_eq!(Metrics::new(&s).band, 45.0);
         // Off: the system's.
         let off = Settings { concentric: false, ..round };
         assert_eq!(Metrics::new(&off).band, 45.0);

@@ -1934,10 +1934,12 @@ int main(int argc, const char** argv) {
           from = place();
           press();
         });
-        drag(1.0, 420, 20);
+        // Two fifths of the way to the next place is enough.
+        drag(1.0, 170, 20);
         at(1.2, ^{ shot(@"0-lifting"); });
         at(1.9, ^{ shot(@"1-dragging"); });
-        at(2.0, ^{ mouse(NSEventTypeLeftMouseUp, NSMakePoint(grab.x + 420, grab.y - 10)); });
+        at(2.0, ^{ mouse(NSEventTypeLeftMouseUp, NSMakePoint(grab.x + 170, grab.y - 10)); });
+        at(2.12, ^{ shot(@"1b-landing"); });
         at(3.2, ^{
           fprintf(stderr, "test_host: griptest %s → %s\n", [before componentsJoinedByString:@" "].UTF8String, [order() componentsJoinedByString:@" "].UTF8String);
           check(place() > from, "dropped further right, the page is there");

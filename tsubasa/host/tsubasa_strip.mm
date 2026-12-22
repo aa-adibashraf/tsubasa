@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -2555,6 +2556,22 @@ static const CGFloat kDevRing = 6;
 @end
 
 // Moves a column to `frame` with `transform`, animating from where it shows now when asked.
+// A page of the strip while one is moved by its grip: springs (critically damped, so they never
+// overshoot) that keep their speed when where they're going changes.
+struct TsubasaMoving {
+  CGFloat x = 0, y = 0, s = 1;
+  CGFloat vx = 0, vy = 0, vs = 0;
+  static void step(CGFloat& at, CGFloat& v, CGFloat to, CFTimeInterval dt, CGFloat speed) {
+    const CGFloat d = at - to, t = (v + speed * d) * dt, e = std::exp(-speed * dt);
+    at = to + (d + t) * e;
+    v = (v - speed * t) * e;
+  }
+  void toX(CGFloat to, CFTimeInterval dt, CGFloat speed) { step(x, vx, to, dt, speed); }
+  void toY(CGFloat to, CFTimeInterval dt, CGFloat speed) { step(y, vy, to, dt, speed); }
+  void toScale(CGFloat to, CFTimeInterval dt, CGFloat speed) { step(s, vs, to, dt, speed); }
+  bool still(CGFloat scale) const { return std::abs(vx) < 2 && std::abs(vy) < 2 && std::abs(s - scale) < 0.0005; }
+};
+
 static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, CFTimeInterval animate) {
   CALayer* l = v.layer;
   CALayer* shown = l.presentationLayer ?: l;
@@ -2627,13 +2644,22 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   TsubasaOverviewCatcher* _catcher;
   NSView* _ovLabel;
   // A page being dragged by its grip: Overview's zoomed-out strip, closer in, under the pointer.
+  // The pages out of sight, already out of the window: skipped each frame until they're back (with
+  // hundreds of pages, looking them all up was most of a frame). _placeAll: look at every one again.
+  std::unordered_set<TsubasaTab> _parked;
+  BOOL _placeAll;
+  uint64_t _placedKey;  // which pages the last frame placed
   TsubasaTab _moveTab;
   NSPoint _moveFrom, _movePointer;  // root points
   BOOL _moveStarted;                // its first placement is done (the values below are set)
-  CGFloat _moveScale, _moveLeft, _moveTop, _moveGrabX, _moveGrabY;  // the rail's left edge and top; where the page is held
+  CGFloat _moveScale, _moveLeft, _moveGrabX;  // the rail's left edge; where across the page it's held
+  CGFloat _moveTurn;  // the furthest the pointer got the way it's going (_moveWay: -1 left, 1 right, 0 not yet)
+  int _moveWay;
+  std::unordered_map<TsubasaTab, TsubasaMoving> _moveAt;  // where each page is now
   size_t _moveSlot, _moveHome;      // among the other pages: where it would go, where it was
   TsubasaTab _moveBefore;           // the page it would go before (0: the end)
-  CFTimeInterval _moveTick, _moveSettle, _moveBegan;
+  CFTimeInterval _moveTick, _moveBegan;
+  TsubasaTab _landTab;
   BOOL _moveLanding;                // zooming back in after a drop
   // A page in full screen: its column is out of the strip, filling the window (setFullscreen:in:).
   TsubasaTab _fullTab;
@@ -2705,6 +2731,7 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
     column.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.16].CGColor;
     column.layer.backgroundColor = NSColor.whiteColor.CGColor;
     column.hidden = YES;  // until the first frame places it
+    _placeAll = YES;
     _columns[@(tab)] = column;
     [_columnsView addSubview:column];
   }
@@ -2785,6 +2812,7 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   [_devEdges removeObjectForKey:@(tab)];
   [_devPanes[@(tab)] removeFromSuperview];
   [_devPanes removeObjectForKey:@(tab)];
+  _placeAll = YES;
   [_columns[@(tab)] removeFromSuperview];
   [_columns removeObjectForKey:@(tab)];
   [_shadows[@(tab)] removeFromSuperview];
@@ -2844,6 +2872,7 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
 }
 
 - (void)returnColumn:(TsubasaTab)tab {
+  _placeAll = YES;
   TsubasaColumnView* c = _columns[@(tab)];
   if (c && c.superview != _columnsView) {
     [c removeFromSuperview];
@@ -3096,6 +3125,7 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
 }
 
 - (void)rebuild:(const TsubasaLists&)lists {
+  _placeAll = YES;
   _look = lists.look;
   for (const TsubasaSpaceInfo& sp : lists.spaces) {
     if (!sp.current) continue;
@@ -3514,8 +3544,25 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   const CFTimeInterval animate = _ovAnimate;
   _ovAnimate = 0;
   const BOOL leaving = !_overview && CACurrentMediaTime() < _ovUntil;
+  CFTimeInterval landed = 0;  // since the last frame, for the pages landing after a move
+  if (_moveLanding) {
+    const CFTimeInterval now = CACurrentMediaTime();
+    landed = std::clamp<CFTimeInterval>(now - _moveTick, 0, 0.12);
+    _moveTick = now;
+    if (leaving) [_host wake];  // frames until they've landed
+    else if (!_overview) {
+      _moveLanding = NO;
+      _columns[@(_landTab)].layer.zPosition = 0;
+    }
+  }
   _foldsView.hidden = _overview;
   _devView.hidden = _overview;
+  uint64_t key64 = count;
+  for (uint32_t i = 0; i < count; ++i) key64 = (key64 ^ pages[i].id) * 1099511628211ull;
+  if (_overview || leaving || animate > 0 || key64 != _placedKey) _placeAll = YES;
+  _placedKey = key64;
+  const BOOL everything = _placeAll;
+  if (everything) _parked.clear();
   if (_overview && _moveTab) {
     [self placeMove:pages count:count look:look];
     return;
@@ -3526,10 +3573,14 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   }
   for (uint32_t i = 0; i < count; ++i) {
     const TsubasaPageInfo& p = pages[i];
+    if (!everything && _parked.count(p.id)) {
+      if (!(p.flags & (kTsubasaPageVisible | kTsubasaPagePeek | kTsubasaPageMini)) && p.id != _fullTab) continue;
+      _parked.erase(p.id);
+    }
     NSNumber* key = @(p.id);
     TsubasaColumnView* column = _columns[key];
     if (!column) continue;
-    placed[p.id] = true;
+    if (everything) placed[p.id] = true;
     if (p.id == _fullTab) {
       // Full screen: it fills the window (setFullscreen:in:), and its shadow, grip and edge wait.
       TsubasaAttach(_shadows[key], _shadowsView, NO, NO);
@@ -3554,10 +3605,19 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
       if (showing && !column.superview) [_columnsView addSubview:column];
       // Dropped somewhere else, the strip is still springing to its new order: aim at where each
       // page is going each frame.
-      const CFTimeInterval slide = _moveLanding && leaving ? std::max<CFTimeInterval>(_ovUntil - CACurrentMediaTime(), 0.06) : animate;
-      if (showing) TsubasaMoveColumn(column, frame, CATransform3DIdentity, slide);
-      column.layer.borderWidth = 0.5;
-      column.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.16].CGColor;
+      auto landing = _moveLanding ? _moveAt.find(p.id) : _moveAt.end();
+      if (showing && landing != _moveAt.end()) {
+        TsubasaMoving& m = landing->second;
+        m.toX(p.rect.x, landed, 21);
+        m.toY(p.rect.y, landed, 21);
+        m.toScale(1, landed, 21);
+        TsubasaMoveColumn(column, NSMakeRect(m.x, m.y, p.rect.w, p.rect.h), CATransform3DMakeScale(m.s, m.s, 1), 0);
+      } else if (showing) {
+        TsubasaMoveColumn(column, frame, CATransform3DIdentity, animate);
+      }
+      const BOOL dropped = _moveLanding && p.id == _landTab && look.ring != 3;
+      column.layer.borderWidth = dropped ? 2.5 : 0.5;
+      column.layer.borderColor = dropped ? TsubasaColor(look.accent, 1).CGColor : [NSColor colorWithWhite:1 alpha:0.16].CGColor;
       _shadows[key].hidden = YES;
       _grips[key].hidden = YES;
       _edges[key].hidden = YES;
@@ -3580,7 +3640,10 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
     shadow.hidden = !visible;
     grip.hidden = !visible || p.rect.w < 60 || (p.flags & kTsubasaPageClosing);
     edge.hidden = !visible || (p.flags & kTsubasaPageClosing) || p.rect.w < 60;
-    if (!visible) continue;
+    if (!visible) {
+      _parked.insert(p.id);
+      continue;
+    }
     if (edge) {
       // Over the page's right edge and the gap after it, clear of the grip and the corners.
       const NSRect ef = NSMakeRect(round(p.rect.x + p.rect.w - 5), p.rect.y + 44, 12, std::max<CGFloat>(0, p.rect.h - 88));
@@ -3648,12 +3711,16 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
       if (!NSEqualRects(grip.frame, gf)) grip.frame = gf;
     }
   }
-  for (NSNumber* key in _columns) {
-    if (!placed.count(key.unsignedLongLongValue)) {
-      TsubasaColumnView* c = _columns[key];
-      if (!c.hidden) c.hidden = YES;
+  // The other spaces' pages.
+  if (everything) {
+    for (NSNumber* key in _columns) {
+      if (!placed.count(key.unsignedLongLongValue)) {
+        TsubasaColumnView* c = _columns[key];
+        if (!c.hidden) c.hidden = YES;
+      }
     }
   }
+  _placeAll = leaving || animate > 0;
   [self placeDevPanes:pages count:count look:look];
   // Folders.
   for (uint32_t i = 0; i < foldCount; ++i) {
@@ -3706,7 +3773,8 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   for (uint32_t i = 0; i < count; ++i) {
     if (pages[i].flags & kTsubasaPageFocused) ringTab = pages[i].id;
   }
-  const BOOL showRing = ring && look.ring != 3 && ring->w > 1;
+  // Landing after a move, the page wears it itself until it's in its place.
+  const BOOL showRing = ring && look.ring != 3 && ring->w > 1 && !(_moveLanding && leaving);
   if (_ring.hidden != !showRing) _ring.hidden = !showRing;
   if (showRing) {
     const CGFloat out = 1 + _ringWidth;
@@ -3843,6 +3911,7 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
 
 - (void)beginMove:(TsubasaTab)tab from:(NSPoint)point {
   if (_overview || !_columns[@(tab)]) return;
+  if (_landTab) _columns[@(_landTab)].layer.zPosition = 0;
   _moveTab = tab;
   _moveFrom = _movePointer = point;
   _moveStarted = NO;
@@ -3862,8 +3931,9 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   if (!tab) return;
   _moveTab = 0;
   TsubasaColumnView* column = _columns[@(tab)];
-  column.layer.zPosition = 0;
   _grips[@(tab)].alphaValue = 1;
+  _landTab = tab;  // stays above the others until it has landed
+  _moveTick = CACurrentMediaTime();
   if (drop && _moveStarted && _moveSlot != _moveHome) tsubasa_core_page_place(_host.core, tab, _moveBefore);
   if (drop) tsubasa_core_go(_host.core, tab);
   _moveLanding = YES;
@@ -3901,20 +3971,21 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
     _moveStarted = YES;
     _moveHome = _moveSlot = home;
     // All of it when it's short, else close enough to tell the pages apart (it scrolls at the edges).
-    _moveScale = std::clamp<CGFloat>((W - 80) / railW, 0.34, 0.62);
+    _moveScale = std::clamp<CGFloat>((W - 80) / railW, 0.34, 0.7);
     _moveGrabX = std::clamp<CGFloat>(_moveFrom.x - mine->rect.x, 0, mine->rect.w);
-    _moveGrabY = _moveFrom.y - mine->rect.y;
     // Zoomed about the pointer: what's under it stays under it.
     _moveLeft = _moveFrom.x - (mine->rect.x - x0 + _moveGrabX) * _moveScale;
-    _moveTop = _moveFrom.y - _moveGrabY * _moveScale;
     _moveTick = now;
-    _moveSettle = now + 0.42;
+    _moveTurn = _moveFrom.x;
+    _moveWay = 0;
+    _moveAt.clear();
+    for (uint32_t i = 0; i < count; ++i) _moveAt[pages[i].id] = TsubasaMoving{pages[i].rect.x, pages[i].rect.y, 1};
   }
   const CGFloat s = _moveScale, fit = W - 80 - railW * s;
-  // Near the window's edges a longer strip scrolls along.
-  const CFTimeInterval dt = std::min<CFTimeInterval>(now - _moveTick, 0.05);
+  const CFTimeInterval dt = std::clamp<CFTimeInterval>(now - _moveTick, 0, 0.12);
   _moveTick = now;
-  const CGFloat zone = 90, px = _movePointer.x;
+  // Near the window's edges a longer strip scrolls along.
+  const CGFloat zone = 110, px = _movePointer.x;
   if (fit < 0 && now - _moveBegan > 0.3) {
     const CGFloat depth = px > W - zone ? (px - (W - zone)) / zone : px < zone ? (px - zone) / zone : 0;
     if (depth != 0) {
@@ -3922,53 +3993,45 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
       _moveLeft -= (180 + 900 * std::abs(d)) * d * dt;
     }
   }
-  const CGFloat was = _moveLeft;
   if (fit >= 0) _moveLeft = 40 + fit / 2;
   else _moveLeft = std::clamp<CGFloat>(_moveLeft, 40 + fit, 40);
-  if (fit < 0 && was == _moveLeft && (px < zone || px > W - zone)) [_host wake];  // still scrolling
-  // The slot: past the middle of a page as it's drawn now, on either side of the gap.
+  // In the middle of the pages' height, as Overview is.
+  const CGFloat top = mine->rect.y + mine->rect.h * (1 - s) / 2;
+
+  // The one held: under the pointer sideways, in line with the others, a little raised.
+  TsubasaMoving& held = _moveAt[_moveTab];
+  held.toScale(s * 1.03, dt, 18);
+  const CGFloat nod = std::clamp<CGFloat>((_movePointer.y - _moveFrom.y) * 0.12, -20, 20);
+  held.toY(mine->rect.y + mine->rect.h * (1 - s * 1.03) / 2 - 10 + nod, dt, 18);
+  held.x = px - _moveGrabX * held.s;
+
+  // The slot: where the held page's middle is, among the places its middle could have. It gives way
+  // two fifths of the way to the next one, whichever way the page is going; turning back takes a
+  // little travel, so a hand that wavers doesn't flip it.
+  const CGFloat turn = std::max<CGFloat>(16, mine->rect.w * s * 0.1);
+  if (_moveWay == 0 && std::abs(px - _moveTurn) > 4) _moveWay = px > _moveTurn ? 1 : -1;
+  if ((px - _moveTurn) * _moveWay > 0) _moveTurn = px;  // the furthest it has got this way
+  else if (std::abs(px - _moveTurn) > turn) _moveWay = -_moveWay, _moveTurn = px;
   const BOOL pinned = (mine->flags & kTsubasaPagePinned) != 0;
   const size_t lo = pinned ? 0 : pins, hi = pinned ? pins : others.size();
   size_t slot = std::clamp(_moveSlot, lo, hi);
-  auto middle = [&](size_t i) { return self->_moveLeft + (base(i) + (i >= slot ? gap : 0) + others[i]->rect.w / 2) * s; };
-  while (slot < hi && px > middle(slot)) ++slot;
-  while (slot > lo && px < middle(slot - 1)) --slot;
+  auto place = [&](size_t i) {
+    const CGFloat start = i < others.size() ? base(i) : others.empty() ? 0 : base(i - 1) + others[i - 1]->rect.w + others[i - 1]->dev + look.pad;
+    return self->_moveLeft + (start + mine->rect.w / 2) * s;
+  };
+  const CGFloat middle = px + (mine->rect.w / 2 - _moveGrabX) * s;
+  const CGFloat give = _moveWay < 0 ? 0.6 : 0.4;
+  auto border = [&](size_t i) { return place(i) + (place(i + 1) - place(i)) * give; };  // between slots i and i + 1
+  while (slot < hi && middle > border(slot)) ++slot;
+  while (slot > lo && middle < border(slot - 1)) --slot;
   if (slot != _moveSlot) {
     _moveSlot = slot;
-    _moveSettle = now + 0.3;
     [NSHapticFeedbackManager.defaultPerformer performFeedbackPattern:NSHapticFeedbackPatternAlignment
                                                       performanceTime:NSHapticFeedbackPerformanceTimeNow];
   }
   _moveBefore = slot < others.size() ? others[slot]->id : 0;
   _ovRects.clear();
   _ring.hidden = YES;
-  auto put = [&](const TsubasaPageInfo& p, CGFloat x, CGFloat y, CGFloat scale, CFTimeInterval animate, BOOL held) {
-    NSNumber* key = @(p.id);
-    TsubasaColumnView* column = self->_columns[key];
-    if (!column) return;
-    const BOOL onScreen = held || (x < W + 40 && x + p.rect.w * scale > -40);
-    if (!onScreen && animate <= 0) {
-      if (!column.hidden) column.hidden = YES;
-      return;
-    }
-    if (!column.superview) [self->_columnsView addSubview:column];
-    column.hidden = NO;
-    column.layer.cornerRadius = look.radius;
-    column.layer.cornerCurve = look.continuous ? kCACornerCurveContinuous : kCACornerCurveCircular;
-    NSView* page = column.subviews.firstObject;
-    const NSRect pageFrame = NSMakeRect(0, 0, std::max(p.content_w, p.rect.w), p.rect.h);
-    if (page && !NSEqualRects(page.frame, pageFrame)) page.frame = pageFrame;
-    if (animate <= 0) {
-      [column.layer removeAnimationForKey:@"tsubasa-move"];
-      [column.layer removeAnimationForKey:@"tsubasa-scale"];
-    }
-    TsubasaMoveColumn(column, NSMakeRect(x, y, p.rect.w, p.rect.h), CATransform3DMakeScale(scale, scale, 1), animate);
-    column.layer.zPosition = held ? 1 : 0;
-    column.layer.borderWidth = (held ? 2.5 : 0.5) / scale;
-    column.layer.borderColor = held ? TsubasaColor(look.accent, 1).CGColor : [NSColor colorWithWhite:1 alpha:0.16].CGColor;
-    self->_ovRects[p.id] = NSMakeRect(x, y, p.rect.w * scale, p.rect.h * scale);
-  };
-  const CFTimeInterval left = _moveSettle - now;
   for (uint32_t i = 0; i < count; ++i) {
     NSNumber* key = @(pages[i].id);
     _shadows[key].hidden = YES;
@@ -3977,19 +4040,48 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
     else _grips[key].hidden = YES;
     _edges[key].hidden = YES;
   }
+  BOOL moving = !held.still(s * 1.03) || (fit < 0 && (px < zone || px > W - zone));
   for (size_t i = 0; i < others.size(); ++i) {
+    TsubasaMoving& m = _moveAt[others[i]->id];
     const CGFloat x = _moveLeft + (base(i) + (i >= slot ? gap : 0)) * s;
-    put(*others[i], round(x), round(_moveTop), s, left > 0 ? std::max<CFTimeInterval>(left, 0.1) : 0, NO);
+    m.toX(x, dt, 18);
+    m.toY(top, dt, 18);
+    m.toScale(s, dt, 18);
+    moving |= !m.still(s) || std::abs(m.x - x) > 0.25;
+    [self showMoving:m page:*others[i] held:NO look:look];
   }
-  const CFTimeInterval lift = _moveBegan + 0.3 - now;
-  const CGFloat hs = s * 1.03;
-  put(*mine, round(px - _moveGrabX * hs), round(_movePointer.y - _moveGrabY * hs), hs, lift > 0 ? std::max<CFTimeInterval>(lift, 0.08) : 0, YES);
+  [self showMoving:held page:*mine held:YES look:look];
   for (NSNumber* key in _columns) {
     if (_ovRects.count(key.unsignedLongLongValue)) continue;
     TsubasaColumnView* c = _columns[key];
     if (c.superview == _columnsView && !c.hidden) c.hidden = YES;
   }
-  if (left > 0) [_host wake];
+  if (moving) [_host wake];
+}
+
+// A page of the move where its springs have it: each frame sets it, so nothing restarts or catches up.
+- (void)showMoving:(const TsubasaMoving&)m page:(const TsubasaPageInfo&)p held:(BOOL)held look:(const TsubasaLook&)look {
+  TsubasaColumnView* column = _columns[@(p.id)];
+  if (!column) return;
+  const CGFloat W = _root.bounds.size.width;
+  if (!held && (m.x > W + 40 || m.x + p.rect.w * m.s < -40)) {
+    if (!column.hidden) column.hidden = YES;
+    return;
+  }
+  if (!column.superview) [_columnsView addSubview:column];
+  column.hidden = NO;
+  column.layer.cornerRadius = look.radius;
+  column.layer.cornerCurve = look.continuous ? kCACornerCurveContinuous : kCACornerCurveCircular;
+  NSView* page = column.subviews.firstObject;
+  const NSRect pageFrame = NSMakeRect(0, 0, std::max(p.content_w, p.rect.w), p.rect.h);
+  if (page && !NSEqualRects(page.frame, pageFrame)) page.frame = pageFrame;
+  [column.layer removeAnimationForKey:@"tsubasa-move"];
+  [column.layer removeAnimationForKey:@"tsubasa-scale"];
+  TsubasaMoveColumn(column, NSMakeRect(m.x, m.y, p.rect.w, p.rect.h), CATransform3DMakeScale(m.s, m.s, 1), 0);
+  column.layer.zPosition = held ? 1 : 0;
+  column.layer.borderWidth = (held ? 2.5 : 0.5) / m.s;
+  column.layer.borderColor = held ? TsubasaColor(look.accent, 1).CGColor : [NSColor colorWithWhite:1 alpha:0.16].CGColor;
+  _ovRects[p.id] = NSMakeRect(m.x, m.y, p.rect.w * m.s, p.rect.h * m.s);
 }
 
 // Overview: the whole strip scaled to fit the width (at most 0.82) and centred; each column keeps

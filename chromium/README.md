@@ -25,6 +25,7 @@ any script at another tree, such as a new Chromium version prepared beside the c
 | `passkeys`, `apple-signin` | Passkeys from iCloud Keychain with Touch ID (the page's window found in Tsubasa's own windows), and Sign in with Apple with macOS's own sheet (`apple_signin`: Apple's sign-in runs in a WebKit view, which hands it to macOS; Apple's answer goes back to the page). Both need Apple's web browser passkey entitlement (below). |
 | `printing`, `bookmarks`, `private-windows` | macOS's own print panel; Chrome's bookmarks behind ⌘D and ⌘T › Bookmarks; and private windows: Tsubasa's window over an off-the-record profile, with nothing kept. |
 | `one-window`, `side-panels`, `no-tips` | Only Tsubasa's windows: whatever would open a Chrome window (an extension's `windows.create`, a menu, a tab "moved to a new window") uses Tsubasa's, and Chrome-only menu items are gone. An extension's side panel is a drawer beside its page. No Chrome tips, tutorials or first-run page. |
+| `hidden-chrome` | Chrome's own tab strip, covered by Tsubasa's window, isn't laid out or painted, and the window's title waits until page switching settles: with many pages, both were done on every switch. |
 | `extension-signin` | Extensions' sign-ins (`identity.launchWebAuthFlow`) with the real redirect address, which ungoogled's domain substitution rewrites. |
 | `test-offscreen` | With `TSUBASA_TEST_OFFSCREEN` set, no window can leave the bench display (below). |
 

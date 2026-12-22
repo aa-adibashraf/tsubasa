@@ -337,9 +337,11 @@ pub unsafe extern "C" fn tsubasa_core_pages(p: *mut TsubasaCore, all: u32, out: 
     let alpha = if r.panel.open { 0.82 } else { 1.0 };
     let metrics = r.m.metrics();
     let avail = (w - 2.0 * metrics.pad).max(1.0);
+    // Every frame of an animation asks (2): the words of a page out of sight aren't copied for it.
+    let words = |pg: &crate::model::Page, visible: bool| all != 2 || visible || pg.float != Float::None;
     let mut n = 0;
     for (si, s) in r.m.spaces.iter().enumerate() {
-        if all == 0 && si != r.m.current {
+        if all != 1 && si != r.m.current {
             continue;
         }
         for pg in &s.pages {
@@ -384,10 +386,10 @@ pub unsafe extern "C" fn tsubasa_core_pages(p: *mut TsubasaCore, all: u32, out: 
                 loading: pg.loading.unwrap_or(-1.0),
                 mem_mb: pg.mem_mb,
                 idle_s: (r.now - pg.last_used) as f32,
-                title: c.pages.put(pg.shown_title()),
-                url: c.pages.put(&pg.url),
-                domain: c.pages.put(domain(&pg.url)),
-                fav_letter: c.pages.put(&pg.fav.letter),
+                title: if words(pg, visible) { c.pages.put(pg.shown_title()) } else { c"".as_ptr() },
+                url: if words(pg, visible) { c.pages.put(&pg.url) } else { c"".as_ptr() },
+                domain: if words(pg, visible) { c.pages.put(domain(&pg.url)) } else { c"".as_ptr() },
+                fav_letter: if words(pg, visible) { c.pages.put(&pg.fav.letter) } else { c"".as_ptr() },
                 fav_rgb: rgb(pg.fav.rgb),
                 dev: col.map_or(0.0, |cl| cl.dev),
                 dev_w: if si == r.m.current { rest.col(pg.id).map_or(0.0, |cl| cl.dev) } else { 0.0 },

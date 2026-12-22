@@ -2500,7 +2500,18 @@ NSMenu* TsubasaBarItemsMenu(void) {
     return;
   }
   if (_dragTab) [self endStaleDrag];
-  // Items slide to their new places; new ones fade in where they land.
+  // Items slide to their new places; new ones fade in where they land. Those scrolled out of sight,
+  // before and after, are just put there: with a hundred tabs, sliding them all was a frame's work.
+  const CGFloat seen0 = -NSMinX(_dockContent.frame) - 300, seen1 = -NSMinX(_dockContent.frame) + _dockClip.bounds.size.width + 300;
+  auto unseen = [&](NSRect f) { return NSMaxX(f) < seen0 || NSMinX(f) > seen1; };
+  if (_dockClip.bounds.size.width > 0) {
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
+      ctx.duration = 0;
+      for (auto& [item, frame] : moves) {
+        if (!NSEqualRects(item.frame, frame) && !NSIsEmptyRect(item.frame) && unseen(item.frame) && unseen(frame)) item.animator.frame = frame;
+      }
+    }];
+  }
   [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
     ctx.duration = 0.24;
     ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.2 :0.9 :0.25 :1];
@@ -3333,8 +3344,8 @@ static void TsubasaSpringScale(NSView* v, CGFloat scale, CGFloat stiffness, CGFl
   const NSRect frame = look.bar_top ? NSMakeRect(0, 0, W, band) : NSMakeRect(0, H - band, W, band);
   if (!NSEqualRects(_band.frame, frame)) _band.frame = frame;
   _groups.frame = _band.bounds;
-  // Concentric with the window: as far from its end as from its sides, the corner there included.
-  const CGFloat y = look.concentric ? (look.bar_top ? pad : band - pad - kGroupH) : round((band - kGroupH) / 2);
+  // In the middle of the band, concentric or not: only the corners follow the window's.
+  const CGFloat y = round((band - kGroupH) / 2);
   // The window's buttons first, bare like the system's, then the space button.
   const CGFloat lx = pad + 8;
   // Without them (Settings), the space button starts at the left edge.
