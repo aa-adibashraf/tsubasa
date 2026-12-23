@@ -59,6 +59,19 @@ fn answer(mut s: std::net::TcpStream, prices: &Mutex<u32>) {
             *n += 1;
             ("text/html", "", page("A Lamp", &format!("<h1>Lamp</h1><p class=price>\u{A3}{}.00</p>", if *n > 3 { 39 } else { 59 })))
         }
+        // Something new on it each time it's opened, and a piece that changes.
+        "/news" => {
+            let mut n = prices.lock().unwrap();
+            *n += 1;
+            let story = |i: u32| format!("<li style='margin:12px 0'><a href='/story/{i}'>Story number {i}: the {} came home early this year</a></li>", ["swallows", "geese", "swifts", "terns", "cranes", "storks"][i as usize % 6]);
+            let mut stories: String = (1..=8).rev().map(story).collect();
+            if *n > 1 {
+                stories = format!("<li style='margin:12px 0'>A whale was seen from the old pier</li>{stories}<li style='margin:12px 0'>The library opens its garden to readers</li>");
+            }
+            ("text/html", "", page("The Morning News", &format!(
+                "<h1>The Morning News</h1><div id=times style='width:260px;padding:6px;background:#17324d;color:#fff;border-radius:10px'><b>Next buses</b><p>12 \u{B7} {} min</p><p>40 \u{B7} {} min</p></div><ul>{stories}</ul>", *n * 3, *n * 7
+            )))
+        }
         "/file.txt" => ("application/octet-stream", "Content-Disposition: attachment; filename=\"tsubasa selftest.txt\"\r\n", "hello".to_string()),
         _ => ("text/plain", "", "ok".to_string()),
     };
@@ -900,8 +913,208 @@ pub fn step(t: &SelfTest, step: u32) -> Option<u32> {
             w.test_with(|st| st.close_settings());
             None
         }
+        // --- 8: Memory with Rewind, and Cuttings ---
+        500 => {
+            press(VK_ESCAPE, false, false, false);
+            w.test_hold_menus(true);
+            w.test_state(|st| {
+                st.ex.can.extend(["snapshot".to_string(), "piece".to_string()]);
+                st.without();
+            });
+            let dir = format!("{}\\store", t.out);
+            let _ = std::fs::create_dir_all(&dir);
+            w.open_store(&format!("{dir}\\Tsubasa.sqlite"));
+            let port = serve();
+            PORT.with(|p| p.set(port));
+            let a = app()?;
+            for path in ["second", "article", "news"] {
+                t.other.set(a.new_tab(&format!("http://127.0.0.1:{port}/{path}"), "", false, true, false, 0));
+            }
+            Some(1500)
+        }
+        501 => {
+            press(VK_ESCAPE, false, false, false);
+            press(VK_T, true, false, false);
+            w.test_type("rewind");
+            w.frame_now();
+            let (_, rows) = w.test_panel();
+            log(format!("rewind offered: {:?}", rows.iter().filter(|r| r.title.contains("Rewind")).map(|r| (r.title.clone(), r.detail.clone())).collect::<Vec<_>>()));
+            shot("c0-command");
+            press(VK_RETURN, false, false, false);
+            Some(600)
+        }
+        502 => {
+            log(format!("rewind before Memory's on: {}", rewind(w)));
+            shot("c1-intro");
+            act("rewind/on");
+            log(format!("memory on {:?}", w.test_with(|st| st.memory_on())));
+            w.test_state(|st| st.close_rewind());
+            Some(7000)
+        }
+        503 => {
+            // Another strip, some time later.
+            let first = w.test_pages().iter().find(|p| p.title == "The Swallow")?.id;
+            w.test_core(|c| c.focus(first));
+            Some(5500)
+        }
+        504 => {
+            w.test_state(|st| st.show(27));
+            Some(1200)
+        }
+        505 => {
+            log(format!("rewind: {}", rewind(w)));
+            shot("c2-rewind");
+            press(VK_LEFT, false, false, false);
+            Some(700)
+        }
+        506 => {
+            log(format!("a moment back: {}", rewind(w)));
+            shot("c3-back");
+            w.test_type("geese");
+            Some(1200)
+        }
+        507 => {
+            log(format!("geese: {}", rewind(w)));
+            shot("c4-results");
+            press(VK_RETURN, false, false, false);
+            Some(900)
+        }
+        508 => {
+            log(format!("after Return: {}, in front {:?}", rewind(w), front(w)));
+            // The news again, in another page (a reload isn't another visit): there's more on it now.
+            if rewind(w) != "closed" {
+                w.test_state(|st| st.close_rewind());
+            }
+            let was = t.other.get();
+            t.other.set(app()?.new_tab(&format!("http://127.0.0.1:{}/news", PORT.with(|p| p.get())), "", false, true, false, 0));
+            w.test_core(|c| c.page_do(was, 3));
+            Some(5000)
+        }
+        509 => {
+            let id = t.other.get();
+            log(format!("new on the page: {:?}, said {}", w.test_with(|st| st.news(id)), said_in_grip(w)));
+            w.test_core(|c| c.focus(id));
+            let r = hit_rect(|h| *h == Hit::Grip(id))?;
+            w.test_hover(r.cx(), r.cy());
+            Some(700)
+        }
+        510 => {
+            shot("c5-news");
+            act(&format!("news/{}", t.other.get()));
+            Some(1200)
+        }
+        511 => {
+            shot("c6-next-new");
+            w.test_settings("Memory");
+            w.frame_now();
+            Some(500)
+        }
+        512 => {
+            shot("c7-settings");
+            w.test_with(|st| st.close_settings());
+            let id = t.other.get();
+            w.test_core(|c| c.focus(id));
+            // Nothing cut yet.
+            w.test_state(|st| st.show(30));
+            log(format!("no board yet: said {}", said_in_grip(w)));
+            let r = hit_rect(|h| *h == Hit::Grip(id))?;
+            w.test_right_click(r.cx(), r.cy());
+            log(format!("page menu: {}", w.test_menu().iter().any(|m| m.contains("Cut out a piece"))));
+            press(VK_ESCAPE, false, false, false);
+            w.test_state(|st| st.cut_out(id, None, Some("#times")));
+            Some(650)
+        }
+        513 => {
+            shot("d0-flying");
+            Some(1500)
+        }
+        514 => {
+            log(format!("cut: {}", cut(w, "")));
+            shot("d1-board");
+            // Dragged somewhere else, and made larger by its corner.
+            let r = hit_rect(|h| matches!(h, Hit::Card(_)))?;
+            w.test_drag((r.cx(), r.y + 20.0), (r.cx() + 203.0, r.y + 131.0));
+            log(format!("dragged: {}", cut(w, "")));
+            let r = hit_rect(|h| matches!(h, Hit::CardCorner(_)))?;
+            w.test_drag((r.cx(), r.cy()), (r.cx() + 90.0, r.cy() + 10.0));
+            log(format!("resized: {}", cut(w, "update")));
+            Some(1500)
+        }
+        515 => {
+            log(format!("updated: {}", cut(w, "")));
+            let r = hit_rect(|h| matches!(h, Hit::Card(_)))?;
+            w.test_hover(r.cx(), r.cy());
+            Some(900)
+        }
+        516 => {
+            shot("d2-moved");
+            let r = hit_rect(|h| matches!(h, Hit::Card(_)))?;
+            w.test_right_click(r.cx(), r.cy());
+            log(format!("card's menu: {}", w.test_menu().join(" | ")));
+            w.test_menu_pick("Rename\u{2026}");
+            w.frame_now();
+            w.test_type("My buses");
+            shot("d3-rename");
+            press(VK_RETURN, false, false, false);
+            log(format!("renamed: {}", cut(w, "")));
+            log(format!("removed: {}", cut(w, "remove")));
+            Some(500)
+        }
+        517 => {
+            shot("d4-undo");
+            act("cut/undo");
+            log(format!("undone: {}", cut(w, "")));
+            // An agent's own, by words on the page; and one that isn't there.
+            let id = t.other.get();
+            let say = |st: &mut State, r: Result<String, String>| said_by_agent(st, r);
+            w.test_state(|st| st.agent_cut("Claude", id, None, "h1", Some("Headline".into()), None, std::rc::Rc::new(say)));
+            w.test_state(|st| st.agent_cut("Claude", id, None, "#nothing-here", None, None, std::rc::Rc::new(say)));
+            Some(2500)
+        }
+        518 => {
+            shot("d5-two");
+            log(format!("agents' list: {:?}", w.test_with(|st| st.agent_cuttings())));
+            log(format!("uncut c9: {:?}; c1: {:?}; c1 again: {:?}", w.test_with(|st| st.agent_uncut("c9")), w.test_with(|st| st.agent_uncut("c1")), w.test_with(|st| st.agent_uncut("c1"))));
+            log(format!("left: {}", cut(w, "open")));
+            Some(1500)
+        }
+        519 => {
+            log(format!("its page: in front {:?}; {}", front(w), cut(w, "")));
+            shot("d6-its-page");
+            // The piece goes from the page.
+            app()?.with_view(t.other.get(), |wv| unsafe {
+                let s = wide("document.querySelector('#times').remove()");
+                let _ = wv.ExecuteScript(PCWSTR(s.as_ptr()), None);
+            });
+            w.test_state(|st| st.show(30));
+            Some(900)
+        }
+        520 => {
+            cut(w, "update");
+            Some(1500)
+        }
+        521 => {
+            log(format!("gone from its page: {}", cut(w, "")));
+            shot("d7-lost");
+            w.test_state(|st| st.cuttings_save());
+            let dir = w.test_with(|st| st.prefs.folder().unwrap_or_default()).unwrap_or_default().join("Tsubasa Cuttings");
+            log(format!("kept: {} bytes, files {:?}", std::fs::metadata(dir.join("cuttings.json")).map_or(0, |m| m.len()), std::fs::read_dir(&dir).map(|d| d.count()).ok()));
+            None
+        }
         _ => None,
     }
+}
+
+fn rewind(w: &Win) -> String { w.test_with(|st| st.rewind_test()).unwrap_or_default() }
+fn cut(w: &Win, act: &str) -> String {
+    let r = w.test_state(|st| st.cut_test(act)).unwrap_or_default();
+    w.frame_now();
+    r
+}
+fn front(w: &Win) -> Option<String> { w.focused_tab().and_then(|id| w.test_pages().into_iter().find(|p| p.id == id)).map(|p| p.title) }
+/// What an agent would be told, for the log.
+fn said_by_agent(_: &mut State, r: Result<String, String>) {
+    TEST.with(|t| if let Some(t) = t.borrow().as_ref() { t.log.borrow_mut().push(format!("an agent is told {r:?}")) });
 }
 
 /// The words in a grip just now.

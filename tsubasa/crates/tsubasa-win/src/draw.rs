@@ -285,12 +285,14 @@ fn shadow(st: &State, r: R, rad: f32) {
 pub fn front(st: &mut State) {
     let look = st.look;
     let rad = look.radius;
-    st.modal = st.panel.open && !st.searching() || st.pop.is_some() || st.switcher.is_some() || st.overview || st.sheet.is_some() || st.import.is_some() || st.chat.shown || st.ui.ask.is_some() || st.boosts.editor.is_some() || st.moving.is_some();
+    st.modal = st.panel.open && !st.searching() || st.pop.is_some() || st.switcher.is_some() || st.overview || st.sheet.is_some() || st.import.is_some() || st.chat.shown || st.rewind_shown() || st.ui.ask.is_some() || st.boosts.editor.is_some() || st.moving.is_some();
     let full = R::new(0.0, 0.0, st.w, st.h);
     if st.fullscreen.is_some() {
         st.modal = false;
         return;
     }
+
+    crate::cuttings::draw(st);
 
     // Folder boxes take clicks where pages don't cover them (collapse, expand; right-click names
     // them).
@@ -422,6 +424,8 @@ pub fn front(st: &mut State) {
     crate::chat::draw(st);
     crate::boosts::draw_editor(st);
     crate::import::draw(st);
+    crate::cuttings::draw_landing(st);
+    crate::rewind::draw(st);
     crate::ui::ask_card(st);
     if let Some((text, _)) = st.toast.clone() {
         let w = st.g.text_w(&text, Font::Semi, 13.0) + 32.0;
@@ -516,6 +520,12 @@ fn grip(st: &mut State, p: &Page, r: R) {
         for i in -1..=1 {
             g.circle(gr.cx() + i as f32 * 6.0, gr.cy(), 1.6, C::white(0.85 * a));
         }
+        // Something on it is new since it was last read: a glowing dot.
+        if st.news(id) > 0 {
+            let (x, y) = (gr.right() - 2.0, gr.y + 2.0);
+            g.circle(x, y, 6.5, crate::memory::AMBER.a(0.22 * a));
+            g.circle(x, y, 3.5, crate::memory::AMBER.a(a));
+        }
         // Its developer tools are open: </> beside the pill, and its console's errors.
         if p.has(PAGE_DEVELOPER) {
             let errors = st.ex.developer.get(&id).and_then(|v| v["errors"].as_u64()).unwrap_or(0);
@@ -584,6 +594,19 @@ fn grip(st: &mut State, p: &Page, r: R) {
         button_fill(st, br, Hit::GripBoosts(id), 12.0);
         let ink = if broken { C(1.0, 0.42, 0.38, a) } else { C::white(if peeking { 0.4 } else { 0.9 } * a) };
         st.g.icon('\u{E790}', br, 12.0, ink);
+    }
+    // How much is new since the page was last read; a click goes to the next.
+    let news = st.news(id);
+    if news > 0 {
+        let count = news.to_string();
+        let nw = b + st.g.text_w(&count, Font::Semi, 11.0) + 3.0;
+        rx -= nw;
+        let nr = R::new(rx, cy + 2.0, nw, oh - 4.0);
+        let h = crate::ui::act(st, nr, &format!("news/{id}"), move |st| st.memory_next(id));
+        crate::ui::tip(st, h, format!("{news} new since you were last here: click for the next"));
+        button_fill(st, nr, h, 12.0);
+        st.g.icon('\u{E945}', R::new(nr.x, nr.y, b - 2.0, nr.h), 12.0, crate::memory::AMBER.a(a));
+        st.g.text(&count, R::new(nr.x + b - 5.0, nr.y, nw - b + 6.0, nr.h), Font::Semi, 11.0, C::white(0.85 * a), Align::Left);
     }
     let tr = R::new(x, cy, (rx - x - 6.0).max(0.0), oh);
     // The site's name opens its card.

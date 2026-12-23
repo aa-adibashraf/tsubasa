@@ -16,12 +16,17 @@ use crate::ui::{Act, ActOn};
 use crate::win::{Out, Prompt, State};
 
 type Reply = Box<dyn FnOnce(&mut State, Value)>;
+/// A picture: premultiplied BGRA, and its size.
+pub type Pixels = (Vec<u8>, u32, u32);
+type Pictured = Box<dyn FnOnce(&mut State, Option<Pixels>)>;
 
 #[derive(Default)]
 pub struct Extras {
     pub can: HashSet<String>,
     /// Scripts waiting for their result.
     waiting: HashMap<u64, Reply>,
+    /// Pictures of pages somebody waits for: which, the page, how wide.
+    pixels: Vec<(u64, u64, u32, Pictured)>,
     next: u64,
     /// Things to do in a while.
     later: Vec<(Instant, Act)>,
@@ -110,6 +115,7 @@ impl State {
             }
             "extensions" => self.ex.extensions = v.as_array().cloned().unwrap_or_default(),
             "engines" => self.ex.engines = v,
+            "piece" => self.piece_said(&v),
             "bookmark" => self.bookmark_said(tab, &v),
             "bookmarks" => self.bookmarks_said(&v),
             "undo-close" => self.undone(v["back"] == true),
@@ -143,9 +149,32 @@ impl State {
         }
     }
 
+    /// A page as it's seen now, `w` pixels wide: None when it can't be pictured.
+    pub fn page_pixels(&mut self, tab: u64, w: u32, done: impl FnOnce(&mut State, Option<Pixels>) + 'static) {
+        let Some(r) = self.pages.iter().find(|p| p.id == tab).and_then(|p| self.page_frame(p)).filter(|r| self.can("snapshot") && r.w > 1.0 && r.h > 1.0) else {
+            return done(self, None);
+        };
+        self.ex.next += 1;
+        let id = self.ex.next;
+        self.ex.pixels.push((id, tab, w, Box::new(done)));
+        self.ask_host("snapshot", tab, json!({"w": w, "h": (w as f32 * r.h / r.w).round().max(1.0) as u32}));
+        self.after(4.0, move |st| {
+            if let Some(i) = st.ex.pixels.iter().position(|p| p.0 == id) {
+                (st.ex.pixels.remove(i).3)(st, None);
+            }
+        });
+    }
+
     pub fn image_in(&mut self, what: &str, key: &str, bgra: &[u8], w: u32, h: u32) {
+        if let ("piece", Ok(id)) = (what, key.parse()) {
+            return self.piece_pictured(id, bgra, w, h);
+        }
         let k = format!("{what}/{key}");
         if let ("snapshot", Ok(id)) = (what, key.parse()) {
+            // One somebody waits for goes to them (by its width: a page's others are smaller).
+            if let Some(i) = self.ex.pixels.iter().position(|p| p.1 == id && !bgra.is_empty() && p.2 == w) {
+                return (self.ex.pixels.remove(i).3)(self, Some((bgra.to_vec(), w, h)));
+            }
             self.ex.pictured.insert(id);
         }
         match if bgra.is_empty() { None } else { self.g.bitmap(bgra, w, h) } {

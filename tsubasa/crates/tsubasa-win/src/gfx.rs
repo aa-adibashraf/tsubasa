@@ -435,6 +435,53 @@ impl Gfx {
     }
     pub fn pop_layer(&self) { unsafe { self.ctx.PopLayer() } }
 
+    /// What's drawn until `pop_layer` shows through this much.
+    pub fn push_fade(&self, r: R, opacity: f32) {
+        unsafe {
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: r.d2d(),
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.ctx.PushLayer(&params, None);
+        }
+    }
+
+    /// What's drawn from here on is this much larger, about a point (1: as it is).
+    pub fn zoom(&self, k: f32, cx: f32, cy: f32) {
+        unsafe { self.ctx.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx * (1.0 - k), M32: cy * (1.0 - k) }) }
+    }
+
+    /// A picture made smaller with care (words in it stay readable).
+    pub fn draw_fine(&self, b: &ID2D1Bitmap1, r: R, opacity: f32) {
+        unsafe { self.ctx.DrawBitmap(b, Some(&r.d2d()), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) }
+    }
+
+    /// A paragraph with parts in another colour and heavier (`parts`: start and length in chars'
+    /// UTF-16 units), cut off after what `r` has room for.
+    pub fn text_parts(&self, text: &str, r: R, size: f32, c: C, parts: &[(u32, u32, C)]) {
+        self.say(text, r);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let Ok(l) = self.dwrite.CreateTextLayout(&wide, &self.format(Font::Ui, size), r.w.max(1.0), r.h.max(1.0)) else { return };
+            let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            for (start, length, colour) in parts {
+                let range = DWRITE_TEXT_RANGE { startPosition: *start, length: *length };
+                let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range);
+                if let Ok(brush) = self.ctx.CreateSolidColorBrush(&colour.d2d(), None) {
+                    let _ = l.SetDrawingEffect(&brush, range);
+                }
+            }
+            self.ctx.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &l, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+
     /// A premultiplied BGRA bitmap.
     pub fn bitmap(&self, bgra: &[u8], w: u32, h: u32) -> Option<ID2D1Bitmap1> {
         unsafe {

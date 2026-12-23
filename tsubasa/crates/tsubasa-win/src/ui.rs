@@ -627,6 +627,15 @@ pub fn slider(st: &mut State, r: R, name: &str, v: f32, f: ActOn<f32>) {
 /// `st.ui.text(name)`; `value` fills it while nobody is typing there.
 #[allow(clippy::too_many_arguments)]
 pub fn edit(st: &mut State, r: R, name: &str, value: Option<&str>, placeholder: &str, size: f32, live: Option<ActOn<String>>, done: Option<ActOn<String>>) {
+    let focused = st.ui.field == Some(key(name));
+    st.g.round(r, 8.0, C::white(if focused { 0.10 } else { 0.07 }));
+    st.g.stroke_round(r.inset(0.5, 0.5), 7.5, if focused { C::rgb(st.look.accent, 0.8) } else { C::white(0.10) }, 1.0);
+    bare_edit(st, r.inset(9.0, 0.0), name, value, placeholder, size, live, done);
+}
+
+/// The same without the box.
+#[allow(clippy::too_many_arguments)]
+pub fn bare_edit(st: &mut State, r: R, name: &str, value: Option<&str>, placeholder: &str, size: f32, live: Option<ActOn<String>>, done: Option<ActOn<String>>) {
     let k = key(name);
     let focused = st.ui.field == Some(k);
     st.ui.edits.insert(k, EditAct { live, done, lines: None });
@@ -641,9 +650,7 @@ pub fn edit(st: &mut State, r: R, name: &str, value: Option<&str>, placeholder: 
         }
     }
     let field = f.clone();
-    st.g.round(r, 8.0, C::white(if focused { 0.10 } else { 0.07 }));
-    st.g.stroke_round(r.inset(0.5, 0.5), 7.5, if focused { C::rgb(st.look.accent, 0.8) } else { C::white(0.10) }, 1.0);
-    crate::draw::draw_field(st, &field, r.inset(9.0, 0.0), size, placeholder, focused, Hit::Edit(k));
+    crate::draw::draw_field(st, &field, r, size, placeholder, focused, Hit::Edit(k));
 }
 
 /// Where a char of a field of several lines is: its x, its line's top and height.

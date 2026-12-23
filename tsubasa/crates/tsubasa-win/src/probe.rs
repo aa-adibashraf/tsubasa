@@ -441,7 +441,8 @@ fn geometry(w: &Win, p: &Probe) -> bool {
 /// [json]` (about the page in front), `key [ctrl+][alt+][shift+]<vk in hex>`, `site`, `downloads`,
 /// `mini <url>`, `minikey [ctrl+]<vk>`, `minitype <text>`, `minishot <name>` (the mini window's),
 /// `grab <x>`, `hold <x>`, `drop` (the front page along the strip), `drawers` (beside it), `crash`, `crashed` (its report, the next time), `type <text>`, `reader`, `show <n>` (the core's Show), `pages`, `rows` (the panel's), `note` (words in
-/// a grip), `close`, `private <step>` (in the private window), `extensions`, `settings [page]`, `import`, `developer <n>`, `said` (what the browser last told).
+/// a grip), `cut <css selector>` (out of the front page), `cuttings [open, update, remove, undo]` (and how they are), `rewind` (how
+/// it is), `news` (on the front page), `close`, `private <step>` (in the private window), `extensions`, `settings [page]`, `import`, `developer <n>`, `said` (what the browser last told).
 fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&Win, &str), log: &dyn Fn(String)) -> Option<u32> {
     let text = std::fs::read_to_string(file).unwrap_or_default();
     let line = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).nth(n as usize)?;
@@ -511,6 +512,10 @@ fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&Win, &str), log: &dyn 
             use crate::devtools::Kind;
             log(format!("  tools {:?} side {:?}", w.test_with(|st| st.drawer_state(Kind::Tools, front).to_string()), w.test_with(|st| st.drawer_state(Kind::Side, front).to_string())));
         }
+        "cut" => drop(w.with(|st| st.cut_out(front, None, Some(rest)))),
+        "cuttings" => log(format!("  {:?}", w.with(|st| st.cut_test(rest)))),
+        "rewind" => log(format!("  {:?}", w.test_with(|st| st.rewind_test()))),
+        "news" => log(format!("  memory {:?}, {:?} new", w.test_with(|st| st.memory_on()), w.test_with(|st| st.news(front)))),
         "reader" => drop(w.with(|st| st.toggle_reader(front))),
         "show" => drop(w.with(|st| st.show(rest.parse().unwrap_or(0)))),
         "pages" => {

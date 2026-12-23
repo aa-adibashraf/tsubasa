@@ -461,6 +461,46 @@ impl App {
     }
 }
 
+type Picture = (Vec<u8>, u32, u32);
+
+/// A page as it's drawn.
+fn capture(wv: &ICoreWebView2, done: impl FnOnce(Option<Picture>) + 'static) {
+    use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    unsafe {
+        let Ok(s) = CreateStreamOnHGlobal(HGLOBAL::default(), true) else { return done(None) };
+        let s2 = s.clone();
+        let _ = wv.CapturePreview(
+            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+            &s,
+            &CapturePreviewCompletedHandler::create(Box::new(move |_| {
+                let mut got = None;
+                if let Ok(g) = GetHGlobalFromStream(&s2) {
+                    let p = GlobalLock(g) as *const u8;
+                    if !p.is_null() {
+                        got = decode_bytes_bgra(std::slice::from_raw_parts(p, GlobalSize(g)), 4000);
+                        let _ = GlobalUnlock(g);
+                    }
+                }
+                done(got);
+                Ok(())
+            })),
+        );
+    }
+}
+
+/// The picture `w` by `h`, the nearest pixel for each.
+fn resized(p: &Picture, w: u32, h: u32) -> Vec<u8> {
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * p.2 / h * p.1 + x * p.1 / w) * 4) as usize;
+            px.extend_from_slice(&p.0[i..i + 4]);
+        }
+    }
+    px
+}
+
 /// What this host can do of Tsubasa's extras: scripts and the DevTools protocol for agents, and a
 /// page's zoom.
 fn extra(what: &str, tab: u64, json: &str) {
@@ -512,6 +552,51 @@ fn extra(what: &str, tab: u64, json: &str) {
             });
             if let (false, Some(w)) = (sent, win()) {
                 w.answer("protocol", tab, &format!("{{\"id\":{id},\"error\":\"no page\"}}"));
+            }
+        }
+        // The page as it's seen, at the size asked for (a picture of nothing if there's none).
+        "snapshot" => {
+            let (iw, ih) = (q["w"].as_u64().unwrap_or(0) as u32, q["h"].as_u64().unwrap_or(0) as u32);
+            a.with_view(tab, move |wv| capture(wv, move |p| {
+                if let (Some(w), Some(p)) = (win(), p) {
+                    w.image("snapshot", &tab.to_string(), &resized(&p, iw, ih), iw, ih);
+                }
+            }));
+        }
+        // A cutting as its page is now: found in the page that's open there (Chromium loads one of
+        // its own), with a picture to stand for it.
+        "piece" => {
+            let (url, find) = (q["url"].as_str().unwrap_or("").to_string(), wide(q["find"].as_str().unwrap_or("")));
+            let wv = a.pages.borrow().values().find(|p| p.url == url).and_then(|p| p.webview.clone());
+            let said = move |v: serde_json::Value| {
+                let mut v = v;
+                v["id"] = id.clone();
+                if let Some(w) = win() {
+                    w.answer("piece", 0, &v.to_string());
+                }
+            };
+            let Some(wv) = wv else { return said(serde_json::json!({"error": "load"})) };
+            let id = q["id"].as_str().unwrap_or("").to_string();
+            unsafe {
+                let _ = wv.ExecuteScript(
+                    PCWSTR(find.as_ptr()),
+                    &ExecuteScriptCompletedHandler::create(Box::new(move |_, result| {
+                        let at: serde_json::Value = serde_json::from_str(&result).unwrap_or_default();
+                        if !at.is_object() {
+                            said(serde_json::json!({"error": "lost"}));
+                            return Ok(());
+                        }
+                        // (Drawn here: WebView2 doesn't picture a page that's off the window.)
+                        let n = |k: &str| at[k].as_f64().unwrap_or(0.0).max(1.0) as u32;
+                        let (pw, ph) = (n("w") * 2, n("h") * 2);
+                        let px: Vec<u8> = (0..pw * ph).flat_map(|i| if (i / pw / 12) % 4 == 2 && (24..pw / 2).contains(&(i % pw)) { [230, 230, 230, 255] } else { [90, 60, 30, 255] }).collect();
+                        if let Some(w) = win() {
+                            w.image("piece", &id, &px, pw, ph);
+                        }
+                        said(at);
+                        Ok(())
+                    })),
+                );
             }
         }
         // An agent's page keeps running as if seen, wherever the person is.
@@ -804,8 +889,8 @@ fn save_window_png(hwnd: HWND, path: &str) -> bool { tsubasa_win::probe::save_wi
 
 /// The self test's parts, by their steps: all of it; the strip, the panel and real input; cards,
 /// colours, prompts and full screen; the dock; settings, menus and boosts; agents; the agent chat, importing and other apps' addresses; what was closed,
-/// bookmarks, Reader and sleep.
-const PARTS: [(u32, u32); 8] = [(1, 33), (1, 16), (17, 25), (26, 33), (100, 118), (200, 203), (300, 330), (400, 430)];
+/// bookmarks, Reader and sleep; Memory with Rewind, and Cuttings.
+const PARTS: [(u32, u32); 9] = [(1, 33), (1, 16), (17, 25), (26, 33), (100, 118), (200, 203), (300, 330), (400, 430), (500, 540)];
 
 struct SelfTest {
     out: String,
@@ -1390,6 +1475,7 @@ pub fn main() {
             std::env::set_var("TSUBASA_AGENT_SOCKET", format!(r"\\.\pipe\tsubasa-selftest-{}", std::process::id()));
             std::env::set_var("TSUBASA_TEST_HOME", out);
             std::env::set_var("TSUBASA_TEST_WATCH", "1");
+            std::env::set_var("TSUBASA_TEST_OFFSCREEN", "1");
         }
     }
 

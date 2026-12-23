@@ -28,6 +28,7 @@ some of them (`src/bin/test_host`).
 | `import-sources`, `import` | `import-sources {}`; `import {id, bookmarks, history}` | `import-sources` `[{id, browser, profile, bookmarks, history, arc}]` (`arc`: Arc's sidebar file, read by the interface); `imported` `{bookmarks, pages, error}` |
 | `icon` | `{url}` | image `icon`/url |
 | `snapshot` | `{w, h}` | image `snapshot`/tab |
+| `piece` | `{id, url, partition, w, h, find}`: loads the address out of sight in a page of that size, with the space's logins (0: everyone's), runs `find` until it says where the piece is, pictures that and lets the page go | image `piece`/id, then `{id, error, x, y, w, h}`; `error` is "", `load` or `lost` (not on the page) |
 | `duplicate` | `{}`: the page beside itself, with its history | |
 | `hover` | (pushed) | `{url}`: the link under the pointer, "" when none |
 | `links` | `{peekShift}`: whether a Shift-click opens Peek | |

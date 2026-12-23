@@ -217,6 +217,8 @@ impl State {
     /// Theirs: opened since Tsubasa started, or in the Agents space.
     fn agent_own(&self, tab: u64) -> bool { self.agents.own.contains(&tab) || self.core.page_in_agent_space(tab) }
 
+    /// An agent is at work on it, or opened it: not something the person reads.
+    pub fn agent_uses(&self, tab: u64) -> bool { self.agent_own(tab) || self.agents.inflight.contains_key(&tab) || self.agents.now.as_ref().is_some_and(|n| n.tab == tab) }
     pub fn agent_may_use(&self, tab: u64) -> bool { self.agent_own(tab) || self.agents.granted.contains(&tab) || self.core.settings().0.agent_pages == 2 }
 
     /// One of the person's pages, allowed until Tsubasa quits.
@@ -537,6 +539,8 @@ impl State {
             "tabs" => Some(Ok(self.agent_list())),
             "mine" => return self.agent_mine(&args.join(" "), said),
             "watches" => Some(Ok(self.watches.list())),
+            "cuttings" => Some(Ok(self.agent_cuttings())),
+            "uncut" => Some(self.agent_uncut(&arg(0))),
             "unwatch" => Some(if self.watch_remove(&arg(0)) { Ok("stopped watching".into()) } else { Err("no such watch (tsubasa watches)".into()) }),
             "me" | "remember" | "forget" => Some(self.about_you_command(&cmd, &args, &agent)),
             "history" => {
@@ -606,6 +610,7 @@ impl State {
         match cmd {
             "boost" => self.boost_command(&args, tab, &page.url, agent, said),
             "watch" => self.agent_watch(tab, &args, page, agent, said),
+            "cut" => self.agent_cut_command(tab, args, agent, said),
             "snapshot" => self.script(tab, &call(&format!("__tsA.snapshot({})", arg(0) == "-a")), move |st, v| {
                 let r = v.as_str().map(String::from).ok_or("no page".into());
                 said(st, r)
@@ -778,6 +783,37 @@ impl State {
     }
 
     fn partition_of(&self, space: u32) -> u64 { if self.spaces.get(space as usize).is_some_and(|s| s.isolated) { self.core.space_partition(space) } else { 0 } }
+
+    /// A piece of the page onto a space's board: by ref, by selector, or by words it shows.
+    fn agent_cut_command(&mut self, tab: u64, args: Vec<String>, agent: &str, said: Said) {
+        let (mut what, mut title, mut space) = (vec![], None, None);
+        let mut args = args.into_iter();
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "--title" => title = args.next(),
+                "--space" => space = args.next(),
+                _ => what.push(a),
+            }
+        }
+        let words = what.join(" ");
+        if words.is_empty() {
+            return said(self, Err("cut <ref | css selector | words on the page> [--title \"<name>\"] [--space \"<space>\"]".into()));
+        }
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if words.strip_prefix('f').and_then(|w| w.split_once('e')).is_some_and(|(f, e)| number(f) && number(e)) {
+            return said(self, Err("a piece inside an embedded frame can't be cut: open the frame's own address, or cut what's around it".into()));
+        }
+        if !words.strip_prefix('e').is_some_and(number) {
+            return self.agent_cut(agent, tab, None, &words, title, space, said);
+        }
+        let (element, agent) = (format!("__tsA.el({})", q(&words)), agent.to_string());
+        self.script(tab, &call(&format!("!!{element}")), move |st, there| {
+            if there != true {
+                return said(st, Err(format!("{words} is gone (snapshot again)")));
+            }
+            st.agent_cut(&agent, tab, Some(element), "", title, space, said);
+        });
+    }
 
     fn agent_open(&mut self, url: &str, peek: bool, said: Said) {
         if url.is_empty() {

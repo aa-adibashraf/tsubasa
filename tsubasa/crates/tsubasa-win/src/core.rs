@@ -136,6 +136,15 @@ pub struct Pin {
     pub rgb: Rgb,
 }
 
+/// The commands' own descriptions, with this keyboard's names for the keys in them.
+fn windows_words(t: String) -> String {
+    const NAMES: [(&str, &str); 3] = [("Hold \u{2303} and tap \u{21E5}", "Hold Ctrl and tap Tab"), ("hold \u{2325}\u{2318} and scroll", "hold Ctrl+Alt and scroll"), ("(from \u{2318}L)", "(from Ctrl+L)")];
+    if t.is_ascii() {
+        return t;
+    }
+    NAMES.iter().fold(t, |t, (mac, here)| t.replace(mac, here))
+}
+
 #[derive(Clone)]
 pub struct Command {
     pub kind: u32,
@@ -433,8 +442,8 @@ impl Core {
                 asleep: r.asleep != 0,
                 other_space: r.other_space != 0,
                 title: s(r.title),
-                sub: s(r.sub),
-                detail: s(r.detail),
+                sub: windows_words(s(r.sub)),
+                detail: windows_words(s(r.detail)),
                 keys: s(r.keys),
                 space_name: s(r.space_name),
                 space_rgb: r.space_rgb,
@@ -563,6 +572,18 @@ impl Core {
         let spaces = unsafe { tsubasa_core_import_arc(self.0, j.as_ptr(), &mut pages, &mut pins) };
         (spaces, pages, pins)
     }
+
+    // --- Boards: room before a space's first page, for its cuttings ---
+    pub fn set_board(&self, space: u64, on: bool) { tsubasa_core_set_board(self.0, space, u32::from(on)) }
+    /// Goes to the current space's board: false when it has none.
+    pub fn show_board(&self) -> bool { tsubasa_core_show_board(self.0) != 0 }
+    /// Where it is in the window now, and whether the strip is at it rather than at the pages.
+    pub fn board(&self) -> Option<(Rect, bool)> {
+        let (mut r, mut at) = (Rect::default(), 0u32);
+        (unsafe { tsubasa_core_board(self.0, &mut r, &mut at) } != 0).then_some((r, at != 0))
+    }
+    /// The hand let go: the strip doesn't stay between a board and the first page.
+    pub fn settle(&self) { tsubasa_core_settle(self.0) }
 
     // --- Agents ---
     pub fn agent_space(&self) -> u32 { tsubasa_core_agent_space(self.0) }

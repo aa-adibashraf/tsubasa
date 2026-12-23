@@ -148,6 +148,9 @@ impl State {
         if web && self.can("print") {
             m.push(Item::new("Print\u{2026}", move |st| st.ask_host("print", id, json!({}))).keyed("Ctrl+P").enabled(!asleep));
         }
+        if web && self.cuttings_on() {
+            m.push(Item::new("Cut out a piece\u{2026}", move |st| st.cut_out(id, None, None)).keyed("Ctrl+Alt+X").enabled(!asleep));
+        }
         if web {
             m.extend(self.agent_items(&p));
             m.extend(self.watch_items(&p));
@@ -332,7 +335,9 @@ impl State {
             yes: "Delete Space".into(),
             danger: true,
             act: std::rc::Rc::new(move |st| {
+                let gone = st.core.space_partition(space);
                 if st.core.delete_space(space, into) {
+                    st.cut_space_gone(gone);
                     if partition != 0 {
                         st.out.push_back(Out::ClearPartition(partition));
                     }
@@ -361,6 +366,7 @@ impl State {
                 self.open_theme(i);
                 return;
             }
+            Hit::Card(k) | Hit::CardCorner(k) => self.cut_menu(k),
             Hit::Caption => self.bar_menu(),
             _ => return,
         };

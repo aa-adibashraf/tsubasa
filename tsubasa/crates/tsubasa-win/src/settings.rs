@@ -103,6 +103,7 @@ const SECTIONS: &[Section] = &[
     Section { name: "Layout", detail: "Spacing, how wide new tabs open, corners, the focus ring, folders and the tab bar.", icon: '\u{E8A9}', heading: "" },
     Section { name: "Links & Peek", detail: "Which links open in Peek, a page floating over the strip.", icon: '\u{E71B}', heading: "On the web" },
     Section { name: "Boosts", detail: "Your own changes to sites, seen only in your Tsubasa. Each keeps what it\u{2019}s for, so an agent can repair it when the site changes.", icon: '\u{E790}', heading: "" },
+    Section { name: "Memory", detail: "What you read, kept on this PC for you: go back to it, search it, see what changed.", icon: '\u{E81C}', heading: "" },
     Section { name: "Agents", detail: "Your coding agents can use Tsubasa: they work in their own space, in the background, signed in as you.", icon: '\u{E99A}', heading: "" },
     Section { name: "About", detail: "Pages side by side on a strip. Built on ungoogled-chromium.", icon: '\u{E946}', heading: " " },
 ];
@@ -237,6 +238,7 @@ impl State {
             "Layout" => self.layout_page(),
             "Links & Peek" => self.links_page(),
             "Boosts" => self.boosts_page(),
+            "Memory" => self.memory_settings(),
             "Agents" => self.agents_page(),
             _ => self.about_page(),
         }
@@ -428,7 +430,7 @@ impl State {
         if self.can("script") {
             widths.push("Fit");
         }
-        vec![
+        let mut groups = vec![
             group(
                 "Pages",
                 vec![
@@ -446,7 +448,9 @@ impl State {
                     row("Tab titles", if l.tab_titles != 0 { "Every tab shows its icon and title, shortened to fit, without the site\u{2019}s name. When the bar has no room for them, only icons." } else { "Only the page in front has its title." }, toggle(17, l.tab_titles != 0)).words("names"),
                 ],
             ),
-        ]
+        ];
+        groups.extend(self.cuttings_settings());
+        groups
     }
 
     fn links_page(&mut self) -> Vec<Group> {

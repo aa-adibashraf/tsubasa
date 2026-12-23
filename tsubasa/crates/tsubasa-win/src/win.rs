@@ -144,6 +144,12 @@ pub enum Hit {
     Act(u64),
     Edit(u64),
     Slide(u64),
+    /// A cutting on the board, by its key, and the corner that resizes it.
+    Card(u64),
+    CardCorner(u64),
+    /// Rewind's empty places (a click closes it), and its dial.
+    RewindBack,
+    RewindDial,
 }
 
 impl Hit {
@@ -170,6 +176,8 @@ impl Hit {
                 | Hit::Fold(_)
                 | Hit::Edit(_)
                 | Hit::Slide(_)
+                | Hit::RewindBack
+                | Hit::RewindDial
         )
     }
 
@@ -178,6 +186,7 @@ impl Hit {
             Hit::PanelField | Hit::FindField | Hit::PopField | Hit::Edit(_) => IDC_IBEAM,
             Hit::Edge(_) | Hit::DrawerEdge(..) => IDC_SIZEWE,
             Hit::GripMove(_) => IDC_SIZEALL,
+            Hit::CardCorner(_) => IDC_SIZENWSE,
             h if h.is_button() => IDC_HAND,
             _ => IDC_ARROW,
         }
@@ -230,6 +239,10 @@ pub enum Drag {
     Slider(u32),
     Slide(u64),
     Edit(u64),
+    /// A cutting, or its corner.
+    Card,
+    /// Rewind's dial; the f32 is where the pointer was.
+    Dial(f32),
 }
 
 /// A site asking for permissions (one at a time per tab).
@@ -516,6 +529,10 @@ pub struct State {
     pub notice: Option<(String, String, String)>,
     /// The keys that open the panel from any app, as Windows has them.
     pub hotkey: crate::search::Hotkey,
+    pub cut: crate::cuttings::Cuttings,
+    /// What was read, kept (memory.rs), and going back through it (rewind.rs).
+    pub mem: crate::memory::Keeper,
+    pub rewind: Option<Box<crate::rewind::Rewind>>,
     /// Values on their way to where they're drawn (`ease`), by key.
     pub eases: HashMap<u64, f32>,
     /// Since when the pointer is over the same thing (tooltips).
@@ -760,6 +777,9 @@ impl Win {
                 pipe: None,
                 notice: None,
                 hotkey: Default::default(),
+                cut: Default::default(),
+                mem: Default::default(),
+                rewind: None,
                 eases: HashMap::new(),
                 devtools: HashMap::new(),
                 dev_width: -1.0,
@@ -1044,6 +1064,7 @@ impl Win {
     pub fn save_now(&self) {
         self.with(|st| {
             st.core.save();
+            st.cuttings_save();
         });
     }
     pub fn freeze_store(&self, frozen: bool) {
@@ -1082,13 +1103,23 @@ impl Win {
             st.core.panel_scope(3);
         });
     }
-    pub fn page_overscrolled(&self, dx: f32) { self.with(|st| st.core.wheel(dx)); }
+    pub fn page_overscrolled(&self, dx: f32) {
+        self.with(|st| {
+            st.core.wheel(dx);
+            st.settle_soon();
+        });
+    }
     pub fn open_external(&self, url: &str) { self.with(|st| st.core.open_mini(url)); }
     /// A key the page didn't take yet (the browser asks first, as the macOS host's event monitor
     /// does): true when Tsubasa took it.
     pub fn page_key(&self, vk: u16) -> bool { self.with(|st| if st.mini_front() { st.mini_pressed(vk) } else { st.key_down(vk, true) }).unwrap_or(false) }
     /// A key going up from the page (the switcher commits when Ctrl goes up).
     pub fn page_key_up(&self, vk: u16) -> bool { self.with(|st| st.key_up(vk)).unwrap_or(false) }
+    /// The wheel over a page, with Ctrl and Alt: Rewind's.
+    fn page_wheel(&self, w: WPARAM, over: HWND) -> bool {
+        let there = unsafe { GetAncestor(over, GA_ROOT) } == self.hwnd;
+        there && self.with(|st| st.memory_there() && { st.wheel((w.0 >> 16) as i16 as f32 / 120.0, 0.0); true }).unwrap_or(false)
+    }
     /// Tsubasa's keys before the page's, for pages in this process (Chromium's): a hook on this
     /// thread's messages, the macOS host's event monitor. Keys going to Tsubasa's own window
     /// aren't touched (it handles them itself).
@@ -1276,6 +1307,7 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let taken = match msg.message {
                 WM_KEYDOWN | WM_SYSKEYDOWN if !ours => win.page_key(msg.wParam.0 as u16),
                 WM_KEYUP | WM_SYSKEYUP if !ours => win.page_key_up(msg.wParam.0 as u16),
+                WM_MOUSEWHEEL if !ours && key_down(VK_CONTROL) && key_down(VK_MENU) => win.page_wheel(msg.wParam, msg.hwnd),
                 _ => false,
             };
             if taken {
@@ -1336,6 +1368,8 @@ impl State {
             }
         }
         self.agents_listen();
+        self.memory_ready();
+        self.cuttings_ready();
     }
 
     /// The browser follows links itself: whether Shift opens them in Peek is told to it.
@@ -2299,6 +2333,16 @@ impl State {
                 _ => self.beep(),
             },
             26 => self.ask_host("private-window", 0, serde_json::json!({})),
+            29 => match self.focused_id() {
+                Some(id) => self.cut_out(id, None, None),
+                None => self.beep(),
+            },
+            30 => self.go_to_board(),
+            27 => self.toggle_rewind(),
+            28 => match self.focused_id() {
+                Some(id) if self.memory_there() => self.memory_next(id),
+                _ => self.beep(),
+            },
             _ => {}
         }
     }
@@ -2344,6 +2388,11 @@ impl State {
                 self.ui_focus(k);
                 self.ui_place(k, x, shift);
                 self.drag = Some(Drag::Edit(k));
+            }
+            Hit::RewindDial => self.drag = Some(Drag::Dial(x)),
+            Hit::Card(k) | Hit::CardCorner(k) => {
+                self.cut_press(k, matches!(self.pressed, Hit::CardCorner(_)));
+                self.drag = Some(Drag::Card);
             }
             Hit::Edge(id) => {
                 if let Some(p) = self.pages.iter().find(|p| p.id == id) {
@@ -2432,6 +2481,12 @@ impl State {
                 self.ui_slide(k, x);
                 return;
             }
+            Some(Drag::Card) => return self.cut_drag(x - self.press_at.0, _y - self.press_at.1),
+            Some(Drag::Dial(was)) => {
+                self.drag = Some(Drag::Dial(x));
+                self.rewind_move(was - x);
+                return;
+            }
             Some(Drag::Edit(k)) => {
                 self.pointer = (x, _y);
                 self.ui_place(k, x, true);
@@ -2504,6 +2559,12 @@ impl State {
                 self.core.page_place(id, before);
                 return;
             }
+            Some(Drag::Card) => return self.cut_release(),
+            Some(Drag::Dial(_)) => {
+                // A click goes to its moment; let go, it goes on to the nearest.
+                let dx = if (x - self.press_at.0).abs() < 3.0 { x - self.w / 2.0 } else { 0.0 };
+                return self.rewind_dial(dx);
+            }
             Some(_) => return,
             None => {}
         }
@@ -2523,6 +2584,7 @@ impl State {
     pub fn click(&mut self, h: Hit) {
         let ctrl = key_down(VK_CONTROL);
         match h {
+            Hit::RewindBack => self.close_rewind(),
             Hit::Space => {
                 if self.pop == Some(Pop::Spaces) { self.close_pop() } else { self.open_pop(Pop::Spaces) }
             }
@@ -2765,6 +2827,13 @@ impl State {
         if self.ui_wheel(x, y, dy) || self.sheet.is_some() || self.ui.ask.is_some() {
             return;
         }
+        if self.rewind_shown() {
+            return self.rewind_wheel(dy, dx);
+        }
+        // Ctrl+Alt and a scroll goes back through time.
+        if key_down(VK_CONTROL) && key_down(VK_MENU) && self.memory_there() && self.fullscreen.is_none() {
+            return self.toggle_rewind();
+        }
         if self.panel.open {
             let n = self.rows.len() as u32;
             if n > 0 && dy != 0.0 {
@@ -2781,6 +2850,7 @@ impl State {
         }
         let d = if dx != 0.0 { dx } else { -dy };
         self.core.wheel(d * 90.0);
+        self.settle_soon();
     }
 
     fn key_up(&mut self, vk: u16) -> bool {
@@ -2809,6 +2879,9 @@ impl State {
                 _ => {}
             }
             return true;
+        }
+        if self.rewind_shown() {
+            return self.rewind_key(v, ctrl, shift, alt);
         }
         if self.import.is_some() {
             match v {
@@ -3097,7 +3170,9 @@ impl State {
                 return;
             }
         }
-        if self.chat.shown && self.ui.ask.is_none() {
+        if self.rewind_shown() && self.ui.ask.is_none() && self.ui.field.is_none() {
+            self.rewind_type(s);
+        } else if self.chat.shown && self.ui.ask.is_none() {
             self.chat_char(s);
         } else if self.ui.field.is_some() {
             self.ui_char(s);
@@ -3509,6 +3584,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             let b = unsafe { Box::from_raw(l.0 as *mut (u64, Rendered)) };
             let (key, r) = *b;
             win.with(|st| st.wallpaper_done(key, r));
+            return LRESULT(0);
+        }
+        crate::memory::WM_MEMORY => {
+            win.with(|st| st.memory_said());
             return LRESULT(0);
         }
         WM_SETTINGS => {

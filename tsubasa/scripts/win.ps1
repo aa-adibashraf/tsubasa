@@ -48,7 +48,7 @@ switch ($Command) {
     if (-not $Out) { $Out = "$env:TEMP\tsubasa-selftest-shots" }
     Remove-Item $Out -Recurse -Force -ErrorAction SilentlyContinue
     # The parts don't depend on each other. The first (real mouse and keys) starts last, in front.
-    $parts = 6, 5, 4, 3, 2, 1
+    $parts = 8, 7, 6, 5, 4, 3, 2, 1
     $running = foreach ($n in $parts) {
       New-Item -ItemType Directory -Force "$Out\$n" | Out-Null
       Start-Process "$bin\tsubasa-win-test.exe" -ArgumentList "--profile", "$env:TEMP\tsubasa-selftest-profile-$n", "--selftest", "$Out\$n", "--part", $n -PassThru
@@ -57,7 +57,7 @@ switch ($Command) {
     $running | Wait-Process -Timeout 120 -ErrorAction SilentlyContinue
     $stuck = @($running | Where-Object { -not $_.HasExited })
     $stuck | Stop-Process
-    foreach ($n in 1..6) { Write-Host "-- part $n"; Get-Content "$Out\$n\selftest.txt" -Encoding UTF8 -ErrorAction SilentlyContinue }
+    foreach ($n in 1..8) { Write-Host "-- part $n"; Get-Content "$Out\$n\selftest.txt" -Encoding UTF8 -ErrorAction SilentlyContinue }
     if ($stuck) { throw "$($stuck.Count) part(s) of the self test didn't finish" }
     Write-Host "Screenshots: $Out"
   }

@@ -51,10 +51,15 @@ pub struct Everyday {
 }
 
 impl State {
-    /// What this browser can't do isn't offered. (Memory and Cuttings are the Mac's so far; the
-    /// Passwords app is macOS's own.)
+    /// What this browser can't do isn't offered. (The Passwords app is macOS's own.)
     pub fn without(&self) {
-        let mut no = vec!["Rewind", "NextChange", "CutOut", "Board", "FillPassword", "Passwords"];
+        let mut no = vec!["FillPassword", "Passwords"];
+        if !self.memory_there() {
+            no.extend(["Rewind", "NextChange"]);
+        }
+        if !self.cuttings_there() {
+            no.extend(["CutOut", "Board"]);
+        }
         for (kind, commands) in [("bookmarks", &["Bookmark", "Bookmarks"][..]), ("script", &["Reader"]), ("print", &["Print"]), ("private-window", &["PrivateWindow"])] {
             if !self.can(kind) {
                 no.extend(commands);

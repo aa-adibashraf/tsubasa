@@ -49,6 +49,14 @@ impl State {
         });
     }
 
+    /// The icon of an address's site, asked for the first time it's wanted.
+    pub fn site_icon(&mut self, url: &str) -> Option<ID2D1Bitmap1> {
+        if !url.is_empty() && self.ex.icons.insert(url.to_string()) {
+            self.ask_host("icon", 0, json!({"url": url}));
+        }
+        self.ex.images.get(&format!("icon/{url}")).cloned()
+    }
+
     /// The pinned sites' icons, asked for once each.
     pub fn pin_icons(&mut self) {
         for url in self.pins.iter().map(|p| p.url.clone()).collect::<Vec<_>>() {

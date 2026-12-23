@@ -101,6 +101,8 @@ impl State {
             Hit::GripClose(_) => "Close page".into(),
             Hit::GripSite(id) => format!("Site: {}", self.pages.iter().find(|p| p.id == id).map_or("", |p| p.domain.as_str())),
             Hit::GripBoosts(_) => "Boosts".into(),
+            Hit::RewindDial => "Time".into(),
+            Hit::CardCorner(_) => "Resize the piece".into(),
             Hit::PeekOpen(_) => "Open Peek as a page".into(),
             Hit::PeekClose(_) => "Close Peek".into(),
             Hit::Space => format!("Space: {}", self.spaces.iter().find(|s| s.current).map_or("", |s| s.name.as_str())),
@@ -150,7 +152,7 @@ impl State {
         let whole = |r: &R| r.w >= self.w - 2.0 && r.h >= self.h - 2.0;
         for (r, h) in &self.hits {
             let role = match h {
-                Hit::None | Hit::Caption | Hit::Wallpaper | Hit::PanelBody | Hit::PopBody | Hit::PanelScrim | Hit::PopScrim | Hit::OverviewScrim | Hit::PeekScrim(_) | Hit::Edge(_) | Hit::DrawerEdge(..) | Hit::GripMove(_) | Hit::Slider(_) | Hit::Slide(_) => continue,
+                Hit::None | Hit::Caption | Hit::Wallpaper | Hit::RewindBack | Hit::PanelBody | Hit::PopBody | Hit::PanelScrim | Hit::PopScrim | Hit::OverviewScrim | Hit::PeekScrim(_) | Hit::Edge(_) | Hit::DrawerEdge(..) | Hit::GripMove(_) | Hit::Slider(_) | Hit::Slide(_) => continue,
                 Hit::Dock(_) => Role::Tab,
                 Hit::PanelRow(_) => Role::Item,
                 Hit::Edit(_) | Hit::PanelField | Hit::FindField | Hit::PopField => Role::Edit,

@@ -161,6 +161,11 @@ pub fn site_card(st: &mut State, tab: u64) {
     if zoom {
         h += 40.0;
     }
+    // Whether Memory keeps the site.
+    let remembers = st.memory_on() && !p.domain.is_empty();
+    if remembers {
+        h += 36.0;
+    }
     if !perms.is_empty() {
         h += 26.0 + perms.len() as f32 * 36.0;
     }
@@ -219,6 +224,18 @@ pub fn site_card(st: &mut State, tab: u64) {
             ui::button(st, R::new(x - 60.0, y, 52.0, 28.0), "site/zoom0", "Reset", true, step(0));
         }
         y += 40.0;
+    }
+    if remembers {
+        st.g.icon('\u{E81C}', R::new(c.x + pad + 2.0, y, 16.0, 28.0), 12.0, C::white(0.7));
+        st.g.text("Memory", R::new(c.x + 40.0, y, 80.0, 28.0), Font::Medium, 12.5, C::WHITE, Align::Left);
+        match st.memory_site(&p.url) {
+            Some(kept) => {
+                let domain = p.domain.clone();
+                ui::choice(st, R::new(c.right() - pad - 150.0, y, 150.0, 28.0), "site/memory", &["Remember", "Never"].map(String::from), usize::from(!kept), Rc::new(move |st, i| st.memory_never(&domain, i == 1)));
+            }
+            None => st.g.text("Not kept", R::new(c.right() - pad - 120.0, y, 118.0, 28.0), Font::Ui, 12.0, C::white(0.5), Align::Right),
+        }
+        y += 36.0;
     }
     if !perms.is_empty() {
         heading(st, &format!("{name} may use"), c.x + pad + 2.0, y + 2.0, w - 2.0 * pad);
@@ -506,7 +523,10 @@ pub fn hover_link(st: &mut State) {
 
 /// A tooltip for the control under the pointer, after a moment.
 pub fn tooltip(st: &mut State) {
-    let Hit::Act(k) = st.hover else { return };
+    let (Hit::Act(k) | Hit::Card(k)) = st.hover else { return };
+    if st.drag == Some(crate::win::Drag::Card) {
+        return;
+    }
     let Some(t) = st.ui.tips.get(&k).cloned() else { return };
     if st.hover_since.elapsed().as_secs_f32() < 0.6 {
         st.drew_moving = true;

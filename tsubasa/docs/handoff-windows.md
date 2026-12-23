@@ -324,7 +324,17 @@ Screen readers (`access.rs`, UI Automation): each frame's hit rectangles with th
 gathered only once something has asked. A control that shows only a picture gets its words in
 `hit_words`, a switch its row's title. Sliders aren't there yet.
 
-Not yet: Memory (Rewind) and Cuttings, page translation, Tsubasa's own file picker. The core offers their commands only where a host has them
+Memory (`memory.rs`) with Rewind (`rewind.rs`), What changed and the end of a feed: the Mac's page
+scripts and the core's store. The store's key is a file in the profile (`Tsubasa Memory.key`) that only
+the person's Windows account can open (DPAPI); a profile copied to another account has a Memory that
+can't be read, and Tsubasa says so. Pictures are JPEG. Ctrl+Alt and the wheel opens Rewind.
+
+Cuttings (`cuttings.rs`): the board, the Mac's `cuttings.js` and its `cuttings.json`. Chromium's part is
+`cuttings_win.cc`: Windows draws a page only in a window, so each piece's page gets one of its own past
+the screen's edge, never focused and in neither the taskbar nor Alt+Tab. Agents have `cut`, `cuttings`
+and `uncut`.
+
+Not yet: page translation, Tsubasa's own file picker. The core offers their commands only where a host has them
 (`tsubasa_core_without`).
 
 Left out: Apple Passwords, Touch ID passkeys, Sign in with Apple, Apple Intelligence titles, Sparkle.

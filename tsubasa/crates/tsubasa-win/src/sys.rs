@@ -112,6 +112,142 @@ pub fn decode_image(path: &str, w: u32, h: u32) -> Option<(Vec<u8>, u32, u32)> {
     }
 }
 
+/// Encodes premultiplied BGRA, no wider than `max_w`: a JPEG of that `quality` (0-1), or a PNG.
+pub fn encode_image(bgra: &[u8], w: u32, h: u32, max_w: u32, quality: Option<f32>) -> Option<Vec<u8>> {
+    use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream, IPropertyBag2, PROPBAG2};
+    use windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Variant::VARIANT;
+    if w == 0 || h == 0 || bgra.len() < (w * h * 4) as usize {
+        return None;
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let source = factory.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, &bgra[..(w * h * 4) as usize]).ok()?;
+        let s = (max_w as f32 / w as f32).min(1.0);
+        let (tw, th) = (((w as f32 * s).round() as u32).max(1), ((h as f32 * s).round() as u32).max(1));
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        scaler.Initialize(&source, tw, th, WICBitmapInterpolationModeFant).ok()?;
+        // (JPEG has no see-through; pages are opaque.)
+        let mut format = if quality.is_some() { GUID_WICPixelFormat24bppBGR } else { GUID_WICPixelFormat32bppBGRA };
+        let conv = factory.CreateFormatConverter().ok()?;
+        conv.Initialize(&scaler, &format, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let stream = CreateStreamOnHGlobal(Default::default(), true).ok()?;
+        let encoder = factory.CreateEncoder(if quality.is_some() { &GUID_ContainerFormatJpeg } else { &GUID_ContainerFormatPng }, std::ptr::null()).ok()?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+        let (mut frame, mut bag): (Option<IWICBitmapFrameEncode>, Option<IPropertyBag2>) = (None, None);
+        encoder.CreateNewFrame(&mut frame, &mut bag).ok()?;
+        let frame = frame?;
+        if let (Some(q), Some(bag)) = (quality, &bag) {
+            let mut name = wide("ImageQuality");
+            let option = PROPBAG2 { pstrName: windows::core::PWSTR(name.as_mut_ptr()), ..Default::default() };
+            let _ = bag.Write(1, &option, &VARIANT::from(q));
+        }
+        frame.Initialize(bag.as_ref()).ok()?;
+        frame.SetSize(tw, th).ok()?;
+        frame.SetPixelFormat(&mut format).ok()?;
+        frame.WriteSource(&conv, std::ptr::null()).ok()?;
+        frame.Commit().ok()?;
+        encoder.Commit().ok()?;
+        let mut stat = STATSTG::default();
+        stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
+        let memory = GetHGlobalFromStream(&stream).ok()?;
+        let p = GlobalLock(memory) as *const u8;
+        if p.is_null() {
+            return None;
+        }
+        let out = std::slice::from_raw_parts(p, stat.cbSize as usize).to_vec();
+        let _ = GlobalUnlock(memory);
+        Some(out)
+    }
+}
+
+/// `data` that only this Windows account on this PC can read back (`unlock`), or read back.
+pub fn lock_to_account(data: &[u8], unlock: bool) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData};
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        if unlock {
+            CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).ok()?;
+        } else {
+            CryptProtectData(&input, PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).ok()?;
+        }
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        std::ptr::write_bytes(out.pbData, 0, out.cbData as usize);
+        let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));
+        Some(v)
+    }
+}
+
+/// `n` random bytes from Windows.
+pub fn random_bytes(n: usize) -> Option<Vec<u8>> {
+    use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+    let mut v = vec![0u8; n];
+    unsafe { BCryptGenRandom(None, &mut v, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok().then_some(v)
+}
+
+/// Whether Windows is set to show no animations.
+pub fn calm() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut on = BOOL(1);
+    let _ = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    !on.as_bool()
+}
+
+/// Now, in seconds since 1970.
+pub fn now() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
+
+/// A moment by this computer's clock.
+pub fn local(at: f64) -> SYSTEMTIME {
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // Hundreds of nanoseconds since 1601.
+    let n = ((at + 11_644_473_600.0).max(0.0) * 1e7) as u64;
+    let ft = FILETIME { dwLowDateTime: n as u32, dwHighDateTime: (n >> 32) as u32 };
+    let (mut utc, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        let _ = FileTimeToSystemTime(&ft, &mut utc);
+        let _ = SystemTimeToTzSpecificLocalTime(None, &utc, &mut here);
+    }
+    here
+}
+
+/// Whether two moments are on one day here.
+pub fn same_day(a: &SYSTEMTIME, b: &SYSTEMTIME) -> bool { (a.wYear, a.wMonth, a.wDay) == (b.wYear, b.wMonth, b.wDay) }
+
+/// The time, as Windows is set to show it ("14:02", "2:02 PM").
+pub fn time_words(t: &SYSTEMTIME) -> String {
+    use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(t), PCWSTR::null(), Some(&mut buf)) };
+    from_wide(&buf[..(n.max(1) - 1) as usize])
+}
+
+/// The date by a Windows picture ("dddd", "d MMMM"), in Windows' language.
+pub fn date_words(t: &SYSTEMTIME, picture: &str) -> String {
+    use windows::Win32::Globalization::{ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx};
+    let mut buf = [0u16; 96];
+    let p = wide(picture);
+    let n = unsafe { GetDateFormatEx(PCWSTR::null(), ENUM_DATE_FORMATS_FLAGS(0), Some(t), PCWSTR(p.as_ptr()), Some(&mut buf), PCWSTR::null()) };
+    from_wide(&buf[..(n.max(1) - 1) as usize])
+}
+
+/// "14:02", "yesterday, 21:04", "Friday, 09:10", "3 December".
+pub fn when(at: f64) -> String {
+    let (t, today) = (local(at), now());
+    if same_day(&t, &local(today)) {
+        time_words(&t)
+    } else if same_day(&t, &local(today - 86400.0)) {
+        format!("yesterday, {}", time_words(&t))
+    } else if today - at < 6.0 * 86400.0 {
+        format!("{}, {}", date_words(&t, "dddd"), time_words(&t))
+    } else {
+        date_words(&t, "d MMMM")
+    }
+}
+
 /// Decodes encoded image bytes (a PNG favicon) to premultiplied BGRA.
 pub fn decode_bytes_bgra(bytes: &[u8], max: u32) -> Option<(Vec<u8>, u32, u32)> {
     unsafe {
