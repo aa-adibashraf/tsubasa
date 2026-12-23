@@ -285,7 +285,7 @@ fn shadow(st: &State, r: R, rad: f32) {
 pub fn front(st: &mut State) {
     let look = st.look;
     let rad = look.radius;
-    st.modal = st.panel.open && !st.searching() || st.pop.is_some() || st.switcher.is_some() || st.overview || st.sheet.is_some() || st.import.is_some() || st.chat.shown || st.rewind_shown() || st.ui.ask.is_some() || st.boosts.editor.is_some() || st.moving.is_some();
+    st.modal = st.panel.open && !st.searching() || st.pop.is_some() || st.switcher.is_some() || st.overview || st.sheet.is_some() || st.import.is_some() || st.chat.shown || st.rewind_shown() || st.files_shown() || st.ui.ask.is_some() || st.boosts.editor.is_some() || st.moving.is_some();
     let full = R::new(0.0, 0.0, st.w, st.h);
     if st.fullscreen.is_some() {
         st.modal = false;
@@ -426,6 +426,7 @@ pub fn front(st: &mut State) {
     crate::import::draw(st);
     crate::cuttings::draw_landing(st);
     crate::rewind::draw(st);
+    crate::files::draw(st);
     crate::ui::ask_card(st);
     if let Some((text, _)) = st.toast.clone() {
         let w = st.g.text_w(&text, Font::Semi, 13.0) + 32.0;

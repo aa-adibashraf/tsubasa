@@ -542,6 +542,14 @@ fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&Win, &str), log: &dyn 
             let vk = u16::from_str_radix(rest.rsplit('+').next().unwrap_or(""), 16).unwrap_or(0);
             log(format!("  taken: {}", w.test_key(vk, rest.contains("ctrl+"), rest.contains("shift+"), rest.contains("alt+"))));
         }
+        "pick" => {
+            // `pick <extensions,by,commas> [several] [only]`: as a page would ask.
+            let mut words = rest.split(' ');
+            let kinds: Vec<&str> = words.next().unwrap_or("").split(',').filter(|k| !k.is_empty()).collect();
+            let v = serde_json::json!({"id": 9, "extensions": kinds, "all": !rest.contains("only"), "multiple": rest.contains("several"), "title": ""});
+            w.with(|st| st.files_asked(&v));
+        }
+        "files" => log(format!("  {}", w.test_with(|st| st.files_test()).unwrap_or_default())),
         "site" => drop(w.with(|st| st.open_site(front))),
         "downloads" => drop(w.with(|st| st.open_downloads())),
         "extensions" => drop(w.with(|st| st.open_extensions())),

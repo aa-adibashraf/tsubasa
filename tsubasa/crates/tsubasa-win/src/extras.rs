@@ -106,6 +106,7 @@ impl State {
             "site" => {
                 self.ex.site.insert(tab, v);
             }
+            "pick" => self.files_asked(&v),
             "shield" => {
                 self.ex.blocked.insert(tab, v["blocked"].as_u64().unwrap_or(0) as u32);
             }

@@ -77,9 +77,9 @@ fn text(v: &Value) -> &str { v.as_str().unwrap_or("") }
 
 /// The dial: a tick for every time the strip changed. Long breaks are wider, but not as wide as
 /// they were.
-fn dial(times: &[f64]) -> (Vec<f32>, Vec<u8>, Vec<String>) {
+fn dial(times: &[f64], now: f64) -> (Vec<f32>, Vec<u8>, Vec<String>) {
     let (mut places, mut kinds, mut labels) = (vec![], vec![], vec![]);
-    let (now, mut x) = (sys::now(), 0.0f32);
+    let mut x = 0.0f32;
     let mut was: Option<(windows::Win32::Foundation::SYSTEMTIME, f64)> = None;
     for at in times {
         let t = sys::local(*at);
@@ -226,7 +226,7 @@ impl State {
             let Some(r) = st.rewind.as_mut() else { return };
             r.loaded = true;
             r.times = times.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
-            (r.places, r.kinds, r.labels) = dial(&r.times);
+            (r.places, r.kinds, r.labels) = dial(&r.times, sys::now());
             r.at = r.places.last().copied().unwrap_or(0.0);
             r.to = r.at;
             if r.times.is_empty() {
@@ -854,9 +854,11 @@ mod tests {
     #[test]
     fn the_dial_keeps_its_order_and_finds_the_nearest() {
         // Two an hour apart, one the next day.
-        let now = sys::now();
+        // (From midday: just after midnight, an hour ago was yesterday.)
+        let t = sys::local(sys::now());
+        let now = sys::now() + (12.0 - t.wHour as f64) * 3600.0;
         let times = [now - 90000.0, now - 3600.0, now - 60.0, now];
-        let (places, kinds, labels) = dial(&times);
+        let (places, kinds, labels) = dial(&times, now);
         assert_eq!(kinds[0], 2);
         assert!(places.windows(2).all(|w| w[1] > w[0]));
         assert!(places[1] - places[0] <= 8.0 + 84.0 + 26.0);

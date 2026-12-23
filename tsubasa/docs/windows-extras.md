@@ -38,6 +38,7 @@ some of them (`src/bin/test_host`).
 | `close-quiet` | closes a page without keeping it for `undo-close` (an agent's own) | |
 | `bookmark` | `{toggle}` | `{on, toggled}`; `on` null: this page can't have one |
 | `bookmarks`, `remove-bookmark` | `bookmarks {query}`; `remove-bookmark {url}` | `bookmarks` `{query, items: [{title, url, folder}]}` |
+| `pick` | `{ready: true}` once: pages' file questions may come here from now on. Then `{id, files: [path]}`, `{id, system: true}` (Windows' own dialog instead) or `{id}` (cancelled) | pushed `{id, extensions, all, multiple, title}` (`all`: any file will do too), or `{id, close: true}` when the page that asked is gone |
 | `print` | `{}` | |
 | `private-window` | `{}`: a new one (see below) | |
 | `may-sleep` | `{tabs, hidden}`: which of these, out of sight for `hidden` seconds, would lose nothing by sleeping | `{tabs}` |

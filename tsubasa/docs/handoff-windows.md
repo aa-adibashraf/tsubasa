@@ -344,10 +344,15 @@ Languages without a model of their own for the two go through English. A sentenc
 translated in pieces, like the Mac's, so it can read a little oddly. `TSUBASA_TEST_LANGUAGE=de-DE`
 translates into another language than Windows's; `translate` and `note` in a test script drive it.
 
-Not yet: Tsubasa's own file picker. The core offers its command only where a host has it
-(`tsubasa_core_without`).
+Files for a page (`files.rs`, `file_picker_win.cc`): the Mac's picker in place of Windows' dialog, which
+Ctrl+Enter still opens (and which saves, folders and windows that aren't Tsubasa's keep). It reads the disk
+on threads of its own. There's no Spotlight: searching walks the person's folders (Downloads, Desktop and
+Documents first) for up to eight seconds; "Recently used" is Windows' own list. What the page asks for
+is a button that shows every file instead. Tests: `pick` and `files` in a script, with
+`TSUBASA_FILES_DIR` standing in for the person's folders.
 
-Left out: Apple Passwords, Touch ID passkeys, Sign in with Apple, Apple Intelligence titles, Sparkle.
+Nothing of the Mac's is waiting now, apart from what's left out:
+Apple Passwords, Touch ID passkeys, Sign in with Apple, Apple Intelligence titles, Sparkle.
 Still different: there's no update check.
 
 ### Installing it

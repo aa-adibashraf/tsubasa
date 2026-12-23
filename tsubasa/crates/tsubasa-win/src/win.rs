@@ -533,6 +533,8 @@ pub struct State {
     /// What was read, kept (memory.rs), and going back through it (rewind.rs).
     pub mem: crate::memory::Keeper,
     pub rewind: Option<Box<crate::rewind::Rewind>>,
+    /// A page asked for files (files.rs).
+    pub files: Option<Box<crate::files::Files>>,
     /// Values on their way to where they're drawn (`ease`), by key.
     pub eases: HashMap<u64, f32>,
     /// Since when the pointer is over the same thing (tooltips).
@@ -780,6 +782,7 @@ impl Win {
                 cut: Default::default(),
                 mem: Default::default(),
                 rewind: None,
+                files: None,
                 eases: HashMap::new(),
                 devtools: HashMap::new(),
                 dev_width: -1.0,
@@ -1356,6 +1359,7 @@ impl State {
         self.ask_host("engines", 0, serde_json::json!({}));
         self.ask_host("shield-off", 0, serde_json::json!({"sites": self.core.shield_off_sites(), "on": self.core.settings().0.shield != 0}));
         self.links_said();
+        self.files_ready();
         self.everyday_ready();
         self.folder_ready();
     }
@@ -2828,6 +2832,9 @@ impl State {
         if self.ui_wheel(x, y, dy) || self.sheet.is_some() || self.ui.ask.is_some() {
             return;
         }
+        if self.files_shown() {
+            return;
+        }
         if self.rewind_shown() {
             return self.rewind_wheel(dy, dx);
         }
@@ -2880,6 +2887,9 @@ impl State {
                 _ => {}
             }
             return true;
+        }
+        if self.files_shown() {
+            return self.files_key(v, ctrl, shift, alt);
         }
         if self.rewind_shown() {
             return self.rewind_key(v, ctrl, shift, alt);
@@ -3171,7 +3181,9 @@ impl State {
                 return;
             }
         }
-        if self.rewind_shown() && self.ui.ask.is_none() && self.ui.field.is_none() {
+        if self.files_shown() && self.ui.ask.is_none() {
+            self.files_type(s);
+        } else if self.rewind_shown() && self.ui.ask.is_none() && self.ui.field.is_none() {
             self.rewind_type(s);
         } else if self.chat.shown && self.ui.ask.is_none() {
             self.chat_char(s);

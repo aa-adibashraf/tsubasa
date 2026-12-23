@@ -2,7 +2,7 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
 ===================================================================
 --- src.orig/chrome/browser/tsubasa/BUILD.gn
 +++ src/chrome/browser/tsubasa/BUILD.gn
-@@ -4,8 +4,83 @@
+@@ -4,8 +4,87 @@
  # Tsubasa's own browser-process code: Tsubasa's window over a Chrome browser window
  # (Phase 1), and Phase 0's window-less pages and surface exporter. Tsubasa's UI
  # itself is libtsubasa_mac.dylib (tsubasa/host/), loaded at run time (--tsubasa-ui).
@@ -23,6 +23,8 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
 +      "extension_window_hook.h",
 +      "extras_win.cc",
 +      "extras_win.h",
++      "file_picker_win.cc",
++      "file_picker_win.h",
 +      "importer.h",
 +      "importer_win.cc",
 +      "media_win.cc",
@@ -73,9 +75,11 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
 +      "//sql",
 +      "//third_party/blink/public/common:headers",
 +      "//third_party/metrics_proto",
++      "//ui/aura",
 +      "//ui/base",
 +      "//ui/gfx",
 +      "//ui/gfx/codec",
++      "//ui/shell_dialogs",
 +      "//ui/views",
 +      "//ui/views/controls/webview",
 +      "//url",
@@ -87,7 +91,7 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
  source_set("tsubasa") {
    sources = [
      "agent_input.h",
-@@ -81,3 +156,4 @@
+@@ -81,3 +160,4 @@
      "QuartzCore.framework",
    ]
  }
@@ -125,7 +129,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/page_host_win.cc
-@@ -0,0 +1,2338 @@
+@@ -0,0 +1,2352 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +//
@@ -201,6 +205,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "chrome/browser/tsubasa/devtools_hook.h"
 +#include "chrome/browser/tsubasa/extension_window_hook.h"
 +#include "chrome/browser/tsubasa/extras_win.h"
++#include "chrome/browser/tsubasa/file_picker_win.h"
 +#include "chrome/browser/tsubasa/navigate_hook.h"
 +#include "chrome/browser/ui/navigator/browser_navigator_params.h"
 +#include "chrome/browser/tsubasa/permission_hook.h"
@@ -959,6 +964,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  Host(Profile* profile, const Api& api, Host* main = nullptr) : profile_(profile), api_(api), main_(main) {}
 +  ~Host() override {
 +    if (win_) {
++      FilePickerGone(api_.hwnd(win_));
 +      api_.win_free(std::exchange(win_, nullptr));
 +    }
 +  }
@@ -1301,6 +1307,18 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +      const bool back = UndoClose(url ? *url : std::string(), static_cast<uint64_t>(q.FindDouble("partition").value_or(0)),
 +                                  q.FindBool("front").value_or(true));
 +      answer(base::DictValue().Set("back", back));
++    } else if (what == "pick") {
++      if (q.FindBool("ready").value_or(false)) {
++        FilePickerReady(api_.hwnd(win_), base::BindRepeating(
++                                             [](Host* host, base::DictValue question) {
++                                               if (host->extras_) {
++                                                 host->extras_->Answer("pick", 0, base::Value(std::move(question)));
++                                               }
++                                             },
++                                             base::Unretained(this)));
++      } else {
++        FilePickerAnswered(q);
++      }
 +    } else if (what == "close-quiet") {
 +      Close(tab, /*undo=*/false);
 +    } else if (what == "bookmark") {
@@ -2399,7 +2417,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +              ++i;
 +            }
 +            self->owner_->api().set_history(self->owner_->win(), text.c_str(), items.data(), static_cast<uint32_t>(items.size()),
-+                                      append, !results.reached_beginning());
++                                      append, results.has_more_results());
 +          },
 +          weak_factory_.GetWeakPtr(), text, before > 0),
 +      &tracker_);
@@ -2651,7 +2669,7 @@ Index: src/chrome/browser/ui/tabs/BUILD.gn
 ===================================================================
 --- src.orig/chrome/browser/ui/tabs/BUILD.gn
 +++ src/chrome/browser/ui/tabs/BUILD.gn
-@@ -744,7 +744,7 @@ if (!is_android) {
+@@ -755,7 +755,7 @@
        "//ui/webui",
      ]
  
@@ -2664,7 +2682,7 @@ Index: src/chrome/browser/chrome_browser_main.cc
 ===================================================================
 --- src.orig/chrome/browser/chrome_browser_main.cc
 +++ src/chrome/browser/chrome_browser_main.cc
-@@ -361,6 +361,8 @@
+@@ -363,6 +363,8 @@
  
  #if BUILDFLAG(IS_MAC)
  #include "chrome/browser/tsubasa/page_host.h"
@@ -2673,7 +2691,7 @@ Index: src/chrome/browser/chrome_browser_main.cc
  #endif
  
  namespace {
-@@ -1628,6 +1630,13 @@
+@@ -1651,6 +1653,13 @@
  #endif
  
  #if BUILDFLAG(IS_WIN)
@@ -2738,7 +2756,7 @@ Index: src/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_
 ===================================================================
 --- src.orig/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
 +++ src/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
-@@ -848,7 +848,7 @@
+@@ -876,7 +876,7 @@
  
  void BrowserWebContentsDelegate::UpdateTargetURL(content::WebContents* source,
                                                   const GURL& url) {
@@ -2763,7 +2781,7 @@ Index: src/ui/views/controls/webview/webview.cc
  }
  
  namespace {
-@@ -579,6 +584,14 @@
+@@ -582,6 +587,14 @@
  
  void WebView::OnWebContentsFocused(
      content::RenderWidgetHost* render_widget_host) {
@@ -2775,14 +2793,14 @@ Index: src/ui/views/controls/webview/webview.cc
 +    return;
 +  }
 +#endif
-   RequestFocusWithReason(FocusManager::FocusChangeReason::kFocusNativeView);
-   web_contents_focused_callbacks_.Notify(this);
- }
+ #if BUILDFLAG(IS_MAC)
+   // Tsubasa: the page has been moved into another window (its mini window) and took the keyboard
+   // there. Focusing this view would make its own window (the browser's) key and take it back.
 Index: src/chrome/browser/ui/views/frame/contents_web_view.cc
 ===================================================================
 --- src.orig/chrome/browser/ui/views/frame/contents_web_view.cc
 +++ src/chrome/browser/ui/views/frame/contents_web_view.cc
-@@ -32,6 +32,11 @@
+@@ -33,6 +33,11 @@
  #include "chrome/browser/actor/actor_util.h"  // nogncheck
  #endif
  
@@ -2794,7 +2812,7 @@ Index: src/chrome/browser/ui/views/frame/contents_web_view.cc
  DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(ContentsWebView,
                                        kContentsWebViewElementId);
  
-@@ -247,6 +252,11 @@
+@@ -254,6 +259,11 @@
    if (!web_contents()) {
      return;
    }
@@ -2810,7 +2828,7 @@ Index: src/chrome/browser/chrome_content_browser_client.cc
 ===================================================================
 --- src.orig/chrome/browser/chrome_content_browser_client.cc
 +++ src/chrome/browser/chrome_content_browser_client.cc
-@@ -204,9 +204,11 @@
+@@ -208,9 +208,11 @@
  #include "chrome/browser/task_manager/task_manager_interface.h"
  #include "chrome/browser/tracing/chrome_tracing_delegate.h"
  #include "chrome/browser/translate/translate_service.h"
@@ -2823,7 +2841,7 @@ Index: src/chrome/browser/chrome_content_browser_client.cc
  #endif
  #include "chrome/browser/ui/blocked_content/blocked_window_params.h"
  #include "chrome/browser/ui/blocked_content/chrome_popup_navigation_delegate.h"
-@@ -5789,8 +5791,10 @@
+@@ -5819,8 +5821,10 @@
  
  void ChromeContentBrowserClient::CreateThrottlesForNavigation(
      content::NavigationThrottleRegistry& registry) {
@@ -2835,7 +2853,7 @@ Index: src/chrome/browser/chrome_content_browser_client.cc
    tsubasa::MaybeAddAppleSignInThrottle(registry);
  #endif
    CreateAndAddChromeThrottlesForNavigation(registry);
-@@ -6939,7 +6943,7 @@
+@@ -7004,7 +7008,7 @@
      network::mojom::URLLoaderFactoryOverridePtr* factory_override,
      scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
      bool is_for_network_service) {
@@ -2856,7 +2874,7 @@ Index: src/chrome/browser/ui/startup/startup_browser_creator.cc
  #include "chrome/browser/ui/startup/startup_tab_provider.h"
  #include "chrome/browser/ui/startup/startup_types.h"
  #include "chrome/browser/ui/startup/web_app_startup_utils.h"
-@@ -1615,6 +1616,21 @@
+@@ -1631,6 +1632,21 @@
      return;
    }
  
@@ -3046,7 +3064,7 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +    "script,site,zoom,permission,media,downloads,download,extensions,extension,engines,engine,developer,"
 +    "import-sources,import,icon,snapshot,shield,shield-off,hover,duplicate,pip,page-script,protocol,agent-tab,"
 +    "links,open-app,undo-close,close-quiet,bookmark,bookmarks,remove-bookmark,print,private-window,may-sleep,"
-+    "preload,side,piece,translator";
++    "preload,side,piece,translator,pick";
 +
 +// --- An agent's DevTools protocol session on a tab ---
 +
@@ -5273,7 +5291,7 @@ Index: src/chrome/browser/ui/views/frame/browser_view.cc
  #include "chrome/browser/tsubasa/window_hook.h"
  #include "chrome/browser/ui/accelerator_table.h"
  #include "chrome/browser/ui/actions/chrome_action_id.h"
-@@ -1644,6 +1645,12 @@
+@@ -1660,6 +1661,12 @@
  // BrowserView, BrowserWindow implementation:
  
  void BrowserView::Show() {
@@ -5286,7 +5304,7 @@ Index: src/chrome/browser/ui/views/frame/browser_view.cc
    // Attempts to show closed windows should no-op.
    if (browser_widget_->IsClosed()) {
      return;
-@@ -1709,6 +1716,12 @@
+@@ -1725,6 +1732,12 @@
  }
  
  void BrowserView::ShowInactive() {
@@ -5299,7 +5317,7 @@ Index: src/chrome/browser/ui/views/frame/browser_view.cc
    if (!browser_widget_->IsVisible()) {
      browser_widget_->ShowInactive();
    }
-@@ -1747,6 +1760,12 @@
+@@ -1768,6 +1781,12 @@
  }
  
  void BrowserView::Activate() {
@@ -5312,7 +5330,7 @@ Index: src/chrome/browser/ui/views/frame/browser_view.cc
    if (browser_widget_->IsClosed()) {
      // Since the activation is asynchronous, it's possible that the browser has
      // been closed before the activation is ready, in this case, we don't have
-@@ -3487,11 +3506,25 @@
+@@ -3543,11 +3562,25 @@
  }
  
  WebContentsModalDialogHost* BrowserView::GetWebContentsModalDialogHost() {
@@ -6001,3 +6019,265 @@ Index: src/chrome/browser/extensions/component_extensions_allowlist/allowlist.cc
  #if BUILDFLAG(IS_CHROMEOS)
        extension_misc::kAssessmentAssistantExtensionId,
        extension_misc::kAccessibilityCommonExtensionId,
+Index: src/chrome/browser/tsubasa/file_picker_win.cc
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/file_picker_win.cc
+@@ -0,0 +1,222 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#include "chrome/browser/tsubasa/file_picker_win.h"
++
++#include <map>
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/utf_string_conversions.h"
++#include "ui/aura/window.h"
++#include "ui/aura/window_tree_host.h"
++#include "ui/shell_dialogs/select_file_dialog.h"
++#include "ui/shell_dialogs/select_file_dialog_factory.h"
++#include "ui/shell_dialogs/select_file_policy.h"
++#include "ui/shell_dialogs/selected_file_info.h"
++
++namespace tsubasa {
++namespace {
++
++class Dialog;
++
++using Show = base::RepeatingCallback<void(base::DictValue)>;
++
++std::map<HWND, Show>& Windows() {
++  static base::NoDestructor<std::map<HWND, Show>> windows;
++  return *windows;
++}
++
++// The questions out, by id.
++std::map<int, scoped_refptr<Dialog>>& Asked() {
++  static base::NoDestructor<std::map<int, scoped_refptr<Dialog>>> asked;
++  return *asked;
++}
++
++std::unique_ptr<ui::SelectFileDialogFactory> MakeFactory();
++
++// Tsubasa's window a page's own window is in; null: none that can show the picker.
++HWND WindowOf(gfx::NativeWindow owning) {
++  if (!owning || !owning->GetHost()) {
++    return nullptr;
++  }
++  const HWND top = ::GetAncestor(owning->GetHost()->GetAcceleratedWidget(), GA_ROOT);
++  return Windows().contains(top) ? top : nullptr;
++}
++
++class Dialog : public ui::SelectFileDialog {
++ public:
++  Dialog(Listener* listener, std::unique_ptr<ui::SelectFilePolicy> policy)
++      : ui::SelectFileDialog(listener, std::move(policy)) {}
++
++  bool IsRunning(gfx::NativeWindow owning_window) const override {
++    return (id_ && owning_window == owner_) || (system_ && system_->IsRunning(owning_window));
++  }
++
++  void ListenerDestroyed() override {
++    listener_ = nullptr;
++    if (system_) {
++      system_->ListenerDestroyed();
++    }
++    if (id_) {
++      // The page went away: its picker goes too.
++      auto show = Windows().find(window_);
++      if (show != Windows().end()) {
++        show->second.Run(base::DictValue().Set("id", id_).Set("close", true));
++      }
++      Asked().erase(std::exchange(id_, 0));  // may destroy this
++    }
++  }
++
++  HWND window() const { return window_; }
++
++  void Answered(const base::DictValue& answer) {
++    id_ = 0;
++    if (answer.FindBool("system").value_or(false)) {
++      System();
++      return;
++    }
++    if (!listener_) {
++      return;
++    }
++    std::vector<ui::SelectedFileInfo> files;
++    if (const base::ListValue* list = answer.FindList("files")) {
++      for (const base::Value& f : *list) {
++        if (f.is_string()) {
++          files.emplace_back(base::FilePath::FromUTF8Unsafe(f.GetString()));
++        }
++      }
++    }
++    if (files.empty()) {
++      listener_->FileSelectionCanceled();
++    } else if (type_ == SELECT_OPEN_MULTI_FILE) {
++      listener_->MultiFilesSelected(files);
++    } else {
++      listener_->FileSelected(files[0], file_type_index_);
++    }
++  }
++
++ protected:
++  ~Dialog() override = default;
++
++  void SelectFileImpl(Type type,
++                      const std::u16string& title,
++                      const base::FilePath& default_path,
++                      const FileTypeInfo* file_types,
++                      int file_type_index,
++                      const base::FilePath::StringType& default_extension,
++                      gfx::NativeWindow owning_window,
++                      const GURL* caller) override {
++    type_ = type;
++    title_ = title;
++    default_path_ = default_path;
++    has_types_ = file_types != nullptr;
++    if (file_types) {
++      file_types_ = *file_types;
++    }
++    file_type_index_ = file_type_index;
++    default_extension_ = default_extension;
++    owner_ = owning_window;
++    const bool open = type == SELECT_OPEN_FILE || type == SELECT_OPEN_MULTI_FILE;
++    window_ = open ? WindowOf(owning_window) : nullptr;
++    if (!window_) {
++      System();
++      return;
++    }
++    base::ListValue extensions;
++    for (const auto& group : file_types_.extensions) {
++      for (const auto& e : group) {
++        extensions.Append(base::WideToUTF8(e));
++      }
++    }
++    static int next = 0;
++    id_ = ++next;
++    Asked()[id_] = this;
++    Windows()[window_].Run(base::DictValue()
++                               .Set("id", id_)
++                               .Set("extensions", std::move(extensions))
++                               .Set("all", file_types_.include_all_files)
++                               .Set("multiple", type == SELECT_OPEN_MULTI_FILE)
++                               .Set("title", title));
++  }
++
++ private:
++  bool HasMultipleFileTypeChoicesImpl() override { return file_types_.extensions.size() > 1; }
++
++  // Windows' own dialog, which answers the listener itself.
++  void System() {
++    if (!listener_) {
++      return;
++    }
++    // Made with Tsubasa's factory out of the way for a moment.
++    ui::SelectFileDialog::SetFactory(nullptr);
++    system_ = ui::SelectFileDialog::Create(listener_, nullptr);
++    ui::SelectFileDialog::SetFactory(MakeFactory());
++    system_->SelectFile(type_, title_, default_path_, has_types_ ? &file_types_ : nullptr, file_type_index_,
++                        default_extension_, owner_);
++  }
++
++  Type type_ = SELECT_NONE;
++  std::u16string title_;
++  base::FilePath default_path_;
++  FileTypeInfo file_types_;
++  bool has_types_ = false;
++  int file_type_index_ = 0;
++  base::FilePath::StringType default_extension_;
++  // (Only used while the page that asked is there: the listener is told first when it goes.)
++  gfx::NativeWindow owner_ = nullptr;
++  HWND window_ = nullptr;
++  int id_ = 0;
++  scoped_refptr<ui::SelectFileDialog> system_;
++};
++
++class Factory : public ui::SelectFileDialogFactory {
++ public:
++  ui::SelectFileDialog* Create(ui::SelectFileDialog::Listener* listener,
++                               std::unique_ptr<ui::SelectFilePolicy> policy) override {
++    return new Dialog(listener, std::move(policy));
++  }
++};
++
++std::unique_ptr<ui::SelectFileDialogFactory> MakeFactory() {
++  return std::make_unique<Factory>();
++}
++
++}  // namespace
++
++void FilePickerReady(HWND window, Show show) {
++  if (Windows().empty()) {
++    ui::SelectFileDialog::SetFactory(MakeFactory());
++  }
++  Windows()[window] = std::move(show);
++}
++
++void FilePickerAnswered(const base::DictValue& answer) {
++  auto it = Asked().find(answer.FindInt("id").value_or(0));
++  if (it == Asked().end()) {
++    return;
++  }
++  scoped_refptr<Dialog> dialog = std::move(it->second);
++  Asked().erase(it);
++  dialog->Answered(answer);
++}
++
++void FilePickerGone(HWND window) {
++  Windows().erase(window);
++  std::vector<int> left;
++  for (const auto& [id, dialog] : Asked()) {
++    if (dialog->window() == window) {
++      left.push_back(id);
++    }
++  }
++  for (int id : left) {
++    FilePickerAnswered(base::DictValue().Set("id", id));
++  }
++}
++
++}  // namespace tsubasa
+Index: src/chrome/browser/tsubasa/file_picker_win.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/file_picker_win.h
+@@ -0,0 +1,30 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++//
++// A page asks for files to open (an <input type=file>, a drop zone's "Browse"): Tsubasa's own picker
++// in the window the page is in. Windows' dialog when Tsubasa is asked for it (Ctrl+Enter), for
++// folders, for saves, and for anything outside Tsubasa's windows.
++
++#ifndef CHROME_BROWSER_TSUBASA_FILE_PICKER_WIN_H_
++#define CHROME_BROWSER_TSUBASA_FILE_PICKER_WIN_H_
++
++#include <windows.h>
++
++#include "base/functional/callback.h"
++#include "base/values.h"
++
++namespace tsubasa {
++
++// One of Tsubasa's windows can show the picker from now on; `show` tells its interface
++// {id, extensions, all, multiple, title}, or {id, close: true} when the page that asked is gone.
++void FilePickerReady(HWND window, base::RepeatingCallback<void(base::DictValue)> show);
++
++// The person's answer: {id, files: [path]}, {id, system: true}, or {id} (cancelled).
++void FilePickerAnswered(const base::DictValue& answer);
++
++// The window is closing: what waits for it is cancelled.
++void FilePickerGone(HWND window);
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_FILE_PICKER_WIN_H_

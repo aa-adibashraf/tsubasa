@@ -39,6 +39,7 @@ pub mod pipe;
 pub mod prefs;
 pub mod probe;
 pub mod reader;
+pub mod files;
 pub mod rewind;
 pub mod settings;
 pub mod setup;
