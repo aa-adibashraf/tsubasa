@@ -49,6 +49,29 @@ fn apply(offset: usize, texts: &Value) -> Option<String> {
     Some(js.replace("%lu", &offset.to_string()).replace("%@", &texts.to_string()))
 }
 
+/// The Mac's script that gathers a page's text, and then an order to it: what's on the screen, what
+/// comes after, what came before, and last what isn't shown (menus). The Mac translates a page at
+/// once; here a long one takes a while, and it's read from where it's open.
+fn collect() -> Option<String> {
+    Some(format!(
+        "(() => {{ const got = {}; const s = window.__tsubasaT, r = document.createRange();
+  const rank = s.nodes.map(n => {{
+    if (!n.parentElement.checkVisibility({{ visibilityProperty: true, opacityProperty: true }})) return 3;
+    r.selectNodeContents(n);
+    const b = r.getBoundingClientRect();
+    if (b.width < 2 || b.height < 2) return 3;
+    return b.bottom < 0 ? 2 : b.top > innerHeight || b.right < 0 || b.left > innerWidth ? 1 : 0;
+  }});
+  const order = rank.map((_, i) => i).sort((a, b) => rank[a] - rank[b] || a - b);
+  s.nodes = order.map(i => s.nodes[i]);
+  s.originals = order.map(i => s.originals[i]);
+  got.texts = order.map(i => got.texts[i]);
+  got.sample = got.texts.join(' ').slice(0, 3000);
+  return got; }})()",
+        crate::reader::script_in(MAC, "kCollect")?.trim_end().trim_end_matches(';')
+    ))
+}
+
 struct Work {
     tab: u64,
     /// Which go at this page this is: another one, or the page going elsewhere, ends it.
@@ -81,12 +104,13 @@ impl State {
             }
             return;
         }
-        let (Some(collect), true) = (crate::reader::script_in(MAC, "kCollect"), is_web(&self.url_of(tab))) else {
+        let (Some(collect), true) = (collect(), is_web(&self.url_of(tab))) else {
             return self.note(tab, GLYPH, "Nothing on this page to translate");
         };
         let turn = self.ev.turns;
         self.ev.translated.insert(tab, turn);
-        self.script(tab, collect, move |st, page| {
+        self.note_long(tab, GLYPH, "Translating\u{2026}");
+        self.script(tab, &collect, move |st, page| {
             let Some(texts) = page["texts"].as_array().filter(|t| !t.is_empty()).cloned() else {
                 return st.not_translated(tab, turn, GLYPH, "Nothing on this page to translate");
             };
@@ -97,7 +121,9 @@ impl State {
                     return true;
                 }
                 let from = v["from"].as_str().unwrap_or_default().to_string();
-                if v["error"].is_string() || v.is_null() {
+                if v["error"].is_string() {
+                    st.not_translated(tab, turn, WRONG, "Couldn\u{2019}t get the list of languages");
+                } else if v.is_null() {
                     st.not_translated(tab, turn, WRONG, "Couldn\u{2019}t reach the translator");
                 } else if from.is_empty() {
                     st.not_translated(tab, turn, WRONG, "Couldn\u{2019}t tell what language this page is in");
@@ -164,6 +190,9 @@ impl State {
         let (tab, turn) = (work.tab, work.turn);
         if at >= work.texts.len() {
             return self.note(tab, GLYPH, &format!("Translated from {}", name_of(&work.from)));
+        }
+        if at > 0 {
+            self.note_long(tab, GLYPH, &format!("Translating from {}: {}%", name_of(&work.from), at * 100 / work.texts.len()));
         }
         let end = (at + LOT).min(work.texts.len());
         let ask = json!({"do": "translate", "from": work.from, "to": work.to, "texts": work.texts[at..end]});
@@ -245,6 +274,7 @@ mod tests {
     #[test]
     fn the_macs_scripts_are_there() {
         assert!(crate::reader::script_in(MAC, "kCollect").is_some_and(|s| s.contains("createTreeWalker")));
+        assert!(collect().is_some_and(|s| s.contains("createTreeWalker") && !s.contains("; ;") && !s.contains(";;")));
         assert!(crate::reader::script_in(MAC, "kRestore").is_some_and(|s| s.contains("originals")));
         let js = apply(250, &json!(["a \"b\""])).unwrap();
         assert!(js.ends_with(r#"(250, ["a \"b\""])"#), "{js}");

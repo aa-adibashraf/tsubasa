@@ -47,6 +47,14 @@ Defuddle (tsubasa/host/reader)
   Copyright (c) 2025 Steph Ango (@kepano). MIT License (its text is beside it). Finds a page's
   article for Reader.
 
+Bergamot Translator (chromium/extensions/translate, Windows)
+  https://github.com/mozilla/translations
+  Copyright (c) the Bergamot project's and Mozilla's contributors. Mozilla Public License 2.0 (its
+  text is beside it). bergamot-translator.js and .wasm are Firefox's own files (release v0.6.0),
+  unchanged. The language models are Mozilla's too, under the same license; they aren't in this
+  repository or the app, which fetches one from Mozilla's store when a page needs it. "Firefox" and
+  "Mozilla" are Mozilla's marks; Tsubasa is not affiliated with or endorsed by Mozilla.
+
 Sparkle (bundled in the app when present; not in this repository)
   https://sparkle-project.org
   Copyright (c) Andy Matuschak and the Sparkle Project contributors. MIT License.

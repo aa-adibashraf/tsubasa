@@ -334,7 +334,17 @@ Cuttings (`cuttings.rs`): the board, the Mac's `cuttings.js` and its `cuttings.j
 the screen's edge, never focused and in neither the taskbar nor Alt+Tab. Agents have `cut`, `cuttings`
 and `uncut`.
 
-Not yet: page translation, Tsubasa's own file picker. The core offers their commands only where a host has them
+Page translation (`translate.rs`, `translate_win.cc`, `chromium/extensions/translate`): the Mac's scripts
+gather the page's text and put the translation in; what's on the screen goes first, because a long
+page takes a while (the Mac's is Apple's translator; here it's Firefox's engine on the processor). It
+runs in a built-in extension's page out of sight, gone four minutes after its last use. Models come from
+Mozilla's public store, about 25 MB a language (50 for Japanese and Chinese), and are kept: only which
+language is fetched can be seen there. (The list Firefox itself uses refuses Chromium's user agent.)
+Languages without a model of their own for the two go through English. A sentence with links in it is
+translated in pieces, like the Mac's, so it can read a little oddly. `TSUBASA_TEST_LANGUAGE=de-DE`
+translates into another language than Windows's; `translate` and `note` in a test script drive it.
+
+Not yet: Tsubasa's own file picker. The core offers its command only where a host has it
 (`tsubasa_core_without`).
 
 Left out: Apple Passwords, Touch ID passkeys, Sign in with Apple, Apple Intelligence titles, Sparkle.

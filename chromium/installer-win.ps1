@@ -26,7 +26,7 @@ foreach ($f in "tsubasa_win.dll", "tsubasa.exe") {
   if (-not (Test-Path $from)) { Fail "$from isn't there (tsubasa\scripts\win.ps1 build -Release)" }
   if ((Resolve-Path $Bin).Path -ne (Resolve-Path $build).Path) { Copy-Item $from $build -Force }
 }
-foreach ($e in "webstore", "pip") {
+foreach ($e in "webstore", "pip", "translate") {
   $to = Join-Path $build "tsubasa-extensions\$e"
   New-Item -ItemType Directory -Force $to | Out-Null
   Copy-Item (Join-Path $repo "chromium\extensions\$e\*") $to -Force

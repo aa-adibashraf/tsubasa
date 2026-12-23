@@ -5988,3 +5988,16 @@ Index: src/chrome/browser/tsubasa/translate_win.h
 +}  // namespace tsubasa
 +
 +#endif  // CHROME_BROWSER_TSUBASA_TRANSLATE_WIN_H_
+Index: src/chrome/browser/extensions/component_extensions_allowlist/allowlist.cc
+===================================================================
+--- src.orig/chrome/browser/extensions/component_extensions_allowlist/allowlist.cc
++++ src/chrome/browser/extensions/component_extensions_allowlist/allowlist.cc
+@@ -53,6 +53,8 @@
+       "lobboobffhfppmpkidjijgibgljapale",
+       // Tsubasa's picture in picture button (chromium/extensions/pip).
+       "ifooaionbnikpdlandhidjnaldbhonmp",
++      // Its page translator on Windows (chromium/extensions/translate).
++      "mfobjkflnhbkdhbbilhfcoeaffmimfjg",
+ #if BUILDFLAG(IS_CHROMEOS)
+       extension_misc::kAssessmentAssistantExtensionId,
+       extension_misc::kAccessibilityCommonExtensionId,

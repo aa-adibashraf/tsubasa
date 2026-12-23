@@ -66,8 +66,14 @@ these in place):
    loads them as component extensions from the app's `Contents/Resources/tsubasa-extensions/`, or,
    for a dev build, from `$TSUBASA_EXTENSIONS_DIR` (`ug run` sets it to
    `$TSUBASA_WORK/chromium/tsubasa-extensions`). On Windows, `builtin_extensions_win.cc` loads
-   `webstore` and `pip` from `tsubasa-extensions` beside `chrome.dll` (no uBlock: the shield does that):
+   `webstore`, `pip` and `translate` from `tsubasa-extensions` beside `chrome.dll` (no uBlock: the
+   shield does that):
    - `webstore/` and `pip/`: this repo's `chromium/extensions/`. Link them into the folder.
+   - `translate/` (Windows only; the Mac has Apple's translator): the same, page translation on
+     this computer. Its engine is Firefox's (`bergamot-translator.js` from
+     `toolkit/components/translations` in Firefox's source, the `.wasm` from Mozilla's
+     `translations-wasm-v2` list or its predecessor; take both of the same release when updating).
+     An extension built in needs its id in `component_extensions_allowlist/allowlist.cc`.
    - `ublock/`: uBlock Origin (GPL-3.0), a release of imputnet's fork, with the filter lists'
      update addresses pointing at uBlock's own sources. Keep the manifest's `key` when updating it,
      so the id stays the same. It's optional: without it, the app ships without an ad blocker.
