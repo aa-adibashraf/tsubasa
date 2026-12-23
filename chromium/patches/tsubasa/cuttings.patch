@@ -1,0 +1,305 @@
+Index: src/chrome/browser/tsubasa/BUILD.gn
+===================================================================
+--- src.orig/chrome/browser/tsubasa/BUILD.gn
++++ src/chrome/browser/tsubasa/BUILD.gn
+@@ -16,6 +16,8 @@ source_set("tsubasa") {
+     "apple_signin.mm",
+     "builtin_extensions.h",
+     "builtin_extensions.mm",
++    "cuttings.h",
++    "cuttings.mm",
+     "extension_popup.h",
+     "extension_popup.mm",
+     "importer.h",
+Index: src/chrome/browser/tsubasa/cuttings.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/cuttings.h
+@@ -0,0 +1,36 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++//
++// Cuttings: a piece of a page, kept on a space's board (tsubasa/host/tsubasa_cuttings.mm). To see it
++// afresh, its page is loaded out of sight, the piece found in it and pictured, and the page let go.
++
++#ifndef CHROME_BROWSER_TSUBASA_CUTTINGS_H_
++#define CHROME_BROWSER_TSUBASA_CUTTINGS_H_
++
++#include <memory>
++#include <string>
++
++#include "base/functional/callback.h"
++#include "base/values.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/gfx/geometry/size.h"
++#include "url/gurl.h"
++
++namespace content {
++class WebContents;
++}
++
++namespace tsubasa {
++
++// `error` is "" with a picture, "load" when the page couldn't be had, "lost" when the piece isn't in
++// it. `found` is what `find` answered last.
++using PieceCallback = base::OnceCallback<void(std::string error, base::DictValue found, const SkBitmap& picture)>;
++
++// Loads `url` in `contents` (new, in the storage it should have) as wide as `size`, and asks it with
++// `find`, a script that answers {x, y, w, h} in the page's points once the piece is there (null
++// until then). It has no sound, and can open, download and ask nothing.
++void TakePiece(std::unique_ptr<content::WebContents> contents, const GURL& url, const gfx::Size& size, const std::string& find, PieceCallback done);
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_CUTTINGS_H_
+Index: src/chrome/browser/tsubasa/cuttings.mm
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/cuttings.mm
+@@ -0,0 +1,174 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#include "chrome/browser/tsubasa/cuttings.h"
++
++#include <algorithm>
++#include <cmath>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/bind_post_task.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/extensions/chrome_extension_web_contents_observer.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "components/viz/common/frame_sinks/copy_output_result.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_delegate.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "ui/gfx/geometry/rect.h"
++
++namespace tsubasa {
++
++namespace {
++
++constexpr base::TimeDelta kAskEvery = base::Milliseconds(600);
++constexpr base::TimeDelta kAtMost = base::Seconds(30);
++// After the page has loaded, how long a piece may take to show in it.
++constexpr base::TimeDelta kLoadedAtMost = base::Seconds(9);
++constexpr int kTallest = 2600;
++
++class Piece : public content::WebContentsDelegate, public content::WebContentsObserver {
++ public:
++  Piece(std::unique_ptr<content::WebContents> contents, const gfx::Size& size, std::string find, PieceCallback done)
++      : content::WebContentsObserver(contents.get()), contents_(std::move(contents)), size_(size), find_(std::move(find)), done_(std::move(done)) {
++    contents_->SetDelegate(this);
++    contents_->SetAudioMuted(true);
++    // Content scripts (an ad blocker's) can talk to their extension from it, as from any page.
++    extensions::ChromeExtensionWebContentsObserver::CreateForWebContents(contents_.get());
++  }
++
++  void Start(const GURL& url) {
++    contents_->GetController().LoadURL(url, content::Referrer(), ui::PAGE_TRANSITION_AUTO_TOPLEVEL, std::string());
++    Resize(size_);
++    // Drawn as if it were seen.
++    seen_ = contents_->IncrementCapturerCount(size_, /*stay_hidden=*/false, /*stay_awake=*/false, /*is_activity=*/false);
++    limit_.Start(FROM_HERE, kAtMost, base::BindOnce(&Piece::Finish, base::Unretained(this), asked_ ? "lost" : "load", SkBitmap()));
++    ask_.Start(FROM_HERE, kAskEvery, base::BindRepeating(&Piece::Ask, base::Unretained(this)));
++  }
++
++ private:
++  // content::WebContentsObserver:
++  void RenderFrameHostChanged(content::RenderFrameHost*, content::RenderFrameHost*) override { Resize(size_); }
++  void DocumentOnLoadCompletedInPrimaryMainFrame() override {
++    asked_ = true;
++    limit_.Start(FROM_HERE, kLoadedAtMost, base::BindOnce(&Piece::Finish, base::Unretained(this), "lost", SkBitmap()));
++  }
++  void PrimaryMainFrameRenderProcessGone(base::TerminationStatus) override { Finish("load", SkBitmap()); }
++  void DidFinishNavigation(content::NavigationHandle*) override {}
++
++  // content::WebContentsDelegate:
++  bool ShouldSuppressDialogs(content::WebContents*) override { return true; }
++  bool IsWebContentsCreationOverridden(content::RenderFrameHost*, content::SiteInstance*, content::mojom::WindowContainerType, const GURL&,
++                                       const std::string&, const GURL&) override {
++    return true;  // and none is made
++  }
++  void CanDownload(const GURL&, const std::string&, base::OnceCallback<void(bool)> callback) override { std::move(callback).Run(false); }
++
++  void Resize(const gfx::Size& size) {
++    size_ = size;
++    if (content::RenderWidgetHostView* view = contents_->GetRenderWidgetHostView()) {
++      view->SetSize(size_);
++    }
++  }
++
++  void Ask() {
++    content::RenderFrameHost* frame = contents_->GetPrimaryMainFrame();
++    if (taking_ || asking_ || !frame || !frame->IsRenderFrameLive()) {
++      return;
++    }
++    asking_ = true;
++    frame->ExecuteJavaScriptInIsolatedWorld(base::UTF8ToUTF16(find_), base::BindOnce(&Piece::Answered, weak_.GetWeakPtr()), ISOLATED_WORLD_ID_CHROME_INTERNAL);
++  }
++
++  void Answered(base::Value value) {
++    asking_ = false;
++    base::DictValue* at = value.GetIfDict();
++    if (taking_ || !at) {
++      return;
++    }
++    asked_ = true;
++    const gfx::Rect was = rect_;
++    rect_ = gfx::Rect(static_cast<int>(std::floor(at->FindDouble("x").value_or(0))), static_cast<int>(std::floor(at->FindDouble("y").value_or(0))),
++                      static_cast<int>(std::ceil(at->FindDouble("w").value_or(0))), static_cast<int>(std::ceil(at->FindDouble("h").value_or(0))));
++    found_ = at->Clone();
++    if (rect_.width() < 8 || rect_.height() < 8) {
++      return;
++    }
++    // Taller than the page is: it's made as tall as that takes.
++    const int tall = std::min(kTallest, rect_.height() + 120);
++    if (tall > size_.height()) {
++      Resize(gfx::Size(size_.width(), tall));
++      return;
++    }
++    // Where it was the last time asked: the page has settled.
++    if (rect_ != was) {
++      return;
++    }
++    rect_.Intersect(gfx::Rect(size_));
++    content::RenderWidgetHostView* view = contents_->GetRenderWidgetHostView();
++    if (!view || rect_.IsEmpty()) {
++      return;
++    }
++    taking_ = true;
++    view->CopyFromSurface(rect_, gfx::Size(rect_.width() * 2, rect_.height() * 2), base::Seconds(4),
++                          base::BindPostTaskToCurrentDefault(base::BindOnce(
++                              [](base::WeakPtr<Piece> self, const content::CopyFromSurfaceResult& result) {
++                                if (!self) {
++                                  return;
++                                }
++                                if (result.has_value() && !result->bitmap.drawsNothing()) {
++                                  self->Finish("", result->bitmap);
++                                } else if (++self->failed_ < 4) {
++                                  self->taking_ = false;  // nothing drawn yet: again at the next look
++                                } else {
++                                  self->Finish("load", SkBitmap());
++                                }
++                              },
++                              weak_.GetWeakPtr())));
++  }
++
++  void Finish(std::string error, const SkBitmap& picture) {
++    if (!done_) {
++      return;
++    }
++    ask_.Stop();
++    limit_.Stop();
++    weak_.InvalidateWeakPtrs();
++    std::move(done_).Run(std::move(error), std::move(found_), picture);
++    // Not from inside one of its own page's calls.
++    base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, this);
++  }
++
++  std::unique_ptr<content::WebContents> contents_;
++  gfx::Size size_;
++  const std::string find_;
++  PieceCallback done_;
++  base::ScopedClosureRunner seen_;
++  base::RepeatingTimer ask_;
++  base::OneShotTimer limit_;
++  gfx::Rect rect_;
++  base::DictValue found_;
++  bool asked_ = false;   // the page was there to ask
++  bool asking_ = false;
++  bool taking_ = false;
++  int failed_ = 0;
++  base::WeakPtrFactory<Piece> weak_{this};
++};
++
++}  // namespace
++
++void TakePiece(std::unique_ptr<content::WebContents> contents, const GURL& url, const gfx::Size& size, const std::string& find, PieceCallback done) {
++  // It deletes itself once it's done.
++  (new Piece(std::move(contents), size, find, std::move(done)))->Start(url);
++}
++
++}  // namespace tsubasa
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -118,6 +118,7 @@
+ #include "chrome/browser/tsubasa/devtools_hook.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/browser/preloading/preloading_prefs.h"
++#include "chrome/browser/tsubasa/cuttings.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "components/prefs/pref_service.h"
+ #include "content/public/browser/devtools_agent_host.h"
+@@ -235,6 +236,7 @@ API_AVAILABLE(macos(14.0))
+ @property(copy) void (^clearPartition)(uint64_t partition);
+ @property(copy) void (^extension)(NSString* extensionId, uint32_t action);
+ @property(copy) void (^print)(TsubasaTab tab);
++@property(copy) void (^piece)(NSString* url, uint64_t partition, NSSize size, NSString* find, void (^done)(NSString*, NSImage*));
+ @property(copy) void (^newPrivateWindow)(void);
+ @property(copy) int (^bookmark)(TsubasaTab tab, BOOL toggle);
+ @property(copy) NSArray* (^bookmarks)(NSString* query);
+@@ -306,6 +308,13 @@ API_AVAILABLE(macos(14.0))
+ - (void)tsubasaNewPrivateWindow {
+   if (self.newPrivateWindow) self.newPrivateWindow();
+ }
++- (void)tsubasaPieceOf:(NSString*)url partition:(uint64_t)partition size:(NSSize)size find:(NSString*)find done:(void (^)(NSString*, NSImage*))done {
++  if (self.piece) {
++    self.piece(url, partition, size, find, done);
++  } else {
++    done(@"load", nil);
++  }
++}
+ - (void)tsubasaPrintTab:(TsubasaTab)tab {
+   if (self.print) self.print(tab);
+ }
+@@ -3850,6 +3859,18 @@ void PageHost::AttachToBrowser(Profile*
+         printing::StartPrint(printing::GetWebContentsToPrint(tabs::TabInterface::MaybeGetFromContents(contents)), /*print_preview_disabled=*/true, /*has_selection=*/false);
+       }
+     };
++    delegate.piece = ^(NSString* address, uint64_t partition, NSSize size, NSString* find, void (^done)(NSString*, NSImage*)) {
++      void (^reply)(NSString*, NSImage*) = [done copy];
++      const GURL url(base::SysNSStringToUTF8(address));
++      if (!url.SchemeIsHTTPOrHTTPS() || is_private) {
++        reply(@"load", nil);
++        return;
++      }
++      tsubasa::TakePiece(NewContentsIn(profile, partition, url, /*hidden=*/true), url, gfx::Size(size.width, size.height), base::SysNSStringToUTF8(find),
++                         base::BindOnce(^(std::string error, base::DictValue found, const SkBitmap& picture) {
++                           reply(base::SysUTF8ToNSString(error), picture.drawsNothing() ? nil : skia::SkBitmapToNSImage(picture));
++                         }));
++    };
+     delegate.zoom = ^(TsubasaTab tab, int step) {
+       SiteZoom(strip->ContentsFor(tab), step);
+     };
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -77,6 +77,14 @@ typedef uint64_t TsubasaTab;
+ - (void)tsubasaReopenTab:(TsubasaTab)tab partition:(uint64_t)partition;
+ // Delete everything a space's own storage holds (cookies, logins, site data).
+ - (void)tsubasaClearPartition:(uint64_t)partition;
++// A piece of a page as it is now (Cuttings): `url` loaded out of sight with a space's logins, as wide
++// as `size`, until `find` (a script) answers where the piece is ({x, y, w, h}); its picture, at 2x.
++// `error`: @"" (there's a picture), @"load" (the page couldn't be had), @"lost" (it isn't in it).
++- (void)tsubasaPieceOf:(NSString*)url
++             partition:(uint64_t)partition
++                  size:(NSSize)size
++                  find:(NSString*)find
++                  done:(void (^)(NSString* error, NSImage* _Nullable image))done;
+ // Print the tab's page (macOS's print panel).
+ - (void)tsubasaPrintTab:(TsubasaTab)tab;
+ // Bookmarks. The tab's page: -1 it can't have one, 0 none, 1 bookmarked; adding or removing it (the

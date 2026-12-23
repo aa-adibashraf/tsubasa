@@ -188,6 +188,7 @@ NSString* const kLib = @R"JS((() => {
       const covered = top && top !== el && !el.contains(top) && !top.contains(el);
       return { x, y, dpr: devicePixelRatio, covered: covered ? kind(top) + ' ' + name(top) : '' };
     },
+    el(id) { const e = S.els.get(id)?.deref(); return e && e.isConnected ? e : null; },
     focus(id, clear) {
       const el = S.els.get(id)?.deref();
       if (!el) return id + ' is gone';
@@ -730,6 +731,8 @@ static NSInteger FrameOf(NSString* ref, NSString** inner) {
       ok([lines componentsJoinedByString:@"\n"]);
     });
   }
+  if ([cmd isEqualToString:@"cuttings"]) return ok(TsubasaAgentCuttings([self pagesMode] == 2));
+  if ([cmd isEqualToString:@"uncut"]) return arg(0).length ? TsubasaAgentUncut(arg(0), ok, fail) : fail(@"uncut <c1> (tsubasa cuttings)");
   if ([cmd isEqualToString:@"unwatch"]) {
     return TsubasaWatchRemove(arg(0)) ? ok(@"stopped watching") : fail(@"no such watch (tsubasa watches)");
   }
@@ -848,6 +851,27 @@ static NSInteger FrameOf(NSString* ref, NSString** inner) {
   if ([cmd isEqualToString:@"boost"]) {
     NSString* agent = _agentName ?: @"an agent";
     return [self currentURL:tab done:^(NSString* url) { TsubasaBoostCommand(boostArgs, tab, url, agent, ok, fail); }];
+  }
+  if ([cmd isEqualToString:@"cut"]) {
+    // A piece of the page onto a space's board: by ref, by selector, or by words it shows.
+    NSMutableArray* what = [NSMutableArray array];
+    NSString *title = nil, *space = nil;
+    for (NSUInteger i = 0; i < args.count; ++i) {
+      if ([arg(i) isEqualToString:@"--title"]) title = arg(++i);
+      else if ([arg(i) isEqualToString:@"--space"]) space = arg(++i);
+      else [what addObject:arg(i)];
+    }
+    NSString *words = [what componentsJoinedByString:@" "], *element = nil, *inner = nil;
+    if (!words.length) return fail(@"cut <ref | css selector | words on the page> [--title \"<name>\"] [--space \"<space>\"]");
+    if (FrameOf(words, &inner) >= 0) return fail(@"a piece inside an embedded frame can't be cut: open the frame's own address, or cut what's around it");
+    if ([words rangeOfString:@"^e\\d+$" options:NSRegularExpressionSearch].location != NSNotFound) {
+      element = [NSString stringWithFormat:@"__tsA.el(%@)", JSONString(words)];
+      return [self script:Call([NSString stringWithFormat:@"!!%@", element]) tab:tab done:^(id there) {
+        if (![there isEqual:@YES]) return fail([words stringByAppendingString:@" is gone (snapshot again)"]);
+        TsubasaAgentCut(self->_agentName ?: @"An agent", tab, element, nil, title, space, ok, fail);
+      }];
+    }
+    return TsubasaAgentCut(_agentName ?: @"An agent", tab, nil, words, title, space, ok, fail);
   }
   if ([cmd isEqualToString:@"watch"]) {
     NSMutableArray* words = [NSMutableArray array];

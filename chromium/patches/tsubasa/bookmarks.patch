@@ -1,0 +1,255 @@
+Index: src/chrome/browser/tsubasa/BUILD.gn
+===================================================================
+--- src.orig/chrome/browser/tsubasa/BUILD.gn
++++ src/chrome/browser/tsubasa/BUILD.gn
+@@ -37,6 +37,7 @@ source_set("tsubasa") {
+   deps = [
+     "//base",
+     "//chrome/browser/profiles:profile",
++    "//components/bookmarks/browser",
+     "//components/favicon/content",
+     "//components/find_in_page",
+     "//components/input",
+Index: src/chrome/browser/tsubasa/DEPS
+===================================================================
+--- src.orig/chrome/browser/tsubasa/DEPS
++++ src/chrome/browser/tsubasa/DEPS
+@@ -1,4 +1,5 @@
+ include_rules = [
++  "+components/bookmarks/browser",
+   "+components/omnibox/browser",
+   "+components/search_engines",
+   "+third_party/metrics_proto",
+Index: src/chrome/browser/tsubasa/navigate_hook.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/navigate_hook.h
++++ src/chrome/browser/tsubasa/navigate_hook.h
+@@ -52,6 +52,11 @@ inline ExternalUrlsHook g_external_urls_
+ using TargetURLHook = bool (*)(content::WebContents* contents, const GURL& url);
+ inline TargetURLHook g_target_url_hook = nullptr;
+ 
++// Chrome's Bookmark This Tab for `contents`: true when Tsubasa did it (and said so in the page's
++// grip) instead of Chrome, whose bubble hangs from the toolbar. Null when Tsubasa isn't running.
++using BookmarkHook = bool (*)(content::WebContents* contents);
++inline BookmarkHook g_bookmark_hook = nullptr;
++
+ }  // namespace tsubasa
+ 
+ #endif  // CHROME_BROWSER_TSUBASA_NAVIGATE_HOOK_H_
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -17,10 +17,12 @@
+ #include "base/apple/dispatch_source.h"
+ #include "base/command_line.h"
+ #include "base/functional/bind.h"
++#include "base/i18n/case_conversion.h"
+ #include "base/logging.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_split.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/bookmarks/bookmark_model_factory.h"
+ #include "chrome/browser/printing/print_view_manager_common.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_commands.h"
+@@ -158,6 +160,9 @@
+ #include "components/omnibox/browser/autocomplete_classifier.h"
+ #include "components/omnibox/browser/autocomplete_match.h"
+ #include "third_party/metrics_proto/omnibox_event.pb.h"
++#include "components/bookmarks/browser/bookmark_model.h"
++#include "components/bookmarks/browser/bookmark_node.h"
++#include "components/bookmarks/browser/bookmark_utils.h"
+ #include "components/favicon/content/content_favicon_driver.h"
+ #include "content/public/browser/reload_type.h"
+ #include "ui/gfx/image/image.h"
+@@ -224,6 +229,9 @@ API_AVAILABLE(macos(14.0))
+ @property(copy) void (^clearPartition)(uint64_t partition);
+ @property(copy) void (^extension)(NSString* extensionId, uint32_t action);
+ @property(copy) void (^print)(TsubasaTab tab);
++@property(copy) int (^bookmark)(TsubasaTab tab, BOOL toggle);
++@property(copy) NSArray* (^bookmarks)(NSString* query);
++@property(copy) void (^removeBookmark)(NSString* url);
+ @property(copy) void (^media)(TsubasaTab tab, uint32_t action);
+ @property(copy) void (^mediaVolume)(TsubasaTab tab, double volume);
+ @property(copy) void (^applePasswords)(uint32_t action);
+@@ -276,6 +284,18 @@ API_AVAILABLE(macos(14.0))
+ - (void)tsubasaPermissionForTab:(TsubasaTab)tab answer:(uint32_t)answer {
+   if (self.permissionAnswer) self.permissionAnswer(tab, answer);
+ }
++- (int)tsubasaBookmarkStateForTab:(TsubasaTab)tab {
++  return self.bookmark ? self.bookmark(tab, NO) : -1;
++}
++- (int)tsubasaToggleBookmarkForTab:(TsubasaTab)tab {
++  return self.bookmark ? self.bookmark(tab, YES) : -1;
++}
++- (NSArray*)tsubasaBookmarksMatching:(NSString*)query {
++  return self.bookmarks ? self.bookmarks(query) : @[];
++}
++- (void)tsubasaRemoveBookmarkURL:(NSString*)url {
++  if (self.removeBookmark) self.removeBookmark(url);
++}
+ - (void)tsubasaPrintTab:(TsubasaTab)tab {
+   if (self.print) self.print(tab);
+ }
+@@ -928,6 +948,67 @@ std::optional<uint64_t> g_next_partition
+ // rules for links don't apply.
+ bool g_opening_typed = false;
+ 
++// The page's bookmark: -1 it can't have one, 0 none, 1 bookmarked; `toggle` adds or removes it first.
++int BookmarkPage(content::WebContents* contents, bool toggle) {
++  if (!contents) {
++    return -1;
++  }
++  bookmarks::BookmarkModel* model = BookmarkModelFactory::GetForBrowserContext(contents->GetBrowserContext());
++  const GURL url = contents->GetLastCommittedURL();
++  if (!model || !model->loaded() || !url.is_valid() || url.IsAboutBlank()) {
++    return -1;
++  }
++  const bool marked = bookmarks::IsBookmarkedByUser(model, url);
++  if (!toggle) {
++    return marked ? 1 : 0;
++  }
++  if (marked) {
++    bookmarks::RemoveAllBookmarks(model, url, FROM_HERE);
++  } else {
++    bookmarks::AddIfNotBookmarked(model, url, contents->GetTitle());
++  }
++  return bookmarks::IsBookmarkedByUser(model, url) ? 1 : 0;
++}
++
++// The bookmarks with every word of `query` in their title, address or folder; a folder's together,
++// in the person's order.
++NSArray* BookmarksMatching(Profile* profile, const std::u16string& query) {
++  NSMutableArray* out = [NSMutableArray array];
++  bookmarks::BookmarkModel* model = BookmarkModelFactory::GetForBrowserContext(profile);
++  if (!model || !model->loaded()) {
++    return out;
++  }
++  const std::vector<std::u16string> words = base::SplitString(base::i18n::ToLower(query), u" ", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++  // As many as ⌘T lists; typing finds the rest.
++  constexpr NSUInteger kMost = 400;
++  auto walk = [&](auto& self, const bookmarks::BookmarkNode* folder, const std::u16string& name) -> void {
++    for (const auto& node : folder->children()) {
++      if (!node->is_url() || out.count >= kMost) {
++        continue;
++      }
++      const std::u16string all = base::i18n::ToLower(node->GetTitle() + u" " + name + u" ") + base::UTF8ToUTF16(node->url().spec());
++      if (!std::ranges::all_of(words, [&](const std::u16string& w) { return all.find(w) != std::u16string::npos; })) {
++        continue;
++      }
++      [out addObject:@{
++        @"title" : base::SysUTF16ToNSString(node->GetTitle()),
++        @"url" : base::SysUTF8ToNSString(node->url().spec()),
++        @"folder" : base::SysUTF16ToNSString(name),
++      }];
++    }
++    for (const auto& node : folder->children()) {
++      if (node->is_folder()) {
++        // The browser's own top folders name themselves; the person's say where they are.
++        self(self, node.get(), folder->is_permanent_node() ? node->GetTitle() : name + u" › " + node->GetTitle());
++      }
++    }
++  };
++  for (const auto& top : model->root_node()->children()) {
++    walk(walk, top.get(), top->GetTitle());
++  }
++  return out;
++}
++
+ bool IsDefaultSearchEngine(TemplateURLService* service, const TemplateURL* t) {
+   return t && t == service->GetDefaultSearchProvider();
+ }
+@@ -3521,6 +3602,33 @@ void PageHost::StartBrowserStrip() {
+         }
+       }
+       return false;
++    };
++    delegate.bookmark = ^int(TsubasaTab tab, BOOL toggle) {
++      return BookmarkPage(strip->ContentsFor(tab), toggle);
++    };
++    delegate.bookmarks = ^NSArray*(NSString* query) {
++      return BookmarksMatching(profile, base::SysNSStringToUTF16(query));
++    };
++    delegate.removeBookmark = ^(NSString* url) {
++      bookmarks::BookmarkModel* bookmark_model = BookmarkModelFactory::GetForBrowserContext(profile);
++      const GURL gurl(base::SysNSStringToUTF8(url));
++      if (bookmark_model && bookmark_model->loaded() && gurl.is_valid()) {
++        bookmarks::RemoveAllBookmarks(bookmark_model, gurl, FROM_HERE);
++      }
++    };
++    // Chrome's Bookmark This Tab (its menu): as ⌘D, without the bubble on its hidden toolbar.
++    tsubasa::g_bookmark_hook = [](content::WebContents* contents) -> bool {
++      if (!g_page_host || !g_page_host->ui_ || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->Owns(contents)) {
++        return false;
++      }
++      if (@available(macOS 14, *)) {
++        TsubasaWindowController* controller = g_page_host->ui_->controller;
++        if ([controller respondsToSelector:@selector(toggleBookmarkForTab:)]) {
++          [controller toggleBookmarkForTab:IdOf(contents)];
++          return true;
++        }
++      }
++      return false;
+     };
+     delegate.print = ^(TsubasaTab tab) {
+       if (content::WebContents* contents = strip->ContentsFor(tab)) {
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -77,6 +77,17 @@ typedef uint64_t TsubasaTab;
+ - (void)tsubasaReopenTab:(TsubasaTab)tab partition:(uint64_t)partition;
+ // Delete everything a space's own storage holds (cookies, logins, site data).
+ - (void)tsubasaClearPartition:(uint64_t)partition;
++// Print the tab's page (macOS's print panel).
++- (void)tsubasaPrintTab:(TsubasaTab)tab;
++// Bookmarks. The tab's page: -1 it can't have one, 0 none, 1 bookmarked; adding or removing it (the
++// state after); those matching `query` (empty: all; a folder's next to each other), each @"title",
++// @"url", @"folder"; and removing an address's.
++- (int)tsubasaBookmarkStateForTab:(TsubasaTab)tab;
++- (int)tsubasaToggleBookmarkForTab:(TsubasaTab)tab;
++- (NSArray<NSDictionary<NSString*, NSString*>*>*)tsubasaBookmarksMatching:(NSString*)query;
++- (void)tsubasaRemoveBookmarkURL:(NSString*)url;
++// A new private window: nothing in it is kept once it's closed.
++- (void)tsubasaNewPrivateWindow;
+ // Rename a finished download (the file's name only, extension included); the
+ // browser pushes the downloads again with the new name.
+ - (void)tsubasaRenameDownload:(uint32_t)download to:(NSString*)name;
+@@ -219,8 +230,13 @@ API_AVAILABLE(macos(14.0))
+ - (void)tabOpened:(TsubasaTab)tab fromTab:(TsubasaTab)opener;
+ // Show a tab in Peek (a ⇧-clicked link, when peekShiftClicks).
+ - (void)peekTab:(TsubasaTab)tab;
++// Bookmark a tab's page or take its bookmark away, and say so in its grip (the browser's menu).
++- (void)toggleBookmarkForTab:(TsubasaTab)tab;
+ // Whether ⇧-clicked links should open in Peek (Settings › Behaviour).
+ @property(readonly) BOOL peekShiftClicks;
++// A private window (over an off-the-record browser): set up as `main` is, with nothing of it kept.
++// Instead of openStore:.
++- (void)startPrivateFrom:(nullable TsubasaWindowController*)main;
+ // Tsubasa's saved state (spaces, folders, settings, the Archive, the strip): an
+ // SQLite file. Call before adding tabs; saved pages come back through
+ // tsubasaRestoreURL:. Saves itself as things change, and on -saveNow.
+Index: src/chrome/browser/ui/browser_commands.cc
+===================================================================
+--- src.orig/chrome/browser/ui/browser_commands.cc
++++ src/chrome/browser/ui/browser_commands.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/browser_commands.h"
+ 
++#include "chrome/browser/tsubasa/navigate_hook.h"
++
+ #include <algorithm>
+ #include <memory>
+ #include <numeric>
+@@ -2059,6 +2061,9 @@ void Exit() {
+ }
+ 
+ void BookmarkCurrentTab(BrowserWindowInterface* browser) {
++  if (tsubasa::g_bookmark_hook && tsubasa::g_bookmark_hook(browser->GetTabStripModel()->GetActiveWebContents())) {
++    return;
++  }
+   base::RecordAction(base::UserMetricsAction("Star"));
+   BookmarkModel* model =
+       BookmarkModelFactory::GetForBrowserContext(browser->GetProfile());

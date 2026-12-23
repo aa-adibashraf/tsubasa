@@ -17,6 +17,7 @@
 #ifndef TSUBASA_CORE_H_
 #define TSUBASA_CORE_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -90,6 +91,7 @@ typedef struct {
   TsubasaRgb fav_rgb;
   float dev;          // the developer pane's room after the page this frame (0: none)
   float dev_w;        // the room it's opening to (0: closing or closed)
+  float side_w;       // how much of dev_w is an extension's side panel (after the developer tools)
 } TsubasaPageInfo;
 
 typedef struct {
@@ -137,7 +139,10 @@ enum {
                          // 18 read the clipboard's link and open it (tsubasa_core_open_text)
                          // 19 Ask an agent (the agent chat), 20 the same from ⌘L (the
                          // focused page already in its field), 21 the agent chats' list,
-                         // 22 picture in picture on/off for the focused page
+                         // 22 picture in picture on/off for the focused page,
+                         // 23 bookmark the focused page (or take it away), 24 Reader
+                         // on/off for it, 25 print it, 26 a new private window,
+                         // 27 Rewind, 28 the next change on it, 29 cut a piece out of it, 30 no board here
   kTsubasaCmdOpenMini = 11, // text (may be empty): a new tab for the mini window
   // The History scope: pages from history matching text (empty: all), newest first, visited
   // before id (milliseconds since the Unix epoch; 0: now). Answer with tsubasa_core_panel_history
@@ -147,6 +152,13 @@ enum {
   // Separate logins: load the tab's page again with `partition`'s cookies and logins (same tab,
   // a fresh page at its address); answer with tsubasa_core_tab_partition once it has them.
   kTsubasaCmdReopen = 14,
+  // The Bookmarks scope: bookmarks matching text (empty: all). Answer with
+  // tsubasa_core_panel_bookmarks.
+  kTsubasaCmdBookmarks = 15,
+  kTsubasaCmdRemoveBookmark = 16,  // text: the address
+  // ⇧⌘T: the tab closed at text's address, with its history (empty: the last one closed); id 1: in
+  // front, 0: behind; `partition` as for kTsubasaCmdOpen. Then tsubasa_core_undo_done.
+  kTsubasaCmdUndoClose = 17,
 };
 
 typedef struct {
@@ -232,6 +244,8 @@ uint32_t tsubasa_core_tick(TsubasaCore*, float dt);
 void tsubasa_core_look(TsubasaCore*, TsubasaLook* out);
 float tsubasa_core_scroll(TsubasaCore*);
 // The current space's pages in strip order (all = 0), or every space's (all = 1).
+// `all`: 1 every space's, 0 the current one's, 2 the same for placing them each frame (the texts of
+// pages out of sight are empty).
 uint32_t tsubasa_core_pages(TsubasaCore*, uint32_t all, TsubasaPageInfo* out, uint32_t capacity);
 uint32_t tsubasa_core_folds(TsubasaCore*, TsubasaFoldInfo* out, uint32_t capacity);
 // Folders: rename one, and put a page into one (of the page's space; after its last page).
@@ -263,6 +277,12 @@ uint32_t tsubasa_core_memory_mb(TsubasaCore*);
 // The next request for the browser; 0 when there are none.
 uint32_t tsubasa_core_command(TsubasaCore*, TsubasaCommand* out);
 
+// ⇧⌘T: what the person closed last comes back, where it was.
+void tsubasa_core_undo_close(TsubasaCore*);
+// After the browser was asked for it (kTsubasaCmdUndoClose): 1 if no tab came of it.
+uint32_t tsubasa_core_undo_done(TsubasaCore*);
+// How many pages the person has closed since last asked; `pinned` (may be NULL): 1 if one was pinned.
+uint32_t tsubasa_core_closed_note(TsubasaCore*, uint32_t* pinned);
 // The browser's tabs.
 void tsubasa_core_tab_add(TsubasaCore*, TsubasaId id, uint32_t append, uint32_t active);
 void tsubasa_core_tab_remove(TsubasaCore*, TsubasaId id);
@@ -279,9 +299,19 @@ void tsubasa_core_page(TsubasaCore*, TsubasaId id, uint32_t action);
 void tsubasa_core_toggle_folder(TsubasaCore*, TsubasaId folder);
 void tsubasa_core_switch_space(TsubasaCore*, uint32_t index);
 void tsubasa_core_wheel(TsubasaCore*, float dx);
+// The hand let go: the strip doesn't stay between a space's board and its first page.
+void tsubasa_core_settle(TsubasaCore*);
+// Boards: room before a space's first page, for its cuttings (tsubasa_cuttings.mm keeps those, and
+// says which spaces, by id, have some). Going to it (0: this space has none), and where it is in the
+// window now (0: none); `at`: the strip is at it rather than at the pages.
+void tsubasa_core_set_board(TsubasaCore*, uint64_t space, uint32_t on);
+uint32_t tsubasa_core_show_board(TsubasaCore*);
+uint32_t tsubasa_core_board(TsubasaCore*, TsubasaRect* out, uint32_t* at);
 void tsubasa_core_sleep(TsubasaCore*, TsubasaId id);
 uint32_t tsubasa_core_sleep_space(TsubasaCore*, uint32_t space);  // all but the page in front; pages put to sleep
 uint32_t tsubasa_core_sleep_idle(TsubasaCore*);  // pages put to sleep
+// The pages that may go to sleep by themselves, if the browser agrees; how many written to `out`.
+uint32_t tsubasa_core_may_sleep(TsubasaCore*, TsubasaId* out, uint32_t cap);
 // 1 when Tsubasa took the key (⌘T, ⌘L, ⌘W, ⌘⌥ chords; everything but text while the panel is open).
 uint32_t tsubasa_core_key(TsubasaCore*, uint32_t key, uint32_t mods, const char* text);
 // which: 0 spacing, 1 corners (0 squircle, 1 round), 2 ring, 3 folders, 4 bar (0 bottom, 1 top),
@@ -294,7 +324,7 @@ uint32_t tsubasa_core_key(TsubasaCore*, uint32_t key, uint32_t mods, const char*
 // the bar shows its title (0: only the focused one; the others are icons), 18 long titles in the
 // bar get short names from Apple Intelligence, 19 how wide new tabs open (0 ⅓, 1 ½, 2 ⅔, 3 full,
 // 4 fitted to the site), 20 concentric window corners (the window's corners follow the pages', in
-// either shape).
+// either shape), 21 hours out of sight before a page goes to sleep by itself (0: never).
 void tsubasa_core_set(TsubasaCore*, uint32_t which, uint32_t value);
 // The space agents work in ("Agents"; made the first time); its index.
 uint32_t tsubasa_core_agent_space(TsubasaCore*);
@@ -332,6 +362,7 @@ typedef struct {
   uint32_t agent_reach;    // 0 browser only, 1 + reading files, 2 everything
   uint32_t agent_pages;    // 0 pages they share, 1 any after asking, 2 all
   uint32_t new_tab_width;  // how wide new tabs open: 0 ⅓, 1 ½, 2 ⅔, 3 full, 4 fitted to the site
+  uint32_t sleep_hours;    // pages out of sight this long go to sleep by themselves (0: never)
 } TsubasaSettings;
 
 // The shield (Tsubasa's ad and tracker blocker, and dangerous-site warnings): a global, safe to
@@ -390,6 +421,9 @@ void tsubasa_core_tab_float(TsubasaCore*, TsubasaId id, uint32_t float_);
 void tsubasa_core_tab_devtools(TsubasaCore*, TsubasaId id, float width);
 // Dragging the developer drawer's far edge: its width (points) follows at once, without a spring.
 void tsubasa_core_tab_devtools_drag(TsubasaCore*, TsubasaId id, float width);
+// An extension's side panel beside a page, after its developer tools: the same two calls.
+void tsubasa_core_tab_side(TsubasaCore*, TsubasaId id, float width);
+void tsubasa_core_tab_side_drag(TsubasaCore*, TsubasaId id, float width);
 // Opens text (an address or a search) as a new page right of the focused one.
 void tsubasa_core_open(TsubasaCore*, const char* text);
 // A link from another app (Tsubasa as the default browser): opens in the mini window.
@@ -409,6 +443,8 @@ void tsubasa_core_page_move(TsubasaCore*, TsubasaId id, uint32_t space);  // rig
 uint32_t tsubasa_core_page_shift(TsubasaCore*, TsubasaId id, int32_t by);
 // Puts a page before `before` in its space (0: at the end), as a drop in the tab bar does.
 uint32_t tsubasa_core_page_place(TsubasaCore*, TsubasaId id, TsubasaId before);
+// Puts everything on the strip where it's going, at once: the view layer animates it there itself.
+void tsubasa_core_arrive(TsubasaCore*);
 // 0 ⅓ … 3 full; 1000 + thousandths of the strip: a width of its own (dragged); 10000 + points: dragged
 // narrower than 600 pt, kept in points on every screen; 20000 + points: fitted to its site (20000:
 // not measured yet, as wide as the strip).
@@ -459,6 +495,10 @@ typedef struct {
 } TsubasaTheme;
 void tsubasa_core_space_theme(TsubasaCore*, uint32_t index, TsubasaTheme* out);
 void tsubasa_core_set_space_theme(TsubasaCore*, uint32_t index, const TsubasaTheme* theme);
+
+// Makes a core a private window's, set up as `from` is (null: as new): one dark space, nothing
+// saved. Call before adding tabs; it opens no store.
+void tsubasa_core_private(TsubasaCore*, TsubasaCore* from);
 
 // Saving: an SQLite file. Open it before adding tabs (it restores spaces,
 // folders, settings and the Archive, and asks for saved pages back with
@@ -515,6 +555,9 @@ void tsubasa_core_panel_suggest(TsubasaCore*, const char* query, const TsubasaSu
 // older ones after them; `more`: there are older ones still.
 void tsubasa_core_panel_history(TsubasaCore*, const char* query, const TsubasaSuggestion* items, uint32_t count,
                              uint32_t append, uint32_t more);
+// The Bookmarks scope's (kTsubasaCmdBookmarks' answer): each one's `day` is its folder, those of a
+// folder next to each other.
+void tsubasa_core_panel_bookmarks(TsubasaCore*, const char* query, const TsubasaSuggestion* items, uint32_t count);
 // The History scope's list nears its end: asks for older pages if there are any (1 if asked).
 uint32_t tsubasa_core_panel_more(TsubasaCore*);
 // Opens the row's link or page from history in Peek (and closes the panel); 0 if it can't.
@@ -620,6 +663,30 @@ const char* tsubasa_applepw_logins(TsubasaApplePasswords*, const char* host);
 const char* tsubasa_applepw_password(TsubasaApplePasswords*, const char* site, const char* user);
 const char* tsubasa_applepw_save(TsubasaApplePasswords*, const char* host, const char* user, const char* password);
 uint32_t tsubasa_applepw_paired(TsubasaApplePasswords*);
+
+// What was read (memory.rs): the pages visited, the strip through the day, what was seen of feeds. A
+// file of its own, encrypted with `key` (32 bytes; another key than it was made with: it starts
+// empty). NULL if it can't be opened. Any thread, one call at a time.
+typedef struct TsubasaMemory TsubasaMemory;
+TsubasaMemory* tsubasa_memory_open(const char* path, const uint8_t* key);
+void tsubasa_memory_close(TsubasaMemory*);
+// A request with JSON arguments, answered in JSON (NULL: it failed), freed with tsubasa_shield_free.
+// Times are seconds since 1970.
+//   visit    {id?, url, title, text, marks, space, at} + picture → {id}: a new visit, or more of one
+//   before   {url, at} → {last, marks} | null: how the page was the last time, before `at`
+//   feed     {feed, items} → {last, seen: [when, 0: never]}
+//   seen     {feed, items, at}
+//   moment   {at, space, pages: [{url, title, w, focus} | {hidden, w}]}: the strip changed
+//   timeline → [at]: when it changed, oldest first
+//   at       {at} → {at, space, pages: [{…, visit}]} | null: the strip then
+//   search   {q, at, limit} → [{id, at, url, title, snippet}]
+//   forget   {visit} | {site} | {since} | {}: everything
+//   never    {add?, remove?} → [site]: never remembered
+//   prune    {before}
+//   stats    → {visits, first, bytes}
+char* tsubasa_memory_call(TsubasaMemory*, const char* op, const char* args, const uint8_t* picture, size_t length);
+uint8_t* tsubasa_memory_picture(TsubasaMemory*, int64_t visit, size_t* length);
+void tsubasa_memory_free(uint8_t* bytes, size_t length);
 
 #ifdef __cplusplus
 }

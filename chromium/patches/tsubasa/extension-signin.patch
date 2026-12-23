@@ -1,0 +1,27 @@
+Index: src/chrome/browser/extensions/api/identity/identity_launch_web_auth_flow_function.cc
+===================================================================
+--- src.orig/chrome/browser/extensions/api/identity/identity_launch_web_auth_flow_function.cc
++++ src/chrome/browser/extensions/api/identity/identity_launch_web_auth_flow_function.cc
+@@ -37,7 +37,9 @@ namespace extensions {
+ namespace {
+ 
+ static const char kChromiumDomainRedirectUrlPattern[] =
+-    "https://%s.ch40m1umapp.qjz9zk/";
++    // Tsubasa: the real address (in two parts, or ungoogled-chromium's domain substitution rewrites
++    // it): sites send sign-ins back only to the one an extension registered. It's never loaded.
++    "https://%s.chromium" "app.org/";
+ 
+ IdentityLaunchWebAuthFlowFunction::Error WebAuthFlowFailureToError(
+     WebAuthFlow::Failure failure) {
+Index: src/chrome/renderer/resources/extensions/identity_custom_bindings.js
+===================================================================
+--- src.orig/chrome/renderer/resources/extensions/identity_custom_bindings.js
++++ src/chrome/renderer/resources/extensions/identity_custom_bindings.js
+@@ -16,6 +16,6 @@ apiBridge.registerCustomHook(function(bi
+     if (path[0] !== '/') {
+       path = '/' + path;
+     }
+-    return 'https://' + id + '.ch40m1umapp.qjz9zk' + path;
++    return 'https://' + id + '.chromium' + 'app.org' + path;
+   });
+ });

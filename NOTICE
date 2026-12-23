@@ -42,6 +42,11 @@ uBlock Origin (bundled in the app when present; not in this repository)
   Copyright (C) Raymond Hill and contributors. GPL-3.0. Not covered by
   APP-STORE-EXCEPTION.md.
 
+Defuddle (tsubasa/host/reader)
+  https://github.com/kepano/defuddle
+  Copyright (c) 2025 Steph Ango (@kepano). MIT License (its text is beside it). Finds a page's
+  article for Reader.
+
 Sparkle (bundled in the app when present; not in this repository)
   https://sparkle-project.org
   Copyright (c) Andy Matuschak and the Sparkle Project contributors. MIT License.

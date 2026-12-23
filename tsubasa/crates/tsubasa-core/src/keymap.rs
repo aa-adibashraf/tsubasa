@@ -87,6 +87,8 @@ const fn panel(key: K, action: Action) -> Binding { Binding { key, cmd: true, al
 use Owner::{Chrome, Tsubasa as R};
 
 pub const KEYMAP: &[Binding] = &[
+    // Before ⌘T, which matches with ⇧ too.
+    Binding { key: K::Text("t"), cmd: true, alt: false, ctrl: false, shift: true, action: Action::Cmd(Cmd::ReopenPage), owner: R, shown: true },
     b(K::Text("t"), true, false, Action::Cmd(Cmd::NewPage), R),
     b(K::Text("l"), true, false, Action::Address, R),
     b(K::Text("w"), true, false, Action::Cmd(Cmd::ClosePage), R),
@@ -115,6 +117,13 @@ pub const KEYMAP: &[Binding] = &[
     // Chrome's Show History opens a page; Tsubasa's opens ⌘T on History.
     b(K::Text("y"), true, false, Action::Cmd(Cmd::History), R),
     Binding { key: K::Text("c"), cmd: true, alt: false, ctrl: false, shift: true, action: Action::Cmd(Cmd::CopyCleanLink), owner: R, shown: true },
+    // Chrome's bookmark bubble would hang from its hidden toolbar.
+    b(K::Text("d"), true, false, Action::Cmd(Cmd::Bookmark), R),
+    b(K::Text("b"), true, true, Action::Cmd(Cmd::Bookmarks), R),
+    b(K::Text("r"), true, true, Action::Cmd(Cmd::Reader), R),
+    b(K::Text("x"), true, true, Action::Cmd(Cmd::CutOut), R),
+    // Beside ⌘Y, history.
+    b(K::Text("y"), true, true, Action::Cmd(Cmd::Rewind), R),
     ctrl(K::Tab, Action::Switcher(1)),
     Binding { key: K::Tab, cmd: false, alt: false, ctrl: true, shift: true, action: Action::Switcher(-1), owner: R, shown: false },
     ctrl(K::Text("1"), Action::Space(0)),
@@ -130,6 +139,11 @@ pub const KEYMAP: &[Binding] = &[
     b(K::Text("["), true, false, Action::Cmd(Cmd::Back), Chrome),
     b(K::Text("]"), true, false, Action::Cmd(Cmd::Forward), Chrome),
     b(K::Text("r"), true, false, Action::Cmd(Cmd::Reload), Chrome),
+    b(K::Text("p"), true, false, Action::Cmd(Cmd::Print), Chrome),
+    Binding { key: K::Text("n"), cmd: true, alt: false, ctrl: false, shift: true, action: Action::Cmd(Cmd::PrivateWindow), owner: Chrome, shown: true },
+    // One window: Chrome's New Window key opens a page too (after ⇧⌘N: a text
+    // binding takes shift).
+    Binding { key: K::Text("n"), cmd: true, alt: false, ctrl: false, shift: false, action: Action::Cmd(Cmd::NewPage), owner: R, shown: false },
     // The panel's, while it's open (its field keeps ⌘A, ⌘C, ⌘V, ⌘X, ⌘Z; ⌘1–9 are the pins).
     panel(K::Text("p"), Action::PreviewPin),
     panel(K::Text("s"), Action::PreviewSleep),
@@ -186,7 +200,7 @@ impl Binding {
 }
 
 /// Tsubasa's binding for a key, if Tsubasa takes it.
-pub fn tsubasa_binding(key: &Key, m: Mods) -> Option<&'static Binding> { KEYMAP.iter().find(|b| b.owner == Owner::Tsubasa && b.matches(key, m)) }
+pub fn tsubasa_binding(key: &Key, m: Mods) -> Option<&'static Binding> { KEYMAP.iter().find(|b| b.owner != Owner::Panel && b.matches(key, m)).filter(|b| b.owner == Owner::Tsubasa) }
 
 /// The panel's binding for a key, while it's open.
 pub fn panel_binding(key: &Key, m: Mods) -> Option<&'static Binding> { KEYMAP.iter().find(|b| b.owner == Owner::Panel && b.matches(key, m)) }
@@ -209,6 +223,7 @@ mod tests {
     #[test]
     fn labels_come_from_the_keymap() {
         assert_eq!(label(Cmd::SleepPage), "⌥ ⌘ S");
+        assert_eq!(label(Cmd::ReopenPage), "⇧ ⌘ T");
         assert_eq!(label(Cmd::Narrower), "⌥ ⌘ −");
         assert_eq!(label(Cmd::Reload), "⌘ R");
         assert_eq!(label(Cmd::Spaces), "");
@@ -230,6 +245,9 @@ mod tests {
         let cmd_alt = Mods { cmd: true, alt: true, ..Mods::default() };
         assert!(tsubasa_binding(&Key::Text("s".into()), cmd_alt).is_some());
         assert!(tsubasa_binding(&Key::Text("r".into()), Mods { cmd: true, ..Mods::default() }).is_none());
+        let cmd = Mods { cmd: true, ..Mods::default() };
+        assert_eq!(tsubasa_binding(&Key::Text("n".into()), cmd).map(|b| b.action), Some(Action::Cmd(Cmd::NewPage)));
+        assert_ne!(tsubasa_binding(&Key::Text("n".into()), Mods { shift: true, ..cmd }).map(|b| b.action), Some(Action::Cmd(Cmd::NewPage)));
         assert_eq!(tsubasa_binding(&Key::Text("3".into()), Mods { ctrl: true, ..Mods::default() }).map(|b| b.action), Some(Action::Space(2)));
     }
 

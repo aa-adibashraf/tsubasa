@@ -538,7 +538,7 @@ fn gone_in(r: &mut Tsubasa, u: &str, kind: &str) {
             {
                 // In front: it narrows away as a close does; elsewhere the browser just closes it.
                 if si == r.m.current {
-                    r.begin_close(id);
+                    r.close_quietly(id);
                 } else {
                     r.commands.push(Command::Close(id));
                 }

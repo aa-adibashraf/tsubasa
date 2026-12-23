@@ -1,0 +1,32 @@
+Index: src/chrome/browser/user_education/user_education_service_factory.cc
+===================================================================
+--- src.orig/chrome/browser/user_education/user_education_service_factory.cc
++++ src/chrome/browser/user_education/user_education_service_factory.cc
+@@ -113,6 +113,12 @@ UserEducationServiceFactory::BuildServic
+ 
+ // static
+ bool UserEducationServiceFactory::ProfileAllowsUserEducation(Profile* profile) {
++  // Tsubasa: Chrome's tips, tutorials and "New" badges point at Chrome's own toolbar, tabs and side
++  // panel, which Tsubasa's interface replaces.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("tsubasa-browser")) {
++    return false;
++  }
++
+ #if BUILDFLAG(CHROME_FOR_TESTING)
+   if (!chrome_for_testing::IsEnableUserEducationUI()) {
+     return false;
+Index: src/chrome/browser/chrome_browser_main.cc
+===================================================================
+--- src.orig/chrome/browser/chrome_browser_main.cc
++++ src/chrome/browser/chrome_browser_main.cc
+@@ -1365,7 +1365,9 @@ int ChromeBrowserMainParts::PreCreateThr
+ // Android does first run in Java instead of native.
+ // Chrome OS has its own out-of-box-experience code.
+ #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+-  if (first_run::IsChromeFirstRun()) {
++  // Tsubasa: a new profile starts on Tsubasa's own page, not ungoogled-chromium's.
++  if (first_run::IsChromeFirstRun() &&
++      !base::CommandLine::ForCurrentProcess()->HasSwitch("tsubasa-browser")) {
+     if (!base::CommandLine::ForCurrentProcess()->HasSwitch(switches::kApp) &&
+         !base::CommandLine::ForCurrentProcess()->HasSwitch(switches::kAppId)) {
+       browser_creator_->AddFirstRunTabs({GURL("chrome://ungoogled-first-run")});

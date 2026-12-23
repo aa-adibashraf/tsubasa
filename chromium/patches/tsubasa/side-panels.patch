@@ -1,0 +1,569 @@
+Index: src/chrome/browser/tsubasa/BUILD.gn
+===================================================================
+--- src.orig/chrome/browser/tsubasa/BUILD.gn
++++ src/chrome/browser/tsubasa/BUILD.gn
+@@ -27,6 +27,10 @@ source_set("tsubasa") {
+     "devtools_hook.h",
+     "permission_hook.h",
+     "shield.h",
++    "side_panel.h",
++    "side_panel.mm",
++    "side_panel_hook.h",
++    "window_hook.h",
+     "shield.mm",
+     "boosts.h",
+     "boosts.mm",
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -27,6 +27,8 @@
+ #include "chrome/browser/printing/print_view_manager_common.h"
+ #include "components/policy/core/common/policy_pref_names.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/tsubasa/side_panel.h"
++#include "chrome/browser/tsubasa/side_panel_hook.h"
+ #include "chrome/browser/tsubasa/window_hook.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+@@ -35,6 +37,7 @@
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+ #include "chrome/browser/ui/exclusive_access/exclusive_access_manager.h"
+ #include "chrome/browser/ui/exclusive_access/fullscreen_controller.h"
++#include "chrome/browser/ui/extensions/extension_side_panel_utils.h"
+ #include "chrome/browser/ui/tabs/tab_change_type.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+@@ -457,6 +460,9 @@ API_AVAILABLE(macos(14.0))
+ - (void)tsubasaApplePasswords:(uint32_t)action {
+   if (self.applePasswords) self.applePasswords(action);
+ }
++- (void)tsubasaCloseSide:(NSView*)view {
++  tsubasa::CloseSidePanel(view);
++}
+ - (void)tsubasaExtensionPopupClosed {
+   tsubasa::ExtensionPopup::CloseCurrent();
+ }
+@@ -1643,6 +1649,7 @@ class PageHost::BrowserStrip : public Ta
+           }
+           if (id) {
+             TsubasaDevClient::Drop(id);
++            tsubasa::SidePanelPageGone(controller, id);
+             [controller removeTab:id];
+           }
+         }
+@@ -2404,7 +2411,16 @@ class TsubasaServices : public content::
+     if (!runner) {
+       return;
+     }
+-    if (runner->RunAction(ext, /*grant_tab_permissions=*/true) == extensions::ExtensionAction::ShowAction::kShowPopup) {
++    const extensions::ExtensionAction::ShowAction shown = runner->RunAction(ext, /*grant_tab_permissions=*/true);
++    // Its button opens its side panel (openPanelOnActionClick): open or closed here; one that's the
++    // same on every page comes over from the page it's beside.
++    if (shown == extensions::ExtensionAction::ShowAction::kToggleSidePanel) {
++      if (!tsubasa::MoveSidePanel(ext_id, controller_, IdOf(active))) {
++        extensions::side_panel_util::ToggleExtensionSidePanel(browser, ext->id());
++      }
++      return;
++    }
++    if (shown == extensions::ExtensionAction::ShowAction::kShowPopup) {
+       extensions::ExtensionAction* action = extensions::ExtensionActionManager::Get(profile_)->GetExtensionAction(*ext);
+       const GURL popup = action ? action->GetPopupUrl(sessions::SessionTabHelper::IdForTab(active).id()) : GURL();
+       // A real popup, as Chrome's toolbar makes it (not a tab: the page stays the active tab),
+@@ -3796,6 +3812,18 @@ void PageHost::AttachToBrowser(Profile*
+       g_page_host->OpenPrivateWindow(GURL());
+       return true;
+     };
++    // Extensions' side panels: beside their page in the strip (tsubasa/side_panel_hook.h).
++    tsubasa::g_side_panel_view_hook = [](extensions::ExtensionViewHost* host, BrowserWindowInterface* browser,
++                                         tabs::TabInterface* tab, base::RepeatingClosure close,
++                                         base::OnceClosure gone) -> std::unique_ptr<views::View> {
++      BrowserStrip* in = StripIn(browser);
++      content::WebContents* page = !in ? nullptr : tab ? tab->GetContents() : in->model_->GetActiveWebContents();
++      if (!page || ![static_cast<NSObject*>(in->controller_) respondsToSelector:@selector(setTab:side:extension:name:)]) {
++        return nullptr;
++      }
++      return tsubasa::MakeSidePanelView(host, in->controller_, IdOf(page), /*everywhere=*/!tab, std::move(close),
++                                        std::move(gone));
++    };
+     // Chrome's New Tab and New Window (its menus, the Dock's): ⌘T.
+     tsubasa::g_new_page_hook = [](BrowserWindowInterface* browser) -> bool {
+       BrowserStrip* in = StripIn(browser);
+Index: src/chrome/browser/tsubasa/side_panel.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/side_panel.h
+@@ -0,0 +1,46 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#ifndef CHROME_BROWSER_TSUBASA_SIDE_PANEL_H_
++#define CHROME_BROWSER_TSUBASA_SIDE_PANEL_H_
++
++#import <AppKit/AppKit.h>
++
++#include <stdint.h>
++
++#include <memory>
++
++#include "base/functional/callback.h"
++
++namespace extensions {
++class ExtensionViewHost;
++}
++namespace views {
++class View;
++}
++
++namespace tsubasa {
++
++// The view Chrome's side panel holds for an extension's panel (tsubasa/side_panel_hook.h): while
++// it's there, `controller` (a TsubasaWindowController) shows the panel's page beside `page`.
++// `everywhere`: the panel is the same on every page (it stays by the one it was opened on).
++std::unique_ptr<views::View> MakeSidePanelView(extensions::ExtensionViewHost* host,
++                                               id controller,
++                                               uint64_t page,
++                                               bool everywhere,
++                                               base::RepeatingClosure close,
++                                               base::OnceClosure gone);
++
++// The panel `extension_id` has open on another page, when it's the same on every page: moves
++// beside `page` instead of closing (its button pressed there). False: it has none.
++bool MoveSidePanel(NSString* extension_id, id controller, uint64_t page);
++
++// Tsubasa's ✕ on the panel showing `view`.
++void CloseSidePanel(NSView* view);
++
++// `page` closed: a panel that's the same on every page closes with the one it's beside.
++void SidePanelPageGone(id controller, uint64_t page);
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_SIDE_PANEL_H_
+Index: src/chrome/browser/tsubasa/side_panel.mm
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/side_panel.mm
+@@ -0,0 +1,213 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#include "chrome/browser/tsubasa/side_panel.h"
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <utility>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/scoped_observation.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/task/single_thread_task_runner.h"
++#include "chrome/browser/extensions/extension_view.h"
++#include "chrome/browser/extensions/extension_view_host.h"
++#include "chrome/browser/tsubasa/tsubasa_window.h"
++#include "components/input/native_web_keyboard_event.h"
++#include "content/public/browser/web_contents.h"
++#include "extensions/browser/extension_host.h"
++#include "extensions/browser/extension_host_observer.h"
++#include "extensions/common/extension.h"
++#include "ui/views/view.h"
++
++namespace tsubasa {
++
++namespace {
++
++class SidePanelView;
++
++std::vector<SidePanelView*>& Panels() {
++  static base::NoDestructor<std::vector<SidePanelView*>> panels;
++  return *panels;
++}
++
++class SidePanelView : public views::View, public extensions::ExtensionView, public extensions::ExtensionHostObserver {
++ public:
++  SidePanelView(extensions::ExtensionViewHost* host,
++                id controller,
++                uint64_t page,
++                bool everywhere,
++                base::RepeatingClosure close,
++                base::OnceClosure gone)
++      : host_(host),
++        controller_(controller),
++        page_(page),
++        everywhere_(everywhere),
++        close_(std::move(close)),
++        gone_(std::move(gone)),
++        extension_id_(base::SysUTF8ToNSString(host->extension()->id())),
++        name_(base::SysUTF8ToNSString(host->extension()->name())) {
++    host_->set_view(this);
++    host_observation_.Observe(host_.get());
++    Panels().push_back(this);
++  }
++
++  ~SidePanelView() override {
++    std::erase(Panels(), this);
++    Hide();
++    if (host_) {
++      host_->set_view(nullptr);
++      host_observation_.Reset();
++      host_ = nullptr;
++    }
++    // The host goes with it.
++    if (gone_) {
++      std::move(gone_).Run();
++    }
++  }
++
++  // views::View: Chrome's side panel put it up (the first time, or its page is the active one
++  // again; it goes on showing beside its page meanwhile).
++  void AddedToWidget() override {
++    if (!host_) {
++      return;
++    }
++    if (!started_) {
++      started_ = true;
++      host_->CreateRendererSoon();
++      Show();
++      host_->host_contents()->Focus();
++      return;
++    }
++    Show();
++  }
++
++  // extensions::ExtensionView:
++  gfx::NativeView GetNativeView() override {
++    return host_ ? host_->host_contents()->GetNativeView() : gfx::NativeView();
++  }
++  void ResizeDueToAutoResize(content::WebContents*, const gfx::Size&) override {}
++  void RenderFrameCreated(content::RenderFrameHost*) override {}
++  bool HandleKeyboardEvent(content::WebContents* source, const input::NativeWebKeyboardEvent& event) override {
++    // A ⌘ key the panel didn't take goes to the main menu (its Edit items), as in a popup.
++    if (event.skip_if_unhandled) {
++      return false;
++    }
++    NSEvent* ns_event = event.os_event.Get();
++    if (ns_event && ns_event.type == NSEventTypeKeyDown && (ns_event.modifierFlags & NSEventModifierFlagCommand)) {
++      return [NSApp.mainMenu performKeyEquivalent:ns_event];
++    }
++    return false;
++  }
++  void OnLoaded() override {}
++
++  // extensions::ExtensionHostObserver:
++  void OnExtensionHostDestroyed(extensions::ExtensionHost*) override {
++    Hide();
++    host_observation_.Reset();
++    host_ = nullptr;
++  }
++
++  void MoveTo(uint64_t page) {
++    Hide();
++    page_ = page;
++    Show();
++    if (host_) {
++      host_->host_contents()->Focus();
++    }
++  }
++
++  // Not from inside a call of the panel's own (or of the strip's): its view goes with it.
++  void CloseSoon() {
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, close_);
++  }
++
++  NSView* Shown() const { return shown_; }
++  id Controller() const { return controller_; }
++  uint64_t page() const { return page_; }
++  bool everywhere() const { return everywhere_; }
++  NSString* extension_id() const { return extension_id_; }
++
++ private:
++  void Show() {
++    if (!host_) {
++      return;
++    }
++    if (@available(macOS 14, *)) {
++      TsubasaWindowController* controller = controller_;
++      NSView* view = host_->host_contents()->GetNativeView().GetNativeNSView();
++      host_->host_contents()->WasShown();
++      [controller setTab:page_ side:view extension:extension_id_ name:name_];
++      shown_ = view;
++    }
++  }
++
++  void Hide() {
++    if (!shown_) {
++      return;
++    }
++    if (@available(macOS 14, *)) {
++      TsubasaWindowController* controller = controller_;
++      [controller closeSide:shown_];
++    }
++    shown_ = nil;
++  }
++
++  raw_ptr<extensions::ExtensionViewHost> host_;
++  __weak id controller_;
++  uint64_t page_;
++  const bool everywhere_;
++  base::RepeatingClosure close_;
++  base::OnceClosure gone_;
++  NSString* const extension_id_;
++  NSString* const name_;
++  NSView* shown_ = nil;
++  bool started_ = false;
++  base::ScopedObservation<extensions::ExtensionHost, extensions::ExtensionHostObserver> host_observation_{this};
++};
++
++}  // namespace
++
++std::unique_ptr<views::View> MakeSidePanelView(extensions::ExtensionViewHost* host,
++                                               id controller,
++                                               uint64_t page,
++                                               bool everywhere,
++                                               base::RepeatingClosure close,
++                                               base::OnceClosure gone) {
++  return std::make_unique<SidePanelView>(host, controller, page, everywhere, std::move(close), std::move(gone));
++}
++
++bool MoveSidePanel(NSString* extension_id, id controller, uint64_t page) {
++  for (SidePanelView* panel : Panels()) {
++    if (panel->everywhere() && panel->Shown() && panel->Controller() == controller && panel->page() != page &&
++        [panel->extension_id() isEqualToString:extension_id]) {
++      panel->MoveTo(page);
++      return true;
++    }
++  }
++  return false;
++}
++
++void CloseSidePanel(NSView* view) {
++  for (SidePanelView* panel : Panels()) {
++    if (view && panel->Shown() == view) {
++      panel->CloseSoon();
++      return;
++    }
++  }
++}
++
++void SidePanelPageGone(id controller, uint64_t page) {
++  for (SidePanelView* panel : Panels()) {
++    if (panel->everywhere() && panel->Controller() == controller && panel->page() == page) {
++      panel->CloseSoon();
++    }
++  }
++}
++
++}  // namespace tsubasa
+Index: src/chrome/browser/tsubasa/side_panel_hook.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/side_panel_hook.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++//
++// Extensions' side panels (chrome.sidePanel) in Tsubasa's strip: a drawer sliding out from behind
++// the page, like its developer tools, instead of in Chrome's side panel, which sits under
++// Tsubasa's views. Chrome keeps deciding which panel is open where; it holds an empty view for
++// each, and Tsubasa shows the panel's own page.
++
++#ifndef CHROME_BROWSER_TSUBASA_SIDE_PANEL_HOOK_H_
++#define CHROME_BROWSER_TSUBASA_SIDE_PANEL_HOOK_H_
++
++#include <memory>
++
++#include "base/functional/callback.h"
++
++class BrowserWindowInterface;
++namespace extensions {
++class ExtensionViewHost;
++}
++namespace tabs {
++class TabInterface;
++}
++namespace views {
++class View;
++}
++
++namespace tsubasa {
++
++// The view Chrome holds for `host`'s panel. `tab`: the page it's for, or null for a panel that's
++// the same on every page. `close` closes the panel; `gone` says the view went, and is run once.
++// Null (the hook, or its answer): Chrome shows the panel itself.
++using SidePanelViewHook = std::unique_ptr<views::View> (*)(extensions::ExtensionViewHost* host,
++                                                           BrowserWindowInterface* browser,
++                                                           tabs::TabInterface* tab,
++                                                           base::RepeatingClosure close,
++                                                           base::OnceClosure gone);
++inline SidePanelViewHook g_side_panel_view_hook = nullptr;
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_SIDE_PANEL_HOOK_H_
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -141,6 +141,8 @@ typedef uint64_t TsubasaTab;
+ // scheme: the system's, light, dark; 40 / 41 motion as is / reduced. Answered with
+ // setTab:developer:.
+ - (void)tsubasaDeveloper:(TsubasaTab)tab action:(uint32_t)action;
++// The ✕ on an extension's side panel (the view given to setTab:side:extension:name:).
++- (void)tsubasaCloseSide:(NSView*)view;
+ - (void)tsubasaSetSearchEngine:(NSUInteger)index;
+ // Settings' Preload pages: whether links likely to be opened next are connected to, or loaded,
+ // ahead of the click (@YES, @NO), and turning it on or off.
+@@ -268,6 +270,8 @@ API_AVAILABLE(macos(14.0))
+ // Opens the command panel on its History scope (⌘Y does; so should the
+ // browser's own way to show history, e.g. a chrome://history navigation).
+ - (void)showHistory;
++// A new page: ⌘T, as from the keyboard (Chrome's New Tab and New Window menu items).
++- (void)showNewPage;
+ // Whose storage a tab has (when it's added and after a reopen): 0 the shared
+ // one, or the space id it was opened for.
+ - (void)setTab:(TsubasaTab)tab partition:(uint64_t)partition;
+@@ -326,6 +330,11 @@ API_AVAILABLE(macos(14.0))
+ // A page's DevTools frontend (its view, shown in a pane sliding out from behind the page), or nil
+ // when it closed.
+ - (void)setTab:(TsubasaTab)tab devtools:(nullable NSView*)view;
++// An extension's side panel beside a page (chrome.sidePanel): its page's view in a drawer like
++// DevTools', with the extension's icon and `name`. A second one on the same page takes its place.
++- (void)setTab:(TsubasaTab)tab side:(NSView*)view extension:(NSString*)extensionId name:(NSString*)name;
++// That view's panel closed (nothing if another has taken its place).
++- (void)closeSide:(NSView*)view;
+ // A page's developer settings as they stand: @"errors" (console errors since it loaded),
+ // @"cacheOff", @"reduceMotion" (BOOL), @"network" (0–4), @"scheme" (0–2), as in
+ // tsubasaDeveloper:action:.
+Index: src/chrome/browser/ui/extensions/extension_side_panel_coordinator_views.cc
+===================================================================
+--- src.orig/chrome/browser/ui/extensions/extension_side_panel_coordinator_views.cc
++++ src/chrome/browser/ui/extensions/extension_side_panel_coordinator_views.cc
+@@ -6,11 +6,15 @@
+ #include <optional>
+ 
+ #include "base/check.h"
++#include "base/functional/bind.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
+ #include "chrome/browser/extensions/extension_view_host.h"
+ #include "chrome/browser/extensions/extension_view_host_factory.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/tsubasa/side_panel_hook.h"
++#include "chrome/browser/tsubasa/window_hook.h"
+ #include "chrome/browser/ui/browser_actions.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -18,6 +22,7 @@
+ #include "chrome/browser/ui/side_panel/side_panel_entry.h"
+ #include "chrome/browser/ui/side_panel/side_panel_entry_key.h"
+ #include "chrome/browser/ui/side_panel/side_panel_native_view.h"
++#include "chrome/browser/ui/side_panel/side_panel_registry.h"
+ #include "chrome/browser/ui/side_panel/side_panel_ui.h"
+ #include "chrome/browser/ui/views/extensions/extension_view_views.h"
+ #include "chrome/browser/ui/views/side_panel/extensions/extension_side_panel_action_item_util.h"
+@@ -58,6 +63,19 @@ class ExtensionSidePanelCoordinatorViews
+       return std::make_unique<views::WebView>(/*browser_context=*/nullptr);
+     }
+ 
++    if (tsubasa::g_side_panel_view_hook) {
++      if (std::unique_ptr<views::View> view = tsubasa::g_side_panel_view_hook(
++              host, coordinator_->GetBrowser(), coordinator_->tab_interface(),
++              base::BindRepeating(
++                  &ExtensionSidePanelCoordinatorViews::CloseFromTsubasa,
++                  weak_factory_.GetWeakPtr()),
++              base::BindOnce(
++                  &ExtensionSidePanelCoordinatorViews::OnTsubasaViewGone,
++                  weak_factory_.GetWeakPtr()))) {
++        return view;
++      }
++    }
++
+     auto extension_view =
+         std::make_unique<ExtensionViewViews>(coordinator_->profile(), host);
+     extension_view->SetVisible(true);
+@@ -72,6 +90,18 @@ class ExtensionSidePanelCoordinatorViews
+     CHECK(browser);
+     auto* const side_panel_ui = SidePanelUI::From(browser);
+     const bool for_tab = coordinator_->tab_interface() != nullptr;
++    // Tsubasa shows a page's panel beside it when another page is the active one: closing that one
++    // is only forgetting it (Chrome's has nothing of it up).
++    if (for_tab && tsubasa::IsOwnWindow(browser) &&
++        browser->GetActiveTabInterface() != coordinator_->tab_interface()) {
++      SidePanelRegistry* registry =
++          SidePanelRegistry::From(coordinator_->tab_interface());
++      if (registry->GetActiveEntry() == entry) {
++        registry->ResetActiveEntry();
++      }
++      entry->ClearCachedView();
++      return;
++    }
+     if (side_panel_ui &&
+         side_panel_ui->IsSidePanelEntryShowing(entry->key(), for_tab)) {
+       side_panel_ui->Close(SidePanelEntryHideReason::kSidePanelClosed,
+@@ -123,6 +153,14 @@ class ExtensionSidePanelCoordinatorViews
+   }
+ 
+  private:
++  // Tsubasa's own view for the panel (tsubasa/side_panel_hook.h): its close button, and its end.
++  void CloseFromTsubasa() {
++    if (SidePanelEntry* entry = coordinator_->GetEntry()) {
++      CloseSidePanel(entry);
++    }
++  }
++  void OnTsubasaViewGone() { coordinator_->OnViewDestroyed(); }
++
+   // Acquires or releases this coordinator's single reference to the extension's
+   // shared action item, no-op if the reference is already held / not held. The
+   // reference keeps the action item alive while this coordinator's entry is
+@@ -194,6 +232,8 @@ class ExtensionSidePanelCoordinatorViews
+ 
+   base::ScopedObservation<ExtensionViewViews, ExtensionViewViews::Observer>
+       scoped_view_observation_{this};
++
++  base::WeakPtrFactory<ExtensionSidePanelCoordinatorViews> weak_factory_{this};
+ };
+ 
+ }  // namespace
+Index: src/chrome/browser/ui/views/side_panel/side_panel_coordinator.cc
+===================================================================
+--- src.orig/chrome/browser/ui/views/side_panel/side_panel_coordinator.cc
++++ src/chrome/browser/ui/views/side_panel/side_panel_coordinator.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "chrome/browser/tsubasa/window_hook.h"
+ #include "chrome/browser/ui/views/side_panel/side_panel_coordinator.h"
+ 
+ #include <memory>
+@@ -135,6 +136,15 @@ void SidePanelCoordinator::Show(
+     return;
+   }
+ 
++  // Tsubasa: extensions' panels only, shown beside their page (tsubasa/side_panel_hook.h); Chrome's
++  // own (bookmarks, reading list, customising Chrome) would open under Tsubasa's views.
++  if (tsubasa::IsOwnWindow(&*browser_)) {
++    if (input.key.id() != SidePanelEntryId::kExtension) {
++      return;
++    }
++    suppress_animations = true;
++  }
++
+   SidePanelEntry* entry = GetEntryForUniqueKey(input);
+ 
+   if (!IsSidePanelShowing()) {
+@@ -204,6 +214,9 @@ void SidePanelCoordinator::Show(
+ //   mechanism, this method is not called.
+ void SidePanelCoordinator::Close(SidePanelEntryHideReason reason,
+                                  bool suppress_animations) {
++  if (tsubasa::IsOwnWindow(&*browser_)) {
++    suppress_animations = true;
++  }
+   SidePanel* const side_panel = GetSidePanel();
+   if (!IsSidePanelShowing() ||
+       (!suppress_animations && side_panel->IsClosing())) {

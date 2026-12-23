@@ -32,6 +32,25 @@ notarize() {  # a .zip or .dmg
     { echo "release: notarization of ${1:t} failed (xcrun notarytool log <id> --keychain-profile tsubasa)" >&2; exit 1; }
 }
 
+# The feed of the one zip in a folder. Copies a few releases old get only what changed (a .delta,
+# about a tenth of the size): made against the last releases' own zips, which are only borrowed.
+# Anyone further behind, or whose copy doesn't match, gets the zip.
+make_feed() {  # folder tag generate_appcast's key arguments…
+  local feed=$1 tag=$2; shift 2
+  local new=$(/bin/ls $feed/*.zip) old
+  setopt local_options null_glob
+  local -a before=($releases/v*/feed/Tsubasa-*.zip(om)) borrowed=()
+  for old in $before; do
+    [[ ${old:t} == ${new:t} || -e $feed/${old:t} ]] && continue
+    cp -c $old $feed/ 2>/dev/null || cp $old $feed/
+    borrowed+=$feed/${old:t}
+    (( $#borrowed == ${TSUBASA_DELTAS:-3} )) && break
+  done
+  $sparkle/bin/generate_appcast "$@" --maximum-versions 1 --maximum-deltas ${TSUBASA_DELTAS:-3} --link https://tsubasa.download \
+    --download-url-prefix "https://github.com/$gh_repo/releases/download/$tag/" $feed
+  rm -rf $borrowed $feed/old_updates
+}
+
 case ${1:-} in
 prepare)
   identity=${TSUBASA_IDENTITY:-$(security find-identity -v -p codesigning | sed -nE 's/.*"(Developer ID Application: [^"]+)".*/\1/p' | head -1)}
@@ -59,8 +78,7 @@ prepare)
   # The update (a zip of the app, as Sparkle wants) and its feed, alone in feed/: generate_appcast
   # takes every archive it finds there.
   ditto -c -k --sequesterRsrc --keepParent "$app" $out/feed/Tsubasa-$build.zip
-  $sparkle/bin/generate_appcast --account tsubasa --maximum-versions 1 --link https://tsubasa.download \
-    --download-url-prefix "https://github.com/$gh_repo/releases/download/$tag/" $out/feed
+  make_feed $out/feed $tag --account tsubasa
 
   echo "release: the dmg"
   stage=$out/dmg; mkdir -p $stage
@@ -87,7 +105,7 @@ publish)
   [[ -f $out/Tsubasa.dmg && -f $out/feed/appcast.xml ]] || { echo "release: $out isn't prepared" >&2; exit 1; }
   xcrun stapler validate -q $out/Tsubasa.dmg
   gh release create $tag -R $gh_repo --title "Tsubasa ${tag#v}" --notes-file $out/notes.md --latest \
-    $out/Tsubasa.dmg $out/feed/*.zip $out/feed/appcast.xml
+    $out/Tsubasa.dmg $out/feed/*.zip $out/feed/*.delta(N) $out/feed/appcast.xml
   echo "release: https://github.com/$gh_repo/releases/tag/$tag"
   ;;
 *)

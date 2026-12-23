@@ -1,0 +1,55 @@
+Index: src/chrome/browser/ui/views/frame/browser_view.cc
+===================================================================
+--- src.orig/chrome/browser/ui/views/frame/browser_view.cc
++++ src/chrome/browser/ui/views/frame/browser_view.cc
+@@ -70,6 +70,7 @@
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
+ #include "chrome/browser/translate/chrome_translate_client.h"
++#include "chrome/browser/tsubasa/window_hook.h"
+ #include "chrome/browser/ui/accelerator_table.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/actions/chrome_action_properties.h"
+@@ -1456,6 +1457,12 @@ bool BrowserView::ShouldDrawTabStrokes()
+ }
+ 
+ bool BrowserView::ShouldDrawTabStrip() const {
++  // Tsubasa: its window covers Chrome's tab strip, which would still measure, lay out and paint
++  // every tab each time one is added, closed, renamed or switched to.
++  if (tsubasa::IsOwnWindow(browser_.get())) {
++    return false;
++  }
++
+   // Return false if this window does not normally display a tabstrip or if the
+   // tabstrip is currently hidden, e.g. because we're in fullscreen.
+   if (!WindowFeatureController::From(browser_)->SupportsWindowFeature(
+@@ -1930,6 +1937,15 @@ std::vector<StatusBubble*> BrowserView::
+ }
+ 
+ void BrowserView::UpdateTitleBar() {
++  // Tsubasa: nobody sees this title but the Window menu, Mission Control and VoiceOver, and AppKit
++  // lays the whole title bar out again for each: once, when stepping through pages is over.
++  if (tsubasa::IsOwnWindow(browser())) {
++    tsubasa_title_timer_.Start(
++        FROM_HERE, base::Milliseconds(700),
++        base::BindOnce(&BrowserWidget::UpdateWindowTitle,
++                       base::Unretained(browser_widget_.get())));
++    return;
++  }
+   browser_widget_->UpdateWindowTitle();
+   if (web_app_window_title_) {
+     CHECK(GetIsWebAppType(), base::NotFatalUntil::M162);
+Index: src/chrome/browser/ui/views/frame/browser_view.h
+===================================================================
+--- src.orig/chrome/browser/ui/views/frame/browser_view.h
++++ src/chrome/browser/ui/views/frame/browser_view.h
+@@ -1103,6 +1103,9 @@ class BrowserView : public BrowserWindow
+   // The BrowserWidget that owns this view.
+   std::unique_ptr<BrowserWidget> browser_widget_;
+ 
++  // Tsubasa: its window's title waits until the page in front has settled.
++  base::OneShotTimer tsubasa_title_timer_;
++
+   // The owning BrowserWindowInterface object. `browser_` will outlive this.
+   const raw_ptr<BrowserWindowInterface> browser_;
+ 
