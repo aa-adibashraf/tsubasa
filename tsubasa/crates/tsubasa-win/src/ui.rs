@@ -68,8 +68,17 @@ pub struct Ask {
     pub yes: String,
     pub danger: bool,
     pub act: Act,
-    /// What Cancel (or Esc) does.
+    /// What Cancel (or Esc) does, and its words when they're others.
     pub no: Option<Act>,
+    pub no_words: String,
+    /// Text to look over, as it is, in a box of its own.
+    pub report: String,
+    /// A third answer, at the left.
+    pub also: Option<(String, Act)>,
+}
+
+impl Default for Ask {
+    fn default() -> Ask { Ask { title: String::new(), detail: String::new(), yes: String::new(), danger: false, act: Rc::new(|_| {}), no: None, no_words: String::new(), report: String::new(), also: None } }
 }
 
 /// One of Windows' file dialogs, shown once the state is free.
@@ -116,12 +125,17 @@ pub struct Ui {
     pub scroll: HashMap<u64, f32>,
     wheels: Vec<(R, u64, f32)>,
     pub menu: Option<(Vec<Item>, i32, i32)>,
-    /// Menus stay where they are for the self test to read, and nothing leaves the window.
+    /// Menus stay where they are for the self test to read, a page it drags stays held, and nothing
+    /// leaves the window.
     pub hold: bool,
     pub dialog: Option<Dialog>,
     pub ask: Option<Ask>,
     /// Tooltips: what a control under the pointer says of itself.
     pub tips: HashMap<u64, String>,
+    /// The controls that show only a picture.
+    pub pictures: HashMap<u64, char>,
+    /// Whether a switch is on, or one of several is the one chosen.
+    pub states: HashMap<u64, bool>,
 }
 
 impl Ui {
@@ -134,6 +148,8 @@ impl Ui {
         self.sizes.clear();
         self.areas.clear();
         self.tips.clear();
+        self.states.clear();
+        self.pictures.clear();
     }
     pub fn text(&self, name: &str) -> String { self.fields.get(&key(name)).map(|f| f.text()).unwrap_or_default() }
     pub fn set_text(&mut self, name: &str, text: &str) { self.fields.entry(key(name)).or_default().set(text, false) }
@@ -509,6 +525,7 @@ pub fn primary(st: &mut State, r: R, name: &str, label: &str, danger: bool, f: A
 /// A round button with an icon alone.
 pub fn icon_button(st: &mut State, r: R, name: &str, glyph: char, size: f32, ink: C, f: Act) -> Hit {
     let h = act_rc(st, r, name, f);
+    st.ui.pictures.insert(key(name), glyph);
     if hover(st, h) {
         st.g.round(r, r.h / 2.0, C::white(if st.pressed == h { 0.18 } else { 0.12 }));
     }
@@ -524,6 +541,7 @@ pub fn switch(st: &mut State, r: R, name: &str, on: bool, enabled: bool, f: ActO
     let a = if enabled { 1.0 } else { 0.4 };
     if enabled {
         act(st, r.inset(-4.0, -4.0), name, move |st| f(st, !on));
+        st.ui.states.insert(key(name), on);
     }
     // Its knob eases across.
     let at = st.ease(key(name) ^ 0x5157, if on { 1.0 } else { 0.0 }, 18.0);
@@ -558,6 +576,7 @@ pub fn choice(st: &mut State, r: R, name: &str, labels: &[String], cur: usize, f
         let sr = R::new(x, r.y + 3.0, w, r.h - 6.0);
         let f = f.clone();
         let h = act(st, sr, &format!("{name}/{i}"), move |st| f(st, i));
+        st.ui.states.insert(key(&format!("{name}/{i}")), i == cur);
         let on = hover(st, h);
         st.g.text(l, sr, Font::Medium, 12.0, C::white(if i == cur { 1.0 } else if on { 0.85 } else { 0.62 }), Align::Center);
     }
@@ -751,13 +770,28 @@ pub fn ask_card(st: &mut State) {
     let full = R::new(0.0, 0.0, st.w, st.h);
     st.hits.push((full, Hit::PanelBody));
     st.g.fill(full, C::black(0.35));
-    let w = 420.0f32.min(st.w - 40.0);
+    let w = if a.report.is_empty() { 420.0f32 } else { 560.0 }.min(st.w - 40.0);
     let dh = st.g.wrap_h(&a.detail, w - 44.0, Font::Ui, 12.5);
-    let h = 56.0 + dh + 70.0;
+    let lines = a.report.lines().count() as f32;
+    let rh = if a.report.is_empty() { 0.0 } else { (lines * 15.0 + 20.0).min((st.h - dh - 200.0).max(60.0)).min(300.0) };
+    let h = 56.0 + dh + 70.0 + if rh > 0.0 { rh + 14.0 } else { 0.0 };
     let c = R::new(((st.w - w) / 2.0).round(), ((st.h - h) * 0.4).round(), w, h);
     card(st, c, 22.0);
     st.g.text(&a.title, R::new(c.x + 22.0, c.y + 18.0, w - 44.0, 24.0), Font::Semi, 15.0, C::WHITE, Align::Left);
     st.g.text_wrap(&a.detail, R::new(c.x + 22.0, c.y + 48.0, w - 44.0, dh + 4.0), Font::Ui, 12.5, C::white(0.62));
+    if rh > 0.0 {
+        let r = R::new(c.x + 22.0, c.y + 48.0 + dh + 14.0, w - 44.0, rh);
+        st.g.round(r, 10.0, C::black(0.35));
+        scroll(st, r, "ask/report", |st, y0| {
+            for (i, line) in a.report.lines().enumerate() {
+                let y = y0 + 10.0 + i as f32 * 15.0;
+                if y > r.y - 15.0 && y < r.bottom() {
+                    st.g.text(line, R::new(r.x + 12.0, y, r.w - 24.0, 15.0), Font::Mono, 11.0, C::white(0.8), Align::Left);
+                }
+            }
+            y0 + lines * 15.0 + 20.0
+        });
+    }
     let yw = (st.g.text_w(&a.yes, Font::Semi, 12.5) + 32.0).max(84.0);
     let by = c.bottom() - 48.0;
     primary(st, R::new(c.right() - 18.0 - yw, by, yw, 30.0), "ask/yes", &a.yes, a.danger, Rc::new(|st| st.answer(true)));
@@ -765,7 +799,15 @@ pub fn ask_card(st: &mut State) {
     if a.yes == "Done" {
         return;
     }
-    button(st, R::new(c.right() - 26.0 - yw - 84.0, by, 84.0, 30.0), "ask/no", "Cancel", true, Rc::new(|st| st.answer(false)));
+    let no = if a.no_words.is_empty() { "Cancel" } else { &a.no_words };
+    let nw = (st.g.text_w(no, Font::Semi, 12.5) + 32.0).max(84.0);
+    button(st, R::new(c.right() - 26.0 - yw - nw, by, nw, 30.0), "ask/no", no, true, Rc::new(|st| st.answer(false)));
+    if let Some((words, act)) = a.also {
+        button(st, R::new(c.x + 18.0, by, 84.0, 30.0), "ask/also", &words, true, Rc::new(move |st| {
+            st.ui.ask = None;
+            act(st);
+        }));
+    }
 }
 
 impl State {

@@ -50,6 +50,8 @@ impl State {
         }
         self.close_pop();
         self.ask_host("site", tab, json!({}));
+        self.check_reader(tab);
+        self.unease(ui::key("site/reader"));
         self.open_pop(Pop::Site(tab));
     }
 
@@ -93,17 +95,24 @@ impl State {
 
     fn site_tiles(&mut self, p: &Page) -> Vec<Tile> {
         let (id, url, web) = (p.id, p.url.clone(), is_web(&p.url));
-        let mut t = vec![Tile { glyph: '\u{E8A7}', word: "Pop out".into(), lit: false, name: "site/out", act: Rc::new(move |st| {
+        let mut t = vec![];
+        if let Some(on) = self.bookmarked(id) {
+            t.push(Tile { glyph: if on { '\u{E735}' } else { '\u{E734}' }, word: "Bookmark".into(), lit: on, name: "site/bookmark", act: Rc::new(move |st| st.toggle_bookmark(id)) });
+        }
+        if web && self.can("script") {
+            t.push(Tile { glyph: '\u{E8A5}', word: "Reader".into(), lit: self.ev.reading.contains(&id), name: "site/reader", act: Rc::new(move |st| st.toggle_reader(id)) });
+        }
+        t.push(Tile { glyph: '\u{E8A7}', word: "Pop out".into(), lit: false, name: "site/out", act: Rc::new(move |st| {
             st.close_pop();
             st.core.tab_float(id, 2);
-        }) }];
+        }) });
         if web {
             let clean = self.core.clean_link(Some(&url));
             t.push(Tile { glyph: '\u{E71B}', word: "Copy link".into(), lit: false, name: "site/copy", act: Rc::new(move |st| {
                 st.close_pop();
                 st.copy(&clean, "Copied without trackers");
             }) });
-            if self.can("script") {
+            if self.can("script") && !self.ev.private {
                 t.push(Tile { glyph: '\u{E7B3}', word: "Watch".into(), lit: false, name: "site/watch", act: Rc::new(move |st| {
                     st.close_pop();
                     st.open_watch(id);
@@ -145,7 +154,10 @@ pub fn site_card(st: &mut State, tab: u64) {
     let per = if tiles.len() <= 4 { tiles.len().max(1) } else { tiles.len().div_ceil(2) };
     let rows = tiles.len().div_ceil(per);
     let zoom = st.can("zoom");
-    let mut h = 16.0 + 34.0 + 16.0 + rows as f32 * 64.0;
+    // Reader's look, while it's on: it opens out between the tiles and the rest.
+    let reading = st.ease(ui::key("site/reader"), if st.ev.reading.contains(&tab) { 1.0 } else { 0.0 }, 13.0);
+    let look_h = (crate::reader::LOOK_H * reading).round();
+    let mut h = 16.0 + 34.0 + 16.0 + rows as f32 * 64.0 + look_h;
     if zoom {
         h += 40.0;
     }
@@ -181,6 +193,17 @@ pub fn site_card(st: &mut State, tab: u64) {
         st.g.text(&t.word, R::new(tr.x + 2.0, tr.y + 35.0, tr.w - 4.0, 15.0), Font::Medium, 10.5, ink.a(0.9), Align::Center);
     }
     y += rows as f32 * 64.0;
+    if look_h > 0.0 {
+        let whole = look_h >= crate::reader::LOOK_H;
+        if !whole {
+            st.g.clip(R::new(c.x, y, w, look_h));
+        }
+        crate::reader::look(st, R::new(c.x + pad, y, w - 2.0 * pad, crate::reader::LOOK_H), tab);
+        if !whole {
+            st.g.unclip();
+        }
+        y += look_h;
+    }
     if zoom {
         let z = info["zoom"].as_f64().unwrap_or(100.0).round() as i64;
         st.g.icon('\u{E71E}', R::new(c.x + pad + 2.0, y, 16.0, 28.0), 12.0, C::white(0.7));

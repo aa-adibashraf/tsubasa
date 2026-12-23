@@ -801,7 +801,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/page_host.mm
-@@ -0,0 +1,3242 @@
+@@ -0,0 +1,3241 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +
@@ -1403,8 +1403,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
 +    case RequestType::kClipboard: return @"doc.on.clipboard.fill";
 +    case RequestType::kMidiSysex: return @"pianokeys";
 +    case RequestType::kMultipleDownloads: return @"arrow.down.circle.fill";
-+    case RequestType::kStorageAccess:
-+    case RequestType::kTopLevelStorageAccess: return @"externaldrive.fill";
++    case RequestType::kStorageAccess: return @"externaldrive.fill";
 +    case RequestType::kWindowManagement: return @"macwindow.on.rectangle";
 +    case RequestType::kLocalFonts: return @"textformat";
 +    case RequestType::kIdleDetection: return @"moon.zzz.fill";
@@ -2233,10 +2232,10 @@ Index: src/chrome/browser/tsubasa/page_host.mm
 +    }
 +    if (getenv("TSUBASA_TEST_QUERY")) {
 +      LOG(WARNING) << "tsubasa: history \"" << base::SysNSStringToUTF8(text) << "\" (" << (append ? "older" : "first")
-+                   << "): " << items.count << " pages, more " << !results.reached_beginning();
++                   << "): " << items.count << " pages, more " << results.has_more_results();
 +    }
 +    if (@available(macOS 14, *)) {
-+      [controller_ setPanelHistory:items forQuery:text append:append more:!results.reached_beginning()];
++      [controller_ setPanelHistory:items forQuery:text append:append more:results.has_more_results()];
 +    }
 +  }
 +
@@ -3340,7 +3339,7 @@ Index: src/chrome/browser/tsubasa/page_host.mm
 +          return true;
 +        }
 +      }
-+      // A page asking for a window: a ⇧-click (NEW_WINDOW) or a popup (window.open with a size,
++      // A page asking for a window: a ⇧-click (kNewWindow) or a popup (window.open with a size,
 +      // sign-in windows): a page in Tsubasa instead (another browser window would be a plain
 +      // Chromium one). Popups float in Peek; they keep their opener (window.opener, close()).
 +      const bool popup = params->disposition == WindowOpenDisposition::kNewPopup;
@@ -5840,7 +5839,7 @@ Index: src/chrome/browser/tsubasa/builtin_extensions.h
 +// in): uBlock Origin (blocks ads, trackers and pop-ups on every site from the start; its filter
 +// lists update themselves) and the Web Store's fixups. The folder is the app's
 +// Contents/Resources/tsubasa-extensions (chromium/package.sh puts them there), else
-+// $TSUBASA_EXTENSIONS_DIR, else /Volumes/Dev/chromium/tsubasa-extensions (the dev build). Each is
++// $TSUBASA_EXTENSIONS_DIR (the dev build; look.sh sets it), else none. Each is
 +// a subfolder with its manifest: ublock/, webstore/. Loaded once the profile's extensions are ready.
 +void LoadBuiltinExtensions(Profile* profile);
 +
@@ -5887,7 +5886,7 @@ Index: src/chrome/browser/tsubasa/builtin_extensions.mm
 +  if (const char* dir = getenv("TSUBASA_EXTENSIONS_DIR")) {
 +    return base::FilePath(dir);
 +  }
-+  return base::FilePath("/Volumes/Dev/chromium/tsubasa-extensions");
++  return base::FilePath();  // a dev build started without TSUBASA_EXTENSIONS_DIR: none
 +}
 +
 +// Read off the UI thread: each extension's manifest, localized (uBlock's name and commands are

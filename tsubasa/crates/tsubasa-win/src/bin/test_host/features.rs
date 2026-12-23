@@ -50,6 +50,10 @@ fn answer(mut s: std::net::TcpStream, prices: &Mutex<u32>) {
             <select aria-label=Size><option>Small<option>Large</select> <div class=banner style='padding:20px;background:#fdd'>Sign up to our newsletter!</div>")),
         "/found" => ("text/html", "", page("Found", &format!("<h1>Results for {}</h1>", path.split("q=").nth(1).unwrap_or("nothing")))),
         "/second" => ("text/html", "", page("Second", "<h1>The second page</h1><p>Its words.</p>")),
+        "/article" => ("text/html", "", page("The Swallow", &format!(
+            "<nav><a href=/>Home</a> <a href=/second>More</a></nav><article><h1>The Swallow</h1><p class=byline>By A Writer</p>{}</article><aside>Sign up!</aside>",
+            "<p>A swallow in flight turns in less than its own length, and it does so without seeming to slow. People who watch them for a while begin to see why: the wing gives a little, the tail opens, and the air does the rest.</p>".repeat(8)
+        ))),
         "/price" => {
             let mut n = prices.lock().unwrap();
             *n += 1;
@@ -516,11 +520,7 @@ pub fn step(t: &SelfTest, step: u32) -> Option<u32> {
             // Developer tools beside a page: a plain window stands in for them.
             let id = w.test_pages()[3].id;
             w.test_core(|c| c.focus(id));
-            let tools = unsafe {
-                use windows::Win32::UI::WindowsAndMessaging::*;
-                CreateWindowExW(WS_EX_TOOLWINDOW, windows::core::w!("EDIT"), windows::core::w!("Elements  Console  Sources  Network"), WS_POPUP | WINDOW_STYLE(ES_MULTILINE as u32), 0, 0, 400, 300, None, None, None, None).unwrap_or_default()
-            };
-            w.answer("devtools", id, &format!("{{\"window\":{}}}", tools.0 as isize));
+            w.answer("devtools", id, &format!("{{\"window\":{}}}", drawer_window("Elements  Console  Sources  Network")));
             w.answer("developer", id, r#"{"errors":3,"network":2,"scheme":2,"reduceMotion":false,"cacheOff":true}"#);
             Some(1200)
         }
@@ -633,9 +633,279 @@ pub fn step(t: &SelfTest, step: u32) -> Option<u32> {
             shot("99-shortcut");
             None
         }
+        // --- 7: what was closed, bookmarks, Reader, printing, sleep ---
+        400 => {
+            press(VK_ESCAPE, false, false, false);
+            w.test_hold_menus(true);
+            let dir = format!("{}\\store", t.out);
+            let _ = std::fs::create_dir_all(&dir);
+            w.open_store(&format!("{dir}\\Tsubasa.sqlite"));
+            let port = serve();
+            PORT.with(|p| p.set(port));
+            let a = app()?;
+            a.new_tab(&format!("http://127.0.0.1:{port}/second"), "", false, true, false, 0);
+            t.other.set(a.new_tab(&format!("http://127.0.0.1:{port}/article"), "", false, true, false, 0));
+            Some(1800)
+        }
+        401 => {
+            press(VK_ESCAPE, false, false, false);
+            w.test_core(|c| c.focus(t.other.get()));
+            w.frame_now();
+            log(format!("ctrl+w {}", press(VK_W, true, false, false)));
+            Some(500)
+        }
+        402 => {
+            log(format!("closed: {} pages, said {}", w.test_pages().len(), said_in_grip(w)));
+            shot("a0-closed");
+            log(format!("ctrl+shift+t {}", press(VK_T, true, true, false)));
+            Some(1500)
+        }
+        403 => {
+            let id = w.focused_tab()?;
+            t.other.set(id);
+            let p = w.test_pages().into_iter().find(|p| p.id == id)?;
+            log(format!("back: {} pages, in front '{}' {}", w.test_pages().len(), p.title, if p.url.ends_with("/article") { "ok" } else { "FAILED" }));
+            log(format!("ctrl+d {}", press(VK_D, true, false, false)));
+            Some(400)
+        }
+        404 => {
+            log(format!("bookmarked {:?}, said {}", w.test_with(|st| st.bookmarked(t.other.get())), said_in_grip(w)));
+            shot("a1-bookmarked");
+            log(format!("ctrl+alt+b {}", press(VK_B, true, false, true)));
+            Some(500)
+        }
+        405 => {
+            let (info, rows) = w.test_panel();
+            log(format!("bookmarks: open {} scope {} rows {:?}", info.open, info.scope, rows.iter().map(|r| (r.kind, r.title.clone())).collect::<Vec<_>>()));
+            shot("a2-bookmarks");
+            press(VK_BACK, true, false, false);
+            Some(400)
+        }
+        406 => {
+            let (_, rows) = w.test_panel();
+            log(format!("after Ctrl+Backspace: {} rows, {} bookmarks", rows.len(), app()?.bookmarks.borrow().len()));
+            press(VK_ESCAPE, false, false, false);
+            log(format!("ctrl+alt+r {}", press(VK_R, true, false, true)));
+            Some(1500)
+        }
+        407 => {
+            let id = t.other.get();
+            log(format!("reader: {:?}", w.test_with(|st| st.ev.reading.contains(&id))));
+            w.test_state(|st| st.open_site(id));
+            Some(700)
+        }
+        408 => {
+            shot("a3-reader");
+            act("reader/theme/2");
+            act("reader/larger");
+            Some(700)
+        }
+        409 => {
+            shot("a4-reader-sepia");
+            press(VK_ESCAPE, false, false, false);
+            let id = t.other.get();
+            w.test_state(|st| st.toggle_reader(id));
+            let r = hit_rect(|h| *h == Hit::Grip(id))?;
+            w.test_right_click(r.cx(), r.cy());
+            log(format!("page menu: {}", w.test_menu().join(" | ")));
+            w.test_menu_pick("Print\u{2026}");
+            // The browser's own keys, with Tsubasa's window having the keyboard.
+            w.test_state(|st| {
+                st.key_with(VK_P.0, true, false, false, false);
+                st.key_with(VK_N.0, true, true, false, false);
+            });
+            Some(700)
+        }
+        410 => {
+            let id = t.other.get();
+            log(format!("reader off: {:?}; asked the browser for {:?}", w.test_with(|st| !st.ev.reading.contains(&id)), app()?.wanted.borrow()));
+            // A page with nothing to read.
+            let plain = app()?.new_tab(&format!("http://127.0.0.1:{}/found", PORT.with(|p| p.get())), "", false, true, false, 0);
+            t.search.set(plain as _);
+            Some(1500)
+        }
+        411 => {
+            w.test_state(|st| if let Some(id) = st.focused_id() { st.toggle_reader(id) });
+            Some(1000)
+        }
+        412 => {
+            log(format!("no article: said {}", said_in_grip(w)));
+            w.test_settings("general");
+            w.frame_now();
+            Some(600)
+        }
+        413 => {
+            shot("a5-settings");
+            press(VK_ESCAPE, false, false, false);
+            // The commands a browser hasn't stay out of the panel.
+            press(VK_T, true, false, false);
+            w.test_type("rewind");
+            w.frame_now();
+            let (_, rows) = w.test_panel();
+            log(format!("rewind isn't offered: {}", !rows.iter().any(|r| r.title.contains("Rewind"))));
+            press(VK_ESCAPE, false, false, false);
+            // Several closed at once come back together.
+            let ids: Vec<u64> = w.test_pages().iter().map(|p| p.id).collect();
+            log(format!("pages {}", ids.len()));
+            for _ in 0..2 {
+                press(VK_W, true, false, false);
+            }
+            Some(700)
+        }
+        414 => {
+            log(format!("after two closes {}, said {}", w.test_pages().len(), said_in_grip(w)));
+            press(VK_T, true, true, false);
+            press(VK_T, true, true, false);
+            Some(1500)
+        }
+        415 => {
+            log(format!("after two undos {}", w.test_pages().len()));
+            shot("a6-back");
+            for _ in 0..12 {
+                press(VK_T, true, true, false);
+            }
+            Some(1500)
+        }
+        416 => {
+            log(format!("nothing left: said {}", said_in_grip(w)));
+            // An extension's side panel beside a page, then developer tools before it.
+            let id = w.test_pages()[0].id;
+            w.test_core(|c| c.focus(id));
+            t.other.set(id);
+            t.search.set(drawer_window("An extension's side panel"));
+            w.answer("side", id, &format!("{{\"window\":{}.0,\"extension\":\"none\",\"name\":\"Reading Notes\"}}", t.search.get()));
+            Some(1200)
+        }
+        417 => {
+            let id = t.other.get();
+            log(format!("side {:?}", w.test_with(|st| st.drawer_state(tsubasa_win::devtools::Kind::Side, id).to_string())));
+            shot("a7-side");
+            w.answer("devtools", id, &format!("{{\"window\":{}}}", drawer_window("Elements  Console  Sources  Network")));
+            Some(1300)
+        }
+        418 => {
+            let id = t.other.get();
+            log(format!("tools {:?} side {:?}", w.test_with(|st| st.devtools_state(id).to_string()), w.test_with(|st| st.drawer_state(tsubasa_win::devtools::Kind::Side, id).to_string())));
+            shot("a8-side-and-tools");
+            w.answer("devtools", id, r#"{"window":0}"#);
+            Some(1300)
+        }
+        419 => {
+            let id = t.other.get();
+            log(format!("tools gone {:?} side {:?}", w.test_with(|st| st.devtools_state(id).to_string()), w.test_with(|st| st.drawer_state(tsubasa_win::devtools::Kind::Side, id).to_string())));
+            w.answer("side", id, r#"{"window":0}"#);
+            Some(1300)
+        }
+        420 => {
+            log(format!("drawers left: {:?}", w.test_with(|st| (st.devtools.len(), st.sides.len()))));
+            // A page by its grip: the grip opens, its dots take it along the strip.
+            let id = t.other.get();
+            let r = hit_rect(|h| *h == Hit::Grip(id))?;
+            w.test_hover(r.cx(), r.cy());
+            Some(400)
+        }
+        421 => {
+            let id = t.other.get();
+            let r = hit_rect(|h| *h == Hit::GripMove(id))?;
+            shot("a9-grip");
+            log(format!("order {:?}", w.test_pages().iter().map(|p| p.id).collect::<Vec<_>>()));
+            w.test_with(|st| {
+                st.press(r.cx(), r.cy());
+                for i in 1..=6 {
+                    st.pointer = (r.cx() + i as f32 * 60.0, r.cy() + 20.0);
+                    st.drag(r.cx() + i as f32 * 60.0, r.cy() + 20.0);
+                }
+            });
+            w.frame_now();
+            Some(700)
+        }
+        422 => {
+            log(format!("moving {:?}", w.test_with(|st| st.moving_state().to_string())));
+            shot("b0-moving");
+            w.test_with(|st| st.release(700.0, 40.0, false));
+            w.frame_now();
+            Some(900)
+        }
+        423 => {
+            log(format!("moved {:?}, order {:?}", w.test_with(|st| st.moving_state().to_string()), w.test_pages().iter().map(|p| p.id).collect::<Vec<_>>()));
+            shot("b1-moved");
+            // Taken again and Esc: back where it was.
+            let id = t.other.get();
+            w.test_with(|st| {
+                st.begin_move(id, (300.0, 30.0));
+                st.move_to(20.0, 60.0);
+            });
+            w.frame_now();
+            Some(500)
+        }
+        424 => {
+            log(format!("moving again {:?}", w.test_with(|st| st.moving_state().to_string())));
+            press(VK_ESCAPE, false, false, false);
+            w.frame_now();
+            Some(900)
+        }
+        425 => {
+            log(format!("after Esc {:?}, order {:?}", w.test_with(|st| st.moving_state().to_string()), w.test_pages().iter().map(|p| p.id).collect::<Vec<_>>()));
+            // The last time ended in a crash.
+            w.test_with(|st| {
+                let file = st.prefs.folder().unwrap_or_default().join("Crash.txt");
+                let _ = std::fs::write(file, "Tsubasa 0.1.0\nWindows 10.0.26200\nAccess violation 0xc0000005\n\nThread of the browser's own\n 0  chrome.dll + 0x1a2b3c\n 1  chrome.dll + 0x4d5e6f\n 2  tsubasa_win.dll + 0x9988\n 3  user32.dll + 0x1234\n\nchrome.dll 6950A1B2\ntsubasa_win.dll 694F0011\n");
+                st.crashes_ready();
+            });
+            w.frame_now();
+            Some(500)
+        }
+        426 => {
+            shot("b2-crash-in-bar");
+            w.test_with(|st| st.show_crash());
+            w.frame_now();
+            Some(400)
+        }
+        427 => {
+            shot("b3-crash-report");
+            let r = hit_rect(|h| *h == Hit::Act(tsubasa_win::ui::key("ask/no")))?;
+            w.test_click(r.cx(), r.cy());
+            w.frame_now();
+            Some(400)
+        }
+        428 => {
+            log(format!("not reported: {:?}, its file left: {:?}", w.test_with(|st| st.crash.is_none()), w.test_with(|st| st.prefs.folder().unwrap_or_default().join("Crash.txt").exists())));
+            w.test_with(|st| {
+                st.set_app_icon(5);
+                st.open_settings("general");
+            });
+            w.frame_now();
+            w.test_with(|st| {
+                st.pointer = (800.0, 500.0);
+                st.wheel(-9.0, 0.0);
+            });
+            w.frame_now();
+            Some(500)
+        }
+        429 => {
+            log(format!("icon {:?}", w.test_with(|st| (st.app_icon(), st.icons.len()))));
+            shot("b4-app-icon");
+            // What a screen reader finds, asked from another thread as one would.
+            let (hwnd, dir) = w.test_with(|st| (st.hwnd.0 as isize, st.prefs.folder().unwrap_or_default())).unwrap_or_default();
+            let _ = std::fs::remove_file(dir.join("read.txt"));
+            std::thread::spawn(move || {
+                let _ = std::fs::write(dir.join("read.txt"), read_aloud(hwnd).unwrap_or_else(|e| format!("FAILED {e}")));
+            });
+            Some(4000)
+        }
+        430 => {
+            let dir = w.test_with(|st| st.prefs.folder().unwrap_or_default()).unwrap_or_default();
+            log(format!("read aloud: {}", std::fs::read_to_string(dir.join("read.txt")).unwrap_or("FAILED: nothing yet".into())));
+            log(format!("the icon after pressing Sky there: {:?}", w.test_with(|st| st.app_icon())));
+            w.test_with(|st| st.close_settings());
+            None
+        }
         _ => None,
     }
 }
+
+/// The words in a grip just now.
+fn said_in_grip(w: &Win) -> String { format!("{:?}", w.test_with(|st| st.ev.note.as_ref().map(|n| n.text.clone())).flatten()) }
 
 /// Where the chat stands, for the log.
 fn chat(when: &str, log: &dyn Fn(String)) {
@@ -795,4 +1065,39 @@ fn agent(port: u16, out: &str, say: &dyn Fn(String)) {
     }
     say(format!("{} the watch fired", if fired { "ok" } else { "FAILED" }));
     go(&mut p, "nonsense", &[], "unknown command");
+}
+
+/// A plain window that stands in for a page's in a drawer.
+fn drawer_window(text: &str) -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let text = windows::core::HSTRING::from(text);
+    unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, windows::core::w!("EDIT"), &text, WS_POPUP | WINDOW_STYLE(ES_MULTILINE as u32), 0, 0, 400, 300, None, None, None, None) }.unwrap_or_default().0 as isize
+}
+
+/// Everything UI Automation finds in the window; then presses the icon "Sky".
+fn read_aloud(hwnd: isize) -> windows::core::Result<String> {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Accessibility::*;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let a: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        let root = a.ElementFromHandle(windows::Win32::Foundation::HWND(hwnd as *mut _))?;
+        let all = root.FindAll(TreeScope_Children, &a.CreateTrueCondition()?)?;
+        let mut out = format!("{} in {:?}", all.Length()?, root.CurrentName()?.to_string());
+        let mut sky = None;
+        for i in 0..all.Length()? {
+            let e = all.GetElement(i)?;
+            let (name, r) = (e.CurrentName()?.to_string(), e.CurrentBoundingRectangle()?);
+            let on = e.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).and_then(|t| t.CurrentToggleState()).map(|t| if t == ToggleState_On { " on" } else { " off" }).unwrap_or("");
+            out += &format!("\n  {} {name:?}{on} {},{} {}x{}", e.CurrentControlType()?.0 - 50000, r.left, r.top, r.right - r.left, r.bottom - r.top);
+            if name == "Sky" {
+                sky = Some(e);
+            }
+        }
+        match sky {
+            Some(e) => e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?.Invoke()?,
+            None => out += "\nFAILED: no Sky",
+        }
+        Ok(out)
+    }
 }

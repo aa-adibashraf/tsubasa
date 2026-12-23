@@ -30,6 +30,8 @@ struct Probe {
 
 thread_local! {
     static PROBE: RefCell<Option<std::rc::Rc<Probe>>> = const { RefCell::new(None) };
+    /// The private window opened last, for a script's `private` steps.
+    static PRIVATE: Cell<*const Win> = const { Cell::new(std::ptr::null()) };
 }
 
 /// Starts the self test if the environment asks for one (after the store is open).
@@ -38,6 +40,16 @@ pub fn maybe_start(w: &Win) {
     let _ = std::fs::create_dir_all(&out);
     PROBE.with(|p| *p.borrow_mut() = Some(std::rc::Rc::new(Probe { out, step: Cell::new(0), log: RefCell::new(vec![]) })));
     later(w.hwnd, 3000);
+}
+
+/// A private window opened.
+pub fn maybe_start_private(w: &Win) { PRIVATE.with(|p| p.set(w)); }
+
+/// A window went.
+pub fn gone(w: &Win) {
+    if PRIVATE.with(|p| p.get()) == w as *const Win {
+        PRIVATE.with(|p| p.set(std::ptr::null()));
+    }
 }
 
 /// A line in the self test's log from anywhere in the interface (nothing without a test).
@@ -428,11 +440,23 @@ fn geometry(w: &Win, p: &Probe) -> bool {
 /// gives beyond pages. `open <url>`, `wait <ms>`, `shot <name>`, `act <control>`, `ask <what>
 /// [json]` (about the page in front), `key [ctrl+][alt+][shift+]<vk in hex>`, `site`, `downloads`,
 /// `mini <url>`, `minikey [ctrl+]<vk>`, `minitype <text>`, `minishot <name>` (the mini window's),
-/// `extensions`, `settings [page]`, `import`, `developer <n>`, `said` (what the browser last told).
-fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&str), log: &dyn Fn(String)) -> Option<u32> {
+/// `grab <x>`, `hold <x>`, `drop` (the front page along the strip), `drawers` (beside it), `crash`, `crashed` (its report, the next time), `type <text>`, `reader`, `show <n>` (the core's Show), `pages`, `rows` (the panel's), `note` (words in
+/// a grip), `close`, `private <step>` (in the private window), `extensions`, `settings [page]`, `import`, `developer <n>`, `said` (what the browser last told).
+fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&Win, &str), log: &dyn Fn(String)) -> Option<u32> {
     let text = std::fs::read_to_string(file).unwrap_or_default();
     let line = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).nth(n as usize)?;
-    let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let (mut verb, mut rest) = line.split_once(' ').unwrap_or((line, ""));
+    let mut w = w;
+    if verb == "private" {
+        match PRIVATE.with(|p| unsafe { p.get().as_ref() }) {
+            Some(p) => w = p,
+            None => {
+                log(format!("> {line}: no private window"));
+                return Some(100);
+            }
+        }
+        (verb, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+    }
     let rest = rest.trim();
     let front = w.test_pages().iter().find(|p| p.flags & crate::core::PAGE_FOCUSED != 0).map_or(0, |p| p.id);
     log(format!("> {line} (page {front})"));
@@ -457,7 +481,51 @@ fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&str), log: &dyn Fn(Str
             log(format!("  mini {}: {} {}", rest, save_window_png(h, &format!("{dir}\\{rest}.png")), w.test_with(|st| st.mini_state().to_string()).unwrap_or_default()));
         }
         "wait" => wait = rest.parse().unwrap_or(1000),
-        "shot" => shot(rest),
+        "shot" => shot(w, rest),
+        "type" => w.test_type(rest),
+        "close" => unsafe {
+            let _ = PostMessageW(Some(w.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        },
+        "grab" | "hold" | "drop" => {
+            let x = rest.parse().unwrap_or(0.0);
+            w.with(|st| match verb {
+                "grab" => {
+                    // (The person's own pointer may be over the window, its button up.)
+                    st.ui.hold = true;
+                    st.picture_for_move();
+                    st.begin_move(front, (x, 20.0));
+                }
+                "hold" => st.move_to(x, 40.0),
+                _ => st.end_move(true),
+            });
+            w.frame_now();
+            log(format!("  moving {}", w.test_with(|st| st.moving_state().to_string()).unwrap_or_default()));
+        }
+        // As a mistake in the browser would.
+        "crash" => unsafe { std::ptr::null_mut::<u8>().write_volatile(1) },
+        "crashed" => {
+            log(format!("  {}", w.test_with(|st| st.crash.as_ref().map(|c| format!("{}\n{}", c.when, c.text))).flatten().unwrap_or("no report".into())));
+            w.with(|st| st.show_crash());
+        }
+        "drawers" => {
+            use crate::devtools::Kind;
+            log(format!("  tools {:?} side {:?}", w.test_with(|st| st.drawer_state(Kind::Tools, front).to_string()), w.test_with(|st| st.drawer_state(Kind::Side, front).to_string())));
+        }
+        "reader" => drop(w.with(|st| st.toggle_reader(front))),
+        "show" => drop(w.with(|st| st.show(rest.parse().unwrap_or(0)))),
+        "pages" => {
+            for p in w.test_pages() {
+                log(format!("  page {} '{}' {} flags {} bookmarked {:?} reading {:?}", p.id, p.title, p.url, p.flags, w.test_with(|st| st.bookmarked(p.id)).flatten(), w.test_with(|st| st.ev.reading.contains(&p.id))));
+            }
+        }
+        "rows" => {
+            let (info, rows) = w.test_panel();
+            log(format!("  panel open {} scope {} query '{}'", info.open, info.scope, info.query));
+            for r in rows.iter().take(12) {
+                log(format!("    {} '{}' '{}'", r.kind, r.title, r.sub));
+            }
+        }
+        "note" => log(format!("  note: {:?}", w.test_with(|st| st.ev.note.as_ref().map(|n| n.text.clone())).flatten())),
         "act" => log(format!("  there: {}", w.test_act(rest))),
         "ask" => {
             let (what, json) = rest.split_once(' ').unwrap_or((rest, "{}"));
@@ -466,7 +534,7 @@ fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&str), log: &dyn Fn(Str
         }
         "key" => {
             let vk = u16::from_str_radix(rest.rsplit('+').next().unwrap_or(""), 16).unwrap_or(0);
-            log(format!("  taken: {}", w.test_key(vk, rest.contains("ctrl+"), rest.contains("alt+"), rest.contains("shift+"))));
+            log(format!("  taken: {}", w.test_key(vk, rest.contains("ctrl+"), rest.contains("shift+"), rest.contains("alt+"))));
         }
         "site" => drop(w.with(|st| st.open_site(front))),
         "downloads" => drop(w.with(|st| st.open_downloads())),
@@ -484,7 +552,7 @@ fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&str), log: &dyn Fn(Str
                 serde_json::json!({
                     "can": can, "site": ex.site.get(&front), "blocked": ex.blocked.get(&front), "media": ex.media, "downloads": ex.downloads,
                     "extensions": ex.extensions, "engines": ex.engines, "developer": ex.developer.get(&front), "hover": ex.hover.as_ref().map(|h| &h.1),
-                    "images": images, "devtools": st.devtools_state(front), "import": st.import_state(),
+                    "images": images, "devtools": st.devtools_state(front), "side": st.drawer_state(crate::devtools::Kind::Side, front), "import": st.import_state(),
                 })
                 .to_string()
             });
@@ -496,7 +564,7 @@ fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&str), log: &dyn Fn(Str
 }
 
 fn run_step(w: &Win, p: &Probe, n: u32) -> Option<u32> {
-    let shot = |name: &str| {
+    let shot_of = |w: &Win, name: &str| {
         w.frame_now();
         if real() {
             unsafe {
@@ -510,10 +578,11 @@ fn run_step(w: &Win, p: &Probe, n: u32) -> Option<u32> {
         p.log.borrow_mut().push(format!("  pages id:flags {}", ps.join(" ")));
         p.log.borrow_mut().push(format!("shot {name}: {} | pages fill columns: {g}", if ok { "ok" } else { "failed" }));
     };
+    let shot = |name: &str| shot_of(w, name);
     let log = |s: String| p.log.borrow_mut().push(s);
     let pages = |w: &Win| w.test_pages();
     if let Ok(script) = std::env::var("TSUBASA_SELFTEST_SCRIPT") {
-        return run_script(w, &script, n, &shot, &log);
+        return run_script(w, &script, n, &shot_of, &log);
     }
     match n {
         0 => {

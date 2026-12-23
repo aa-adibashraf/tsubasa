@@ -747,7 +747,7 @@ impl State {
                 }
                 self.agents.inflight.remove(&tab);
                 self.agent_tab(tab, false);
-                self.out.push_back(Out::Close(tab));
+                self.close_quietly(tab);
                 self.agent_forget(tab);
                 said(self, Ok("closed".into()));
             }
@@ -1198,7 +1198,7 @@ impl State {
     // --- The page's menu ---
 
     pub fn agent_items(&mut self, p: &Page) -> Vec<Item> {
-        if !self.agents_there() || self.core.settings().0.agent_pages == 2 || self.agent_own(p.id) {
+        if self.ev.private || !self.agents_there() || self.core.settings().0.agent_pages == 2 || self.agent_own(p.id) {
             return vec![];
         }
         let id = p.id;
@@ -1224,7 +1224,7 @@ impl State {
                 let detail = if a.connected { "Connected: it can use Tsubasa." } else { a.detail };
                 row(name, detail, Control::Button(if a.connected { "Connected" } else { "Connect" }.into(), !a.connected && setup::cli().is_some(), Rc::new(move |st| {
                     if let Err(e) = setup::connect(name) {
-                        st.ask(Ask { title: format!("Couldn\u{2019}t connect {name}"), detail: e, yes: "OK".into(), danger: false, act: Rc::new(|_| {}), no: None });
+                        st.ask(Ask { title: format!("Couldn\u{2019}t connect {name}"), detail: e, yes: "OK".into(), danger: false, act: Rc::new(|_| {}), no: None, ..Default::default() });
                     }
                 })))
             })
@@ -1258,6 +1258,7 @@ impl State {
                     danger: to == 2,
                     act: Rc::new(move |st| st.core.set(which, to as u32)),
                     no: None,
+                    ..Default::default()
                 });
             }))
         };
@@ -1448,7 +1449,7 @@ pub fn pill(st: &mut State, at: Option<R>) -> f32 {
 }
 
 /// "2026-12-23 09:41", by this computer's clock ("" for no time).
-fn local_time(t: f64) -> String {
+pub fn local_time(t: f64) -> String {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     if t <= 0.0 {

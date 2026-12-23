@@ -39,6 +39,8 @@ pub struct Extras {
     /// A link under the pointer in a page: its address.
     pub hover: Option<(u64, String)>,
     pub images: HashMap<String, ID2D1Bitmap1>,
+    /// Pages pictured since a grip was pressed (moving.rs).
+    pub pictured: std::collections::HashSet<u64>,
     /// Pinned sites whose icons were asked for.
     pub icons: HashSet<String>,
     /// The dock page whose preview shows, and since when it last did.
@@ -108,10 +110,20 @@ impl State {
             }
             "extensions" => self.ex.extensions = v.as_array().cloned().unwrap_or_default(),
             "engines" => self.ex.engines = v,
+            "bookmark" => self.bookmark_said(tab, &v),
+            "bookmarks" => self.bookmarks_said(&v),
+            "undo-close" => self.undone(v["back"] == true),
+            "may-sleep" => self.may_sleep_said(&v),
+            // Chrome's own New Tab, Reopen Closed Tab and Bookmark This Tab.
+            "new-page" => self.core.panel_open(false),
+            "reopen" => self.core.undo_close(),
+            "bookmark-page" => self.toggle_bookmark(tab),
+            "preload" => self.ev.preloads = v["on"].as_bool(),
             "developer" => {
                 self.ex.developer.insert(tab, v);
             }
             "devtools" => self.devtools_said(tab, &v),
+            "side" => self.side_said(tab, &v),
             "protocol" => self.protocol_answered(v),
             "protocol-event" => self.protocol_event(tab, v),
             "import-sources" => self.import_sources(v),
@@ -133,6 +145,9 @@ impl State {
 
     pub fn image_in(&mut self, what: &str, key: &str, bgra: &[u8], w: u32, h: u32) {
         let k = format!("{what}/{key}");
+        if let ("snapshot", Ok(id)) = (what, key.parse()) {
+            self.ex.pictured.insert(id);
+        }
         match if bgra.is_empty() { None } else { self.g.bitmap(bgra, w, h) } {
             Some(b) => self.ex.images.insert(k, b),
             None => self.ex.images.remove(&k),
@@ -142,6 +157,9 @@ impl State {
     /// A page went: what was known of it goes too.
     pub fn forget_page(&mut self, tab: u64) {
         self.ex.site.remove(&tab);
+        self.ev.marks.remove(&tab);
+        self.ev.marked_at.remove(&tab);
+        self.ev.reading.remove(&tab);
         self.ex.held.remove(&tab);
         self.ex.blocked.remove(&tab);
         self.ex.developer.remove(&tab);

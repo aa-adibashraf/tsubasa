@@ -53,6 +53,8 @@ pub struct Page {
     /// Room beside it for its developer tools: this frame's, and once settled.
     pub dev: f32,
     pub dev_w: f32,
+    /// How much of `dev_w` is an extension's side panel (after the developer tools).
+    pub side_w: f32,
     pub alpha: f32,
     pub width: u32,
     pub audio: u32,
@@ -213,6 +215,7 @@ impl Core {
                 content_w: p.content_w,
                 dev: p.dev,
                 dev_w: p.dev_w,
+                side_w: p.side_w,
                 alpha: p.alpha,
                 width: p.width,
                 audio: p.audio,
@@ -269,6 +272,39 @@ impl Core {
         }
         Some(Command { kind: c.kind, id: c.id, text: s(c.text), partition: c.partition, title: s(c.title) })
     }
+
+    // --- What was closed, bookmarks, private windows, sleep ---
+    /// Commands this browser can't do ("Rewind,CutOut"): not offered.
+    pub fn without(&self, commands: &str) {
+        let t = c(commands);
+        tsubasa_core_without(self.0, t.as_ptr())
+    }
+    pub fn undo_close(&self) { tsubasa_core_undo_close(self.0) }
+    /// The browser was asked for the closed page: true when it didn't come.
+    pub fn undo_done(&self) -> bool { tsubasa_core_undo_done(self.0) != 0 }
+    /// How many pages the person closed since last asked, and whether one was pinned.
+    pub fn closed_note(&self) -> (u32, bool) {
+        let mut pinned = 0u32;
+        let n = tsubasa_core_closed_note(self.0, &mut pinned);
+        (n, pinned != 0)
+    }
+    /// The bookmarks matching `query`: each one's title, address and folder.
+    pub fn panel_bookmarks(&self, query: &str, items: &[(String, String, String)]) {
+        let q = c(query);
+        let strings: Vec<[CString; 3]> = items.iter().map(|(t, u, f)| [c(t), c(u), c(f)]).collect();
+        let raw: Vec<TsubasaSuggestion> =
+            strings.iter().map(|[t, u, f]| TsubasaSuggestion { title: t.as_ptr(), url: u.as_ptr(), search: 0, visits: 0, time: 0.0, day: f.as_ptr() }).collect();
+        unsafe { tsubasa_core_panel_bookmarks(self.0, q.as_ptr(), raw.as_ptr(), raw.len() as u32) }
+    }
+    /// The pages that may go to sleep by themselves.
+    pub fn may_sleep(&self) -> Vec<u64> {
+        let mut buf = vec![0u64; 1024];
+        let n = unsafe { tsubasa_core_may_sleep(self.0, buf.as_mut_ptr(), 1024) } as usize;
+        buf.truncate(n);
+        buf
+    }
+    /// Makes this a private window's core, set up as `main` is.
+    pub fn private(&self, main: &Core) { tsubasa_core_private(self.0, main.0) }
 
     pub fn tab_add(&self, id: u64, append: bool, active: bool) { tsubasa_core_tab_add(self.0, id, u32::from(append), u32::from(active)) }
     pub fn tab_remove(&self, id: u64) { tsubasa_core_tab_remove(self.0, id) }
@@ -342,6 +378,8 @@ impl Core {
         tsubasa_core_open_mini(self.0, t.as_ptr())
     }
     pub fn unfloat_into(&self, id: u64, space: u32) { tsubasa_core_unfloat_into(self.0, id, space) }
+    /// Everything where it's going, at once.
+    pub fn arrive(&self) { tsubasa_core_arrive(self.0) }
     pub fn go(&self, id: u64) { tsubasa_core_go(self.0, id) }
     pub fn recent(&self) -> Vec<u64> {
         let mut buf = vec![0u64; 512];
@@ -381,8 +419,8 @@ impl Core {
         PanelInfo { open: p.open != 0, addr: p.addr, scope: p.scope, sel: p.sel, show_pins: p.show_pins != 0, query: s(p.query), anywhere: p.anywhere }
     }
     pub fn panel_rows(&self) -> Vec<Row> {
-        let mut buf: Vec<TsubasaPanelRow> = Vec::with_capacity(256);
-        let n = (unsafe { tsubasa_core_panel_rows(self.0, buf.as_mut_ptr(), 256) } as usize).min(256);
+        let mut buf: Vec<TsubasaPanelRow> = Vec::with_capacity(400);
+        let n = (unsafe { tsubasa_core_panel_rows(self.0, buf.as_mut_ptr(), 400) } as usize).min(400);
         unsafe { buf.set_len(n) };
         buf.iter()
             .map(|r| Row {
@@ -510,6 +548,8 @@ impl Core {
     /// A page one place left (-1) or right (1).
     pub fn page_shift(&self, id: u64, by: i32) -> bool { tsubasa_core_page_shift(self.0, id, by) != 0 }
     pub fn tab_devtools_drag(&self, id: u64, width: f32) { tsubasa_core_tab_devtools_drag(self.0, id, width) }
+    pub fn tab_side_drag(&self, id: u64, width: f32) { tsubasa_core_tab_side_drag(self.0, id, width) }
+    pub fn tab_side(&self, id: u64, width: f32) { tsubasa_core_tab_side(self.0, id, width) }
     pub fn tab_devtools(&self, id: u64, width: f32) { tsubasa_core_tab_devtools(self.0, id, width) }
     pub fn shield_site(&self, url: &str, on: bool) {
         let u = c(url);

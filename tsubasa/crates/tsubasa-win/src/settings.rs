@@ -21,6 +21,7 @@ const PAGE_W: f32 = 640.0;
 const HEIGHT: f32 = 680.0;
 const RADIUS: f32 = 20.0;
 const INSET: f32 = 24.0;
+const SLEEP_HOURS: [u32; 5] = [1, 3, 12, 24, 0];
 
 pub const GITHUB: &str = "https://github.com/aa-adibashraf/tsubasa";
 pub const CHANGELOG: &str = "https://tsubasa.download/changelog";
@@ -125,6 +126,9 @@ pub fn shell_open(what: &str) {
     }
 }
 
+/// A section by its place in the list ("": whichever was open).
+pub fn section_name(i: usize) -> &'static str { SECTIONS.get(i).map_or("", |s| s.name) }
+
 impl State {
     pub fn bar_shows(&self, item: &str) -> bool { self.prefs.on(&format!("bar.{item}"), true) }
 
@@ -134,6 +138,11 @@ impl State {
     }
 
     pub fn open_settings(&mut self, section: &str) {
+        if self.ev.private {
+            self.close_pop();
+            self.core.panel_close();
+            return crate::win::main_settings(SECTIONS.iter().position(|s| s.name == section).unwrap_or(usize::MAX));
+        }
         self.close_pop();
         self.core.panel_close();
         self.overview = false;
@@ -252,6 +261,15 @@ impl State {
             );
         }
         web.push(row("Block ads and trackers", "Turn it off for one site from its card, under the page\u{2019}s grip.", toggle(14, s.shield != 0)).words("shield ublock adblock"));
+        if let Some(on) = self.ev.preloads {
+            web.push(
+                row("Preload pages", "Gets links you\u{2019}re likely to open ready ahead of the click. Those sites may see a visit you don\u{2019}t make.", Control::Switch(on, true, Rc::new(|st, on| {
+                    st.ask_host("preload", 0, json!({"on": on}));
+                    st.ev.preloads = Some(on);
+                })))
+                .words("preload prefetch prerender preconnect faster speed privacy links predict"),
+            );
+        }
         web.push(row("Everything else", "Privacy, permissions, languages and the rest are the browser\u{2019}s own.", button("Browser Settings\u{2026}", |st| {
             st.close_settings();
             st.out.push_back(Out::BrowserPage(0));
@@ -283,6 +301,17 @@ impl State {
                 vec![
                     row("Recent pages", "What Ctrl+Tab goes through.", choose(10, &["This space", "Every space"], &[0, 1], s.switcher_all_spaces)).words("switcher"),
                     row("Asleep pages wake", "Moving to one shows it; it loads when it wakes.", choose(13, &["When focused", "When clicked"], &[1, 0], s.wake_on_focus)),
+                    row(
+                        "Unused pages go to sleep",
+                        "After this long out of sight, to free memory. Not pinned pages, or ones with sound, a call or something typed.",
+                        Control::Pick(
+                            titles(&["After an hour", "After 3 hours", "After 12 hours", "After a day", "Never"]),
+                            SLEEP_HOURS.iter().position(|h| *h == s.sleep_hours).unwrap_or(1),
+                            self.can("may-sleep"),
+                            Rc::new(|st, i| st.core.set(21, SLEEP_HOURS[i])),
+                        ),
+                    )
+                    .words("sleep asleep memory saver idle unused automatic hours battery ram"),
                     row("Search from anywhere", self.hotkey_detail(), button(&self.hotkey_label(), State::hotkey_pressed)).words("shortcut global hotkey anywhere spotlight launcher command panel"),
                     row(
                         "Its links and searches open in",
@@ -292,6 +321,7 @@ impl State {
                 ],
             ),
             group("Web", web),
+            group("Look", vec![row("App icon", "Shown on the taskbar while Tsubasa is open.", crate::appicon::picker()).words("app icon taskbar colour color sky midnight amethyst rose sunset jade graphite noir")]),
             group("The bar\u{2019}s right group", bar),
         ]
     }
@@ -435,15 +465,20 @@ impl State {
     }
 
     fn about_page(&mut self) -> Vec<Group> {
+        let mut tsubasa: Vec<Row> = self.crash.iter().map(|c| row("Tsubasa quit unexpectedly", &format!("{}. See the report, and send it if you like.", c.when), button("See Report\u{2026}", |st| {
+            st.close_settings();
+            st.show_crash();
+        })).words("crash report")).collect();
         let version = self.ex.engines["version"].as_str().map(|v| format!("{} \u{B7} Chromium {v}", env!("CARGO_PKG_VERSION"))).unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
+        tsubasa.extend([
+            row("Version", "", Control::Text(version)),
+            row("What\u{2019}s new", "Every version of Tsubasa and what changed in it.", button("See What\u{2019}s New", |st| st.open_page(CHANGELOG))).words("changelog update release notes"),
+        ]);
         let k = |t: &'static str, keys: &[&'static str]| row(t, "", Control::Keys(keys.to_vec())).words("keyboard shortcuts keys");
         vec![
             group(
                 "Tsubasa",
-                vec![
-                    row("Version", "", Control::Text(version)),
-                    row("What\u{2019}s new", "Every version of Tsubasa and what changed in it.", button("See What\u{2019}s New", |st| st.open_page(CHANGELOG))).words("changelog update release notes"),
-                ],
+                tsubasa,
             ),
             group(
                 "Open source",
@@ -491,7 +526,7 @@ impl State {
         } else {
             (format!("Use the shared logins in {}?", s.name), format!("{pages} with the shared logins. This space\u{2019}s own logins are kept for when you turn this on again."))
         };
-        self.ask(Ask { title, detail, yes: if on { "Turn On".into() } else { "Turn Off".into() }, danger: false, act: Rc::new(move |st| st.core.space_isolate(i, on)), no: None });
+        self.ask(Ask { title, detail, yes: if on { "Turn On".into() } else { "Turn Off".into() }, danger: false, act: Rc::new(move |st| st.core.space_isolate(i, on)), no: None, ..Default::default() });
     }
 
     fn clear_logins_ask(&mut self, i: u32) {
@@ -509,6 +544,7 @@ impl State {
                 }
             }),
             no: None,
+            ..Default::default()
         });
     }
 }

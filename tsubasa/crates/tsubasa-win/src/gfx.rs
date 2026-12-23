@@ -83,6 +83,9 @@ pub struct Gfx {
     ellipsis: RefCell<HashMap<(Font, u32), IDWriteInlineObject>>,
     layouts: RefCell<HashMap<(String, Font, u32, u32), IDWriteTextLayout>>,
     brush: ID2D1SolidColorBrush,
+    /// The words drawn and where, while something reads them (access.rs).
+    pub said: RefCell<Option<Vec<(R, String)>>>,
+    clips: RefCell<Vec<R>>,
     pub ui_family: Vec<u16>,
     pub icon_family: Vec<u16>,
 }
@@ -125,6 +128,8 @@ impl Gfx {
             let ui_family = w(if has("Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" });
             let icon_family = w(if has("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" });
             Ok(Gfx {
+                said: RefCell::new(None),
+                clips: RefCell::new(vec![]),
                 d3d,
                 dxgi_factory,
                 d2d_factory,
@@ -307,6 +312,7 @@ impl Gfx {
         if text.is_empty() || r.w <= 1.0 || c.3 <= 0.0 {
             return;
         }
+        self.say(text, r);
         let l = self.layout(text, font, size, r.w, r.h);
         unsafe {
             let _ = l.SetTextAlignment(match align {
@@ -323,6 +329,7 @@ impl Gfx {
         if text.is_empty() || r.w <= 1.0 {
             return;
         }
+        self.say(text, r);
         let wide: Vec<u16> = text.encode_utf16().collect();
         unsafe {
             let Ok(l) = self.dwrite.CreateTextLayout(&wide, &self.format(font, size), r.w, r.h.max(1.0)) else { return };
@@ -390,8 +397,23 @@ impl Gfx {
         self.text(glyph.encode_utf8(&mut buf), r, Font::Icon, size, c, Align::Center);
     }
 
-    pub fn clip(&self, r: R) { unsafe { self.ctx.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) } }
-    pub fn unclip(&self) { unsafe { self.ctx.PopAxisAlignedClip() } }
+    pub fn clip(&self, r: R) {
+        self.clips.borrow_mut().push(r);
+        unsafe { self.ctx.PushAxisAlignedClip(&r.d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) }
+    }
+    pub fn unclip(&self) {
+        self.clips.borrow_mut().pop();
+        unsafe { self.ctx.PopAxisAlignedClip() }
+    }
+
+    /// Words drawn, for who reads them; not ones scrolled out of sight.
+    fn say(&self, text: &str, r: R) {
+        if let Some(said) = self.said.borrow_mut().as_mut() {
+            if self.clips.borrow().iter().all(|c| r.cy() >= c.y && r.cy() < c.y + c.h) {
+                said.push((r, text.into()));
+            }
+        }
+    }
 
     /// A clip to a rounded rectangle (a layer; pop with `pop_layer`).
     pub fn push_round_clip(&self, r: R, radius: f32) {

@@ -391,7 +391,7 @@ impl State {
         let close = move |st: &mut State, tab: u64| {
             st.agent_tab(tab, false);
             st.agents.own.remove(&tab);
-            st.out.push_back(crate::win::Out::Close(tab));
+            st.close_quietly(tab);
         };
         if mode == "fetch" {
             let open = self.core.pages(true).iter().find(|p| !p.has(PAGE_ASLEEP) && !p.has(PAGE_CLOSING) && site(&p.url) == origin).map(|p| p.id);
@@ -431,7 +431,7 @@ impl State {
     pub fn watch_items(&mut self, p: &Page) -> Vec<Item> {
         let mut m = vec![];
         let tab = p.id;
-        if self.can("script") {
+        if self.can("script") && !self.ev.private {
             m.push(Item::new("Watch this page\u{2026}", move |st| st.open_watch(tab)));
         }
         for w in self.watches.all.iter().filter(|w| text(w, "url") == p.url) {

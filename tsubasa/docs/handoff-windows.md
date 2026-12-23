@@ -312,6 +312,21 @@ player, pages' pictures (switcher, overview, dock, sleeping pages), downloads an
 bar, the developer menu and DevTools beside their page, import, page watches, boosts, the agent chat,
 and agents with `tsubasa-cli` over a named pipe.
 
+From the Mac's 17 commits up to 670d3d7 (2026-12-23), done here too: closed pages reopened with their
+history, bookmarks, private windows, Reader (`reader.rs`, the Mac's scripts), printing, preloading and
+unused pages going to sleep (`everyday.rs`), extensions' side panels (the drawer in `devtools.rs`),
+pages dragged by their grip (`moving.rs`), app icon colours (`appicon.rs`), crash
+reports (`crashes.rs`: Windows keeps none with the code in them, so Tsubasa writes its own, `Crash.txt`
+in the profile, and shows it the next time), extensions' sign-ins in Peek, and one window without
+Chrome's tips.
+
+Screen readers (`access.rs`, UI Automation): each frame's hit rectangles with the words drawn in them,
+gathered only once something has asked. A control that shows only a picture gets its words in
+`hit_words`, a switch its row's title. Sliders aren't there yet.
+
+Not yet: Memory (Rewind) and Cuttings, page translation, Tsubasa's own file picker. The core offers their commands only where a host has them
+(`tsubasa_core_without`).
+
 Left out: Apple Passwords, Touch ID passkeys, Sign in with Apple, Apple Intelligence titles, Sparkle.
 Still different: there's no update check.
 

@@ -285,7 +285,7 @@ fn shadow(st: &State, r: R, rad: f32) {
 pub fn front(st: &mut State) {
     let look = st.look;
     let rad = look.radius;
-    st.modal = st.panel.open && !st.searching() || st.pop.is_some() || st.switcher.is_some() || st.overview || st.sheet.is_some() || st.import.is_some() || st.chat.shown || st.ui.ask.is_some() || st.boosts.editor.is_some();
+    st.modal = st.panel.open && !st.searching() || st.pop.is_some() || st.switcher.is_some() || st.overview || st.sheet.is_some() || st.import.is_some() || st.chat.shown || st.ui.ask.is_some() || st.boosts.editor.is_some() || st.moving.is_some();
     let full = R::new(0.0, 0.0, st.w, st.h);
     if st.fullscreen.is_some() {
         st.modal = false;
@@ -357,7 +357,7 @@ pub fn front(st: &mut State) {
             }
             let Some(r) = st.page_frame(p) else { continue };
             // With its developer tools beside it there's no gap: a narrow line over both.
-            let tools = st.drawer(p).is_some();
+            let tools = st.drawer(crate::devtools::Kind::Tools, p).is_some() || st.drawer(crate::devtools::Kind::Side, p).is_some();
             let er = if tools { R::new(r.right() - 3.0, r.y + 48.0, 6.0, (r.h - 96.0).max(10.0)) } else { R::new(r.right(), r.y + 24.0, gap, (r.h - 48.0).max(10.0)) };
             if tools {
                 st.over_pages.push(er);
@@ -401,6 +401,7 @@ pub fn front(st: &mut State) {
         }
     }
 
+    crate::moving::draw(st);
     bar(st);
     crate::cards::hover_link(st);
     crate::pictures::preview(st);
@@ -506,9 +507,12 @@ fn grip(st: &mut State, p: &Page, r: R) {
     hit(st, take, Hit::Grip(id));
     st.over_pages.push(take);
     glass(st, gr, h / 2.0, true, ease * 0.6);
-    let g = &st.g;
     if ease < 0.35 {
         let a = 1.0 - ease / 0.35;
+        if let Some(n) = st.ev.note.clone().filter(|n| n.tab == id) {
+            return note(st, gr, &n, a);
+        }
+        let g = &st.g;
         for i in -1..=1 {
             g.circle(gr.cx() + i as f32 * 6.0, gr.cy(), 1.6, C::white(0.85 * a));
         }
@@ -530,7 +534,7 @@ fn grip(st: &mut State, p: &Page, r: R) {
     let finding = st.find.as_ref().is_some_and(|f| f.tab == id);
     let b = 28.0;
     let cy = gr.y;
-    let mut x = gr.x + 4.0;
+    let mut x = gr.x + 6.0;
     let btn = |st: &mut State, x: f32, glyph: char, h: Hit, size: f32| {
         let br = R::new(x, cy + 2.0, b, oh - 4.0);
         hit(st, br, h);
@@ -541,6 +545,15 @@ fn grip(st: &mut State, p: &Page, r: R) {
         find_bar(st, gr, a);
         return;
     }
+    // Six dots to drag the page by.
+    let handle = R::new(x, cy + 2.0, 18.0, oh - 4.0);
+    hit(st, handle, Hit::GripMove(id));
+    let ink = C::white(if st.hover == Hit::GripMove(id) { 0.9 } else { 0.55 } * a);
+    for i in 0..6 {
+        let (cx, cy) = ((i % 2) as f32 - 0.5, (i / 2) as f32 - 1.0);
+        st.g.circle(handle.cx() + cx * 5.2, handle.cy() + cy * 5.2, 1.35, ink);
+    }
+    x += 18.0;
     btn(st, x, I_BACK, Hit::GripBack(id), 12.0);
     x += b;
     btn(st, x, I_FORWARD, Hit::GripForward(id), 12.0);
@@ -590,6 +603,28 @@ fn grip(st: &mut State, p: &Page, r: R) {
     if p.audio != 0 {
         let _ = (I_VOLUME, I_MUTE);
     }
+}
+
+/// Words in the grip for a moment ("Bookmarked"): it opens out to them.
+fn note(st: &mut State, grip: R, n: &crate::everyday::Note, a: f32) {
+    let k = st.ease(crate::ui::key("note"), 1.0, 14.0);
+    let full = st.g.text_w(&n.text, Font::Semi, 12.0) + 46.0;
+    let (w, h) = (grip.w + (full - grip.w) * k, grip.h + (30.0 - grip.h) * k);
+    let r = R::new(grip.cx() - w / 2.0, grip.y, w, h);
+    st.over_pages.push(r);
+    st.g.round(r, h / 2.0, C(0.08, 0.08, 0.09, 0.94 * a));
+    st.g.stroke_round(r.inset(0.5, 0.5), h / 2.0 - 0.5, C::white(0.12 * a), 1.0);
+    if let Some(f) = &n.act {
+        let hh = crate::ui::act_rc(st, r, "note/act", f.clone());
+        if crate::ui::hover(st, hh) {
+            st.g.round(r, h / 2.0, C::white(0.08));
+        }
+    }
+    st.g.clip(r);
+    let ink = ((k - 0.4) / 0.6).clamp(0.0, 1.0) * a;
+    st.g.icon(n.glyph, R::new(r.cx() - full / 2.0 + 12.0, r.y, 18.0, h), 12.0, C::white(0.8 * ink));
+    st.g.text(&n.text, R::new(r.cx() - full / 2.0 + 34.0, r.y, full - 40.0, h), Font::Semi, 12.0, C::white(0.96 * ink), Align::Left);
+    st.g.unclip();
 }
 
 pub fn find_bar(st: &mut State, gr: R, a: f32) {
@@ -801,12 +836,24 @@ fn bar(st: &mut State) {
     .filter(|(k, w, _)| *w > 0.0 && st.bar_shows(k))
     .map(|(_, w, h)| (w, h))
     .collect();
-    let right_w = 2.0 + pins.len() as f32 * (it + 2.0) + widths.iter().map(|(w, _)| w + 2.0).sum::<f32>();
+    let crash_w = if st.crash.is_some() { it + st.g.text_w("Crash Report", Font::Medium, 12.0 * ui) + 10.0 } else { 0.0 };
+    let right_w = 2.0 + if crash_w > 0.0 { crash_w + 2.0 } else { 0.0 } + pins.len() as f32 * (it + 2.0) + widths.iter().map(|(w, _)| w + 2.0).sum::<f32>();
     let rg = R::new(st.w - 3.0 * bw - 8.0 - right_w, gy, right_w, gh);
     if right_w > 4.0 {
         glass(st, rg, gr, false, 0.0);
     }
     let mut x = rg.x + 2.0;
+    if crash_w > 0.0 {
+        let r = R::new(x, iy, crash_w, it);
+        let h = crate::ui::act(st, r, "bar/crash", |st| st.show_crash());
+        let orange = C(1.0, 0.62, 0.25, 1.0);
+        st.g.round(r, (it / 2.0).min(gr), orange.a(0.2));
+        item_fill(st, r, h);
+        st.g.icon('\u{E7BA}', R::new(r.x + (8.0 * ui).round(), r.y, (16.0 * ui).round(), r.h), 12.0 * ui, orange);
+        st.g.text("Crash Report", R::new(r.x + it, r.y, r.w - it, r.h), Font::Medium, 12.0 * ui, ink, Align::Left);
+        crate::ui::tip(st, h, "Tsubasa quit unexpectedly: see the report, and send it if you like");
+        x += crash_w + 2.0;
+    }
     for e in &pins {
         let id = e["id"].as_str().unwrap_or("").to_string();
         let r = R::new(x, iy, it, it);
@@ -1492,7 +1539,7 @@ pub fn panel(st: &mut State) {
     let max_list = (tall - (py - top) - input_h - pins_h - footer_h - 40.0).max(row_h * 3.0);
     let preview_w = if pw >= 700.0 { 300.0 } else { 0.0 };
     // Room for the preview's actions even with a result or two.
-    let min_list = if rows.is_empty() { 0.0 } else if preview_w > 0.0 { 230.0_f32.min(max_list) } else { row_h };
+    let min_list = if rows.is_empty() { 0.0 } else if preview_w > 0.0 { (if st.panel.scope >= 3 { 262.0_f32 } else { 230.0 }).min(max_list) } else { row_h };
     let list_h = content_h.min(max_list).max(min_list);
     let ph = input_h + pins_h + list_h + footer_h + if rows.is_empty() { 0.0 } else { 8.0 };
     let pr = R::new(px, py, pw, ph);
@@ -1517,7 +1564,8 @@ pub fn panel(st: &mut State) {
         st.g.text(&site, r, Font::Semi, 13.0, C::rgb(st.look.on_accent, 1.0), Align::Center);
         fx += w + 8.0;
     }
-    let scopes = ["All", "Pages", "Commands", "History"];
+    let scopes = ["All", "Pages", "Commands", "History", "Bookmarks"];
+    let scopes = &scopes[..if st.can("bookmarks") { 5 } else { 4 }];
     let mut scope_x = pr.right() - 18.0;
     if st.panel.addr == 0 {
         let seg: Vec<f32> = scopes.iter().map(|s| st.g.text_w(s, Font::Semi, 12.0) + 20.0).collect();
@@ -1543,6 +1591,8 @@ pub fn panel(st: &mut State) {
     }
     let field = st.field.clone();
     let placeholder = if st.panel.addr != 0 { "Enter an address" } else if st.site.is_some() { "Search the site" } else { "Search pages, commands, or type an address" };
+    // Next to the scopes there may not be room for all of it.
+    let placeholder = if placeholder.starts_with("Search pages") && st.g.text_w(placeholder, Font::Ui, 22.0) > scope_x - fx - 14.0 { "Search or type an address" } else { placeholder };
     let focused = st.focus == crate::win::Focus::Panel;
     let fr = R::new(fx, py + 8.0, (scope_x - fx - 14.0).max(40.0), input_h - 16.0);
     draw_field(st, &field, fr, 22.0, placeholder, focused, Hit::PanelField);
@@ -1711,7 +1761,13 @@ fn preview(st: &mut State, r: &Row, pv: R) {
         }
         3 => vec![("Run", "Enter")],
         6 => vec![("Copy", "Enter")],
-        7 | 8 => vec![("Open", "Enter"), ("In a new page", "Ctrl Enter"), ("In Peek", "Shift Enter")],
+        7 | 8 => {
+            let mut a = vec![("Open", "Enter"), ("In a new page", "Ctrl Enter"), ("In Peek", "Shift Enter")];
+            if r.kind == 7 && st.panel.scope >= 3 {
+                a.push((if st.panel.scope == 4 { "Remove" } else { "Delete" }, "Ctrl Backspace"));
+            }
+            a
+        }
         _ => vec![("Open", "Enter"), ("In a new page", "Ctrl Enter")],
     };
     let mut y = tile.bottom() + 70.0;

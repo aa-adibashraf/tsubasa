@@ -99,7 +99,7 @@ impl State {
         } else if parts.is_empty() {
             parts.push("Nothing new to bring in".into());
         }
-        self.ask(Ask { title, detail: format!("{}.", parts.join(", ")), yes: "Done".into(), danger: false, act: Rc::new(|_| {}), no: None });
+        self.ask(Ask { title, detail: format!("{}.", parts.join(", ")), yes: "Done".into(), danger: false, act: Rc::new(|_| {}), no: None, ..Default::default() });
     }
 
     /// What the self test looks at: the browsers offered, and whether it's working.

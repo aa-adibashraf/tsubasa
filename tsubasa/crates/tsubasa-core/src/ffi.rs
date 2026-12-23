@@ -567,6 +567,17 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
     kind
 }
 
+/// Commands this browser can't do, by name ("Rewind,CutOut", `panel::Cmd`'s): not listed in ⌘T, and
+/// their keys go on to the page. Each call replaces the last.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_without(p: *mut TsubasaCore, commands: *const c_char) {
+    if let Some(c) = core(p) {
+        let names: Vec<&str> = cstr(commands).unwrap_or("").split(',').map(str::trim).collect();
+        c.r.m.without = COMMANDS.iter().map(|x| x.cmd).filter(|x| names.contains(&format!("{x:?}").as_str())).collect();
+        c.r.changed = true;
+    }
+}
+
 /// ⇧⌘T: what the person closed last comes back.
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_core_undo_close(p: *mut TsubasaCore) {

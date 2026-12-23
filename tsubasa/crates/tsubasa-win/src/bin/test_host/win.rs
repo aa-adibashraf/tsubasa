@@ -70,6 +70,11 @@ struct App {
     next: Cell<u64>,
     waiting: RefCell<Vec<Box<dyn FnOnce()>>>,
     history: RefCell<Vec<Visit>>,
+    /// Pages the person closed, the last one last; and the bookmarks (title, address).
+    closed: RefCell<Vec<String>>,
+    bookmarks: RefCell<Vec<(String, String)>>,
+    /// What was asked for that this host doesn't do.
+    wanted: RefCell<Vec<String>>,
 }
 
 fn now() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
@@ -436,6 +441,7 @@ impl App {
 
     fn close(&self, id: u64) {
         if let Some(p) = self.pages.borrow_mut().remove(&id) {
+            self.closed.borrow_mut().push(p.url);
             if let Some(c) = p.controller {
                 unsafe {
                     let _ = c.Close();
@@ -538,7 +544,53 @@ fn extra(what: &str, tab: u64, json: &str) {
                 w.answer("site", tab, &serde_json::json!({"secure": secure, "zoom": (z * 100.0).round(), "permissions": []}).to_string());
             }
         }
-        _ => {}
+        "undo-close" => {
+            let url = q["url"].as_str().unwrap_or("");
+            let at = {
+                let mut c = a.closed.borrow_mut();
+                c.iter().rposition(|u| url.is_empty() || u == url).map(|i| c.remove(i))
+            };
+            if let Some(url) = &at {
+                a.new_tab(url, "", true, q["front"] == true, false, 0);
+            }
+            if let Some(w) = win() {
+                w.answer(what, 0, &serde_json::json!({"back": at.is_some()}).to_string());
+            }
+        }
+        "bookmark" => {
+            let Some((title, url)) = a.pages.borrow().get(&tab).map(|p| (p.title.clone(), p.url.clone())) else { return };
+            let mut b = a.bookmarks.borrow_mut();
+            let mut on = b.iter().any(|b| b.1 == url);
+            if q["toggle"] == true {
+                b.retain(|b| b.1 != url);
+                if !on {
+                    b.push((title, url));
+                }
+                on = !on;
+            }
+            if let Some(w) = win() {
+                w.answer(what, tab, &serde_json::json!({"on": on, "toggled": q["toggle"] == true}).to_string());
+            }
+        }
+        "bookmarks" => {
+            let text = q["query"].as_str().unwrap_or("").to_lowercase();
+            let items: Vec<_> = a.bookmarks.borrow().iter().filter(|b| b.0.to_lowercase().contains(&text) || b.1.contains(&text)).map(|b| serde_json::json!({"title": b.0, "url": b.1, "folder": "Other bookmarks"})).collect();
+            if let Some(w) = win() {
+                w.answer(what, 0, &serde_json::json!({"query": q["query"], "items": items}).to_string());
+            }
+        }
+        "remove-bookmark" => a.bookmarks.borrow_mut().retain(|b| q["url"] != b.1.as_str()),
+        "may-sleep" => {
+            if let Some(w) = win() {
+                w.answer(what, 0, &serde_json::json!({"tabs": q["tabs"]}).to_string());
+            }
+        }
+        "preload" => {
+            if let Some(w) = win() {
+                w.answer(what, 0, &serde_json::json!({"on": q["on"].as_bool().unwrap_or(true)}).to_string());
+            }
+        }
+        _ => a.wanted.borrow_mut().push(format!("{what} {tab}")),
     }
 }
 
@@ -751,8 +803,9 @@ fn sample_page(title: &str, hue: &str, body: &str) -> String {
 fn save_window_png(hwnd: HWND, path: &str) -> bool { tsubasa_win::probe::save_window_png(hwnd, path) }
 
 /// The self test's parts, by their steps: all of it; the strip, the panel and real input; cards,
-/// colours, prompts and full screen; the dock; settings, menus and boosts; agents; the agent chat, importing and other apps' addresses.
-const PARTS: [(u32, u32); 7] = [(1, 33), (1, 16), (17, 25), (26, 33), (100, 118), (200, 203), (300, 330)];
+/// colours, prompts and full screen; the dock; settings, menus and boosts; agents; the agent chat, importing and other apps' addresses; what was closed,
+/// bookmarks, Reader and sleep.
+const PARTS: [(u32, u32); 8] = [(1, 33), (1, 16), (17, 25), (26, 33), (100, 118), (200, 203), (300, 330), (400, 430)];
 
 struct SelfTest {
     out: String,
@@ -1340,7 +1393,7 @@ pub fn main() {
         }
     }
 
-    let app = Rc::new(App { asking: RefCell::new(HashMap::new()), env: RefCell::new(None), pages: RefCell::new(HashMap::new()), next: Cell::new(1), waiting: RefCell::new(vec![]), history: RefCell::new(vec![]) });
+    let app = Rc::new(App { closed: RefCell::default(), bookmarks: RefCell::default(), wanted: RefCell::default(), asking: RefCell::new(HashMap::new()), env: RefCell::new(None), pages: RefCell::new(HashMap::new()), next: Cell::new(1), waiting: RefCell::new(vec![]), history: RefCell::new(vec![]) });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
 
     let (x, y, w, h) = if selftest.is_some() { (60, 60, 1360, 840) } else { (CW_USEDEFAULT, CW_USEDEFAULT, 1440, 900) };
@@ -1353,7 +1406,7 @@ pub fn main() {
         }
     };
     WIN.with(|c| c.set(&*window as *const Win));
-    window.set_extras("script,protocol,agent-tab,site,zoom", Rc::new(extra));
+    window.set_extras("script,protocol,agent-tab,site,zoom,undo-close,bookmark,bookmarks,remove-bookmark,may-sleep,preload,print,private-window", Rc::new(extra));
 
     // WebView2, then the pages waiting for it.
     let data = wide(&format!("{profile}\\WebView2"));

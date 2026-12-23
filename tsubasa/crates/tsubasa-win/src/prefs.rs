@@ -18,6 +18,8 @@ impl Prefs {
     }
     /// The folder it's kept in (boosts, watches and pictures go beside it).
     pub fn folder(&self) -> Option<std::path::PathBuf> { (!self.path.is_empty()).then(|| std::path::Path::new(&self.path).parent().map(|p| p.to_path_buf())).flatten() }
+    /// The same choices, kept nowhere (a private window's).
+    pub fn unkept(&self) -> Prefs { Prefs { path: String::new(), all: self.all.clone() } }
     pub fn get(&self, key: &str) -> Option<&Value> { self.all.get(key) }
     pub fn on(&self, key: &str, otherwise: bool) -> bool { self.all.get(key).and_then(Value::as_bool).unwrap_or(otherwise) }
     pub fn int(&self, key: &str, otherwise: i64) -> i64 { self.all.get(key).and_then(Value::as_i64).unwrap_or(otherwise) }

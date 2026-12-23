@@ -1026,7 +1026,7 @@ impl State {
             detail += "\nOnes that run code come in turned off: read them in Settings \u{203A} Boosts, then turn them on.";
         }
         let title = if found.len() == 1 { "Import 1 boost?".into() } else { format!("Import {} boosts?", found.len()) };
-        self.ask(Ask { title, detail, yes: "Import".into(), danger: false, act: Rc::new(move |st| st.boosts_import(&found)), no: None });
+        self.ask(Ask { title, detail, yes: "Import".into(), danger: false, act: Rc::new(move |st| st.boosts_import(&found)), no: None, ..Default::default() });
     }
 
     fn boosts_import(&mut self, found: &[Boost]) {

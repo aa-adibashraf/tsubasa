@@ -32,5 +32,23 @@ some of them (`src/bin/test_host`).
 | `hover` | (pushed) | `{url}`: the link under the pointer, "" when none |
 | `links` | `{peekShift}`: whether a Shift-click opens Peek | |
 | `open-app` | `{answer}`: 0 no, 1 open, 2 always from this site | pushed `{site, app, url, always}`: a page wants another app |
+| `undo-close` | `{url, partition, front}`: a closed page again, with where it had been (`url` empty: the last closed) | `{back}`: whether there was one |
+| `close-quiet` | closes a page without keeping it for `undo-close` (an agent's own) | |
+| `bookmark` | `{toggle}` | `{on, toggled}`; `on` null: this page can't have one |
+| `bookmarks`, `remove-bookmark` | `bookmarks {query}`; `remove-bookmark {url}` | `bookmarks` `{query, items: [{title, url, folder}]}` |
+| `print` | `{}` | |
+| `private-window` | `{}`: a new one (see below) | |
+| `may-sleep` | `{tabs, hidden}`: which of these, out of sight for `hidden` seconds, would lose nothing by sleeping | `{tabs}` |
+| `preload` | `{on}`, or `{}` to ask | `{on}` |
+| `side` | `{action}`: 0 close, 6/7 the panel is on screen or not | pushed `{window, extension, name}`: the window of an extension's side panel beside this page (0 when it closes) |
+| `new-page`, `reopen`, `bookmark-page` | | pushed: Chrome's own New Tab, Reopen Closed Tab and Bookmark This Tab |
 
 `tab` is Tsubasa's page id, 0 for what isn't about one page.
+
+## Private windows
+
+A private window is a second `TsubasaWin` over an off-the-record browser. The host calls
+`tsubasa_win_start_private(window, main window)` where it would have called `tsubasa_win_open_store`:
+it takes the main window's settings and keeps nothing itself. `page_host_win.cc` has a `Host` for each
+window; what Chromium asks (whose page is this, where does its dialog go) is answered by the one
+that has the page (`HostOf`, `HostIn`).

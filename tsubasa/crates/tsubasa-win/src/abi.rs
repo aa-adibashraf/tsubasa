@@ -202,6 +202,16 @@ pub extern "C" fn tsubasa_win_open_store(p: *mut TsubasaWin, path: *const c_char
     }
 }
 
+/// Makes `p` a private window, set up as `main` is and saved nowhere: instead of opening a store,
+/// before its pages are added.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_win_start_private(p: *mut TsubasaWin, main: *mut TsubasaWin) {
+    if let (Some(w), Some(main)) = (win(p), win(main)) {
+        w.start_private(main);
+        crate::probe::maybe_start_private(w);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_win_save(p: *mut TsubasaWin) {
     if let Some(w) = win(p) {

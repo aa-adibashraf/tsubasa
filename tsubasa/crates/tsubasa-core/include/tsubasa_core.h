@@ -277,6 +277,9 @@ uint32_t tsubasa_core_memory_mb(TsubasaCore*);
 // The next request for the browser; 0 when there are none.
 uint32_t tsubasa_core_command(TsubasaCore*, TsubasaCommand* out);
 
+// Commands this browser can't do, by name ("Rewind,CutOut"; panel.rs, Cmd): not listed in ⌘T, and
+// their keys go on to the page. Each call replaces the last.
+void tsubasa_core_without(TsubasaCore*, const char* commands);
 // ⇧⌘T: what the person closed last comes back, where it was.
 void tsubasa_core_undo_close(TsubasaCore*);
 // After the browser was asked for it (kTsubasaCmdUndoClose): 1 if no tab came of it.

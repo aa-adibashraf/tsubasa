@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 use crate::core::*;
+use crate::devtools::Kind;
 use crate::field::{Edit, Field};
 use crate::gfx::{Gfx, Layer, R};
 use crate::host::Host;
@@ -40,6 +41,8 @@ pub const WM_FLUSH: u32 = WM_APP + 3;
 pub const WM_MENU: u32 = WM_APP + 5;
 /// Requests from agents wait (pipe.rs).
 pub const WM_AGENT: u32 = WM_APP + 7;
+/// A private window asks the main one to open Settings (WPARAM: which section).
+pub const WM_SETTINGS: u32 = WM_APP + 9;
 pub const HOTKEY: i32 = 1;
 const TIMER_SAVE: usize = 1;
 const TIMER_HOVER: usize = 2;
@@ -74,6 +77,8 @@ pub enum Hit {
     Max,
     Close,
     Grip(u64),
+    /// Six dots: drags the page along the strip.
+    GripMove(u64),
     GripBack(u64),
     GripForward(u64),
     GripReload(u64),
@@ -84,7 +89,7 @@ pub enum Hit {
     /// The site's name on a grip: its card. And its boosts' wand.
     GripSite(u64),
     GripBoosts(u64),
-    DevEdge(u64),
+    DrawerEdge(Kind, u64),
     Asleep(u64),
     Fold(u64),
     PanelScrim,
@@ -156,7 +161,7 @@ impl Hit {
                 | Hit::FindField
                 | Hit::PopField
                 | Hit::Edge(_)
-                | Hit::DevEdge(_)
+                | Hit::DrawerEdge(..)
                 | Hit::Slider(_)
                 | Hit::OverviewScrim
                 | Hit::PanelScrim
@@ -171,7 +176,8 @@ impl Hit {
     fn cursor(self) -> PCWSTR {
         match self {
             Hit::PanelField | Hit::FindField | Hit::PopField | Hit::Edit(_) => IDC_IBEAM,
-            Hit::Edge(_) | Hit::DevEdge(_) => IDC_SIZEWE,
+            Hit::Edge(_) | Hit::DrawerEdge(..) => IDC_SIZEWE,
+            Hit::GripMove(_) => IDC_SIZEALL,
             h if h.is_button() => IDC_HAND,
             _ => IDC_ARROW,
         }
@@ -220,7 +226,7 @@ pub enum Drag {
     /// A page's right edge; the f32 is the page's left edge.
     Edge(u64, f32),
     /// Its developer tools' far edge; the f32 is their left one.
-    DevEdge(u64, f32),
+    DrawerEdge(Kind, u64, f32),
     Slider(u32),
     Slide(u64),
     Edit(u64),
@@ -429,6 +435,7 @@ pub struct State {
     pub switcher: Option<Switcher>,
     pub find: Option<Find>,
     pub toast: Option<(String, Instant)>,
+    pub ev: crate::everyday::Everyday,
     pub wall: Option<ID2D1Bitmap1>,
     pub wall_blur: Option<ID2D1Bitmap1>,
     pub wall_nearest: bool,
@@ -474,6 +481,14 @@ pub struct State {
     pick_anchor: u64,
     pub prompts: HashMap<u64, Prompt>,
     pub overview: bool,
+    /// What a screen reader is told.
+    pub access: crate::access::Access,
+    /// Its icon, big and small (appicon.rs).
+    pub icons: HashMap<u32, HICON>,
+    /// The last time ended in a crash: its report.
+    pub crash: Option<crate::crashes::Crash>,
+    /// A page being dragged along the strip by its grip.
+    pub moving: Option<crate::moving::Moving>,
     /// The tab filling the screen, and how the window was before.
     pub fullscreen: Option<(u64, WINDOWPLACEMENT, i32)>,
     pub ui: crate::ui::Ui,
@@ -487,6 +502,9 @@ pub struct State {
     /// Developer tools beside their pages, by tab, and the width they open at (-1: the default).
     pub devtools: HashMap<u64, crate::devtools::Drawer>,
     pub dev_width: f32,
+    /// Extensions' side panels, and the width the next opens at.
+    pub sides: HashMap<u64, crate::devtools::Drawer>,
+    pub side_width: f32,
     /// The command panel's own window, from any app (made at its first use).
     pub search: Option<crate::search::Search>,
     /// The mini window (made at its first use).
@@ -681,6 +699,7 @@ impl Win {
                 switcher: None,
                 find: None,
                 toast: None,
+                ev: Default::default(),
                 wall: None,
                 wall_blur: None,
                 wall_nearest: false,
@@ -724,6 +743,10 @@ impl Win {
                 pick_anchor: 0,
                 prompts: HashMap::new(),
                 overview: false,
+                access: Default::default(),
+                icons: HashMap::new(),
+                crash: None,
+                moving: None,
                 fullscreen: None,
                 ui: Default::default(),
                 ex: Default::default(),
@@ -740,6 +763,8 @@ impl Win {
                 eases: HashMap::new(),
                 devtools: HashMap::new(),
                 dev_width: -1.0,
+                sides: HashMap::new(),
+                side_width: -1.0,
                 search: None,
                 mini: None,
                 hover_since: Instant::now(),
@@ -749,6 +774,7 @@ impl Win {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*win as *const Win as isize);
             SetTimer(Some(hwnd), TIMER_SAVE, 2000, None);
             win.st.borrow_mut().make_grain();
+            win.st.borrow().without();
             win.request();
             Ok(win)
         }
@@ -772,6 +798,9 @@ impl Win {
     }
 
     /// As `with`, without asking for a frame (the frame itself).
+    /// As `run`, telling the host nothing and drawing nothing.
+    pub fn peek<T>(&self, f: impl FnOnce(&mut State) -> T) -> Option<T> { self.st.try_borrow_mut().ok().map(|mut st| f(&mut st)) }
+
     fn run<T>(&self, f: impl FnOnce(&mut State) -> T) -> Option<T> {
         let r = {
             let Ok(mut st) = self.st.try_borrow_mut() else { return None };
@@ -898,6 +927,9 @@ impl Win {
     pub fn update_tab(&self, tab: u64, title: Option<&str>, url: Option<&str>, loading: f32, audio: u32) {
         self.with(|st| {
             st.core.tab_update(tab, title, url, loading, audio);
+            if let Some(url) = url {
+                st.bookmark_at(tab, url);
+            }
             // -1: done loading (-2: only the title or address changed).
             if (-1.5..0.0).contains(&loading) {
                 st.page_loaded(tab);
@@ -1000,6 +1032,8 @@ impl Win {
             st.prefs_ready();
             st.watches_ready();
             st.folder_ready();
+            st.app_icon_ready();
+            st.crashes_ready();
             // Windows draws circular corners: macOS's continuous ("squircle") radius is too round
             // for them.
             if st.core.look().continuous != 0 {
@@ -1059,11 +1093,32 @@ impl Win {
     /// thread's messages, the macOS host's event monitor. Keys going to Tsubasa's own window
     /// aren't touched (it handles them itself).
     pub fn hook_keys(&self) {
-        KEY_HOOK_WIN.with(|w| w.set(self as *const Win));
+        KEY_HOOK_WINS.with(|w| w.borrow_mut().push(self as *const Win));
+        if KEY_HOOK.with(|k| k.get()) != 0 {
+            return;
+        }
         unsafe {
             if let Ok(h) = SetWindowsHookExW(WH_GETMESSAGE, Some(key_hook), None, windows::Win32::System::Threading::GetCurrentThreadId()) {
                 KEY_HOOK.with(|k| k.set(h.0 as isize));
             }
+        }
+    }
+
+    /// Whether a top-level window is this one, its mini window or its panel's.
+    fn has_window(&self, top: HWND) -> bool {
+        top == self.hwnd
+            || self.st.try_borrow().is_ok_and(|st| [st.search.as_ref().map(|s| s.pane.hwnd), st.mini.as_ref().map(|m| m.pane.hwnd)].contains(&Some(top)))
+    }
+
+    /// Makes this a private window, set up as `main` is; nothing in it is saved. Before its pages.
+    pub fn start_private(&self, main: &Win) {
+        MAIN_HWND.with(|m| m.set(main.hwnd));
+        let Ok(m) = main.st.try_borrow() else { return };
+        let prefs = m.prefs.unkept();
+        self.with(|st| st.start_private(&m.core, prefs));
+        let title = sys::wide("Private \u{2014} Tsubasa");
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, PCWSTR(title.as_ptr()));
         }
     }
 
@@ -1075,6 +1130,7 @@ impl Win {
     /// Runs a frame now (tests).
     pub fn frame_now(&self) {
         let _ = self.run(|st| st.frame());
+        crate::access::tell(self.hwnd);
     }
 
     /// Drives the UI from a script (tests): `key` presses a key, `click` clicks at a point.
@@ -1174,7 +1230,7 @@ impl Win {
     pub fn test_wheel(&self, x: f32, y: f32, by: f32) { self.with(|st| st.ui_wheel(x, y, by)); }
     pub fn test_settings(&self, page: &str) { self.with(|st| st.open_settings(page)); }
     pub fn test_state<T>(&self, f: impl FnOnce(&mut State) -> T) -> Option<T> { self.with(f) }
-    pub fn test_with<T>(&self, f: impl FnOnce(&State) -> T) -> Option<T> { self.with(|st| f(st)) }
+    pub fn test_with<T>(&self, f: impl FnOnce(&mut State) -> T) -> Option<T> { self.with(|st| f(st)) }
     pub fn test_core<T>(&self, f: impl FnOnce(&Core) -> T) -> Option<T> { self.with(|st| f(&st.core)) }
     pub fn size_dip(&self) -> (f32, f32) {
         let st = self.st.borrow();
@@ -1184,13 +1240,36 @@ impl Win {
 
 thread_local! {
     static KEY_HOOK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-    static KEY_HOOK_WIN: std::cell::Cell<*const Win> = const { std::cell::Cell::new(std::ptr::null()) };
+    /// The windows whose pages' keys it sees, the main one first.
+    static KEY_HOOK_WINS: RefCell<Vec<*const Win>> = const { RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// The main window, for its private ones.
+    static MAIN_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+/// The main window's settings, from a private one (they're the main one's; it follows them as it opens).
+pub fn main_settings(section: usize) {
+    let main = MAIN_HWND.with(|m| m.get());
+    unsafe {
+        if IsIconic(main).as_bool() {
+            let _ = ShowWindow(main, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(main);
+        let _ = PostMessageW(Some(main), WM_SETTINGS, WPARAM(section), LPARAM(0));
+    }
 }
 
 unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && w.0 as u32 == PM_REMOVE.0 {
         let msg = unsafe { &mut *(l.0 as *mut MSG) };
-        let win = KEY_HOOK_WIN.with(|w| unsafe { w.get().as_ref() });
+        // The window the page is in; the main one for what's in neither.
+        let top = unsafe { GetAncestor(msg.hwnd, GA_ROOT) };
+        let win = KEY_HOOK_WINS.with(|w| {
+            let w = w.borrow();
+            w.iter().find(|p| unsafe { p.as_ref() }.is_some_and(|win| win.has_window(top))).or(w.first()).and_then(|p| unsafe { p.as_ref() })
+        });
         if let Some(win) = win {
             // Tsubasa's own windows (the browser's, the panel's, the mini window's) take theirs themselves.
             let ours = msg.hwnd == win.hwnd || unsafe { GetWindowLongPtrW(msg.hwnd, GWLP_USERDATA) } == win as *const Win as isize;
@@ -1210,17 +1289,18 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 impl Drop for Win {
     fn drop(&mut self) {
+        crate::probe::gone(self);
+        let last = KEY_HOOK_WINS.with(|w| {
+            let mut w = w.borrow_mut();
+            w.retain(|p| *p != self as *const Win);
+            w.is_empty()
+        });
         KEY_HOOK.with(|k| {
-            if k.get() != 0 {
+            if k.get() != 0 && last {
                 unsafe {
                     let _ = UnhookWindowsHookEx(HHOOK(k.get() as *mut _));
                 }
                 k.set(0);
-            }
-        });
-        KEY_HOOK_WIN.with(|w| {
-            if w.get() == self as *const Win {
-                w.set(std::ptr::null());
             }
         });
         self.clock.stop();
@@ -1243,6 +1323,7 @@ impl State {
         self.ask_host("engines", 0, serde_json::json!({}));
         self.ask_host("shield-off", 0, serde_json::json!({"sites": self.core.shield_off_sites(), "on": self.core.settings().0.shield != 0}));
         self.links_said();
+        self.everyday_ready();
         self.folder_ready();
     }
 
@@ -1337,6 +1418,11 @@ impl State {
         if let Some(f) = self.float_next.take() {
             self.core.tab_float(tab, f);
         }
+        self.undo_tab_came();
+        // An extension put its page in the private window it opened: no search over it.
+        if std::mem::take(&mut self.ev.waiting) && self.panel.open && self.field.chars.is_empty() {
+            self.core.panel_close();
+        }
         column
     }
 
@@ -1418,6 +1504,7 @@ impl State {
         self.drew_moving = false;
         let bits = self.core.tick(dt);
         self.pump();
+        self.closed_said();
         self.read();
         let local = self.animate(dt);
         self.ask_wallpaper();
@@ -1452,7 +1539,7 @@ impl State {
     }
 
     /// The core's lists and positions, owned, for this frame.
-    fn read(&mut self) {
+    pub fn read(&mut self) {
         let was_open = self.panel.open;
         self.look = self.core.look();
         let was = self.focused_id();
@@ -1523,6 +1610,7 @@ impl State {
         let mut moving = false;
         let hover_tab = match self.hover {
             Hit::Grip(t)
+            | Hit::GripMove(t)
             | Hit::GripBack(t)
             | Hit::GripForward(t)
             | Hit::GripReload(t)
@@ -1782,8 +1870,13 @@ impl State {
         self.hits.clear();
         self.over_pages.clear();
         self.ui.begin();
+        // (The words under the pages were drawn before: they're the wallpaper's.)
+        if let Some(said) = self.g.said.borrow_mut().as_mut() {
+            said.clear();
+        }
         crate::draw::front(self);
         self.front.end(&self.g);
+        self.gather_access();
     }
 
     fn resized(&mut self) {
@@ -1804,7 +1897,7 @@ impl State {
 
     /// Takes the core's requests: the browser's go to the host, the window's own are shown here.
     pub fn pump(&mut self) {
-        while let Some(c) = self.core.command() {
+        while let Some(c) = (!self.undo_waits()).then(|| self.core.command()).flatten() {
             match c.kind {
                 1 => {
                     let wake = self.wake_next.take() == Some(c.id) || self.core.settings().0.wake_on_focus != 0;
@@ -1834,6 +1927,9 @@ impl State {
                 12 => self.out.push_back(Out::History(c.text, c.id as f64 / 1000.0)),
                 13 => self.out.push_back(Out::DeleteHistory(c.text)),
                 14 => self.out.push_back(Out::Reopen(c.id, c.partition)),
+                15 => self.ask_host("bookmarks", 0, serde_json::json!({"query": c.text})),
+                16 => self.remove_bookmark(&c.text),
+                17 => self.undo_close(c.text, c.partition, c.id == 1),
                 _ => {}
             }
         }
@@ -2196,6 +2292,13 @@ impl State {
                 }
             }
             19..=21 => self.open_agents(what),
+            23..=25 => match (self.focused_id(), what) {
+                (Some(id), 23) => self.toggle_bookmark(id),
+                (Some(id), 24) => self.toggle_reader(id),
+                (Some(id), _) => self.ask_host("print", id, serde_json::json!({})),
+                _ => self.beep(),
+            },
+            26 => self.ask_host("private-window", 0, serde_json::json!({})),
             _ => {}
         }
     }
@@ -2204,7 +2307,7 @@ impl State {
 
     pub fn mouse_move(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
-        let h = if let Some(Drag::Edge(id, _)) = self.drag { Hit::Edge(id) } else if let Some(Drag::DevEdge(id, _)) = self.drag { Hit::DevEdge(id) } else { self.hit_at(x, y) };
+        let h = if let Some(Drag::Edge(id, _)) = self.drag { Hit::Edge(id) } else if let Some(Drag::DrawerEdge(k, id, _)) = self.drag { Hit::DrawerEdge(k, id) } else { self.hit_at(x, y) };
         if h != self.hover {
             self.hover = h;
             self.hover_since = Instant::now();
@@ -2217,7 +2320,7 @@ impl State {
             }
         }
         unsafe {
-            if let Ok(c) = LoadCursorW(None, h.cursor()) {
+            if let Ok(c) = LoadCursorW(None, if self.moving_page() { IDC_SIZEALL } else { h.cursor() }) {
                 SetCursor(Some(c));
             }
         }
@@ -2247,11 +2350,12 @@ impl State {
                     self.drag = Some(Drag::Edge(id, p.rect.x));
                 }
             }
-            Hit::DevEdge(id) => {
-                if let Some(r) = self.pages.iter().find(|p| p.id == id).and_then(|p| self.drawer(p)) {
-                    self.drag = Some(Drag::DevEdge(id, r.x));
+            Hit::DrawerEdge(k, id) => {
+                if let Some(r) = self.pages.iter().find(|p| p.id == id).and_then(|p| self.drawer(k, p)) {
+                    self.drag = Some(Drag::DrawerEdge(k, id, r.x));
                 }
             }
+            Hit::Grip(_) | Hit::GripMove(_) | Hit::GripSite(_) => self.picture_for_move(),
             Hit::Slider(k) => {
                 self.drag = Some(Drag::Slider(k));
                 self.slider(k, x);
@@ -2291,7 +2395,7 @@ impl State {
             }
             Hit::Dock(id) => self.open_rename(id),
             Hit::Edge(id) => self.fit_page(id, true),
-            Hit::DevEdge(id) => self.devtools_fit(id),
+            Hit::DrawerEdge(k, id) => self.fit_drawer(k, id),
             Hit::Edit(k) => {
                 self.ui_focus(k);
                 self.ui_place(k, x, false);
@@ -2308,13 +2412,16 @@ impl State {
     }
 
     pub fn drag(&mut self, x: f32, _y: f32) {
+        if self.moving_page() {
+            return self.move_to(x, _y);
+        }
         match self.drag {
             Some(Drag::Edge(id, left)) => {
                 self.core.page_drag_width(id, x - left);
                 return;
             }
-            Some(Drag::DevEdge(id, left)) => {
-                self.drag_devtools(id, x - left);
+            Some(Drag::DrawerEdge(k, id, left)) => {
+                self.drag_drawer(k, id, x - left);
                 return;
             }
             Some(Drag::Slider(k)) => {
@@ -2336,6 +2443,13 @@ impl State {
         if let Hit::Dock(id) = self.pressed {
             if (x - self.press_at.0).abs() > 6.0 {
                 self.drag = Some(Drag::Tab(id));
+            }
+            return;
+        }
+        if let Hit::Grip(id) | Hit::GripMove(id) | Hit::GripSite(id) = self.pressed {
+            if (x - self.press_at.0).hypot(_y - self.press_at.1) > 5.0 {
+                self.begin_move(id, self.press_at);
+                self.move_to(x, _y);
             }
             return;
         }
@@ -2379,6 +2493,9 @@ impl State {
     }
 
     pub fn release(&mut self, x: f32, y: f32, middle: bool) {
+        if self.moving_page() {
+            return self.end_move(true);
+        }
         let h = self.hit_at(x, y);
         let pressed = std::mem::replace(&mut self.pressed, Hit::None);
         match self.drag.take() {
@@ -2395,7 +2512,7 @@ impl State {
         }
         if middle {
             match h {
-                Hit::Dock(id) | Hit::Grip(id) | Hit::GripSite(id) => self.core.page(id, 3),
+                Hit::Dock(id) | Hit::Grip(id) | Hit::GripMove(id) | Hit::GripSite(id) => self.core.page(id, 3),
                 _ => {}
             }
             return;
@@ -2403,7 +2520,7 @@ impl State {
         self.click(h);
     }
 
-    fn click(&mut self, h: Hit) {
+    pub fn click(&mut self, h: Hit) {
         let ctrl = key_down(VK_CONTROL);
         match h {
             Hit::Space => {
@@ -2421,7 +2538,7 @@ impl State {
             Hit::Dock(id) if ctrl || key_down(VK_SHIFT) => self.pick(id, key_down(VK_SHIFT)),
             Hit::PickDo(what) => self.pick_do(what),
             Hit::PickDone => self.picked.clear(),
-            Hit::Dock(id) | Hit::Grip(id) | Hit::Asleep(id) => {
+            Hit::Dock(id) | Hit::Grip(id) | Hit::GripMove(id) | Hit::Asleep(id) => {
                 self.picked.clear();
                 self.wake_next = Some(id);
                 self.core.focus(id);
@@ -2680,7 +2797,7 @@ impl State {
 
     /// A key: true when Tsubasa took it. Windows' Ctrl is the macOS ⌘ (Tsubasa's keys), Alt is ⌥;
     /// Ctrl+Tab stays ⌃⇥ (the switcher) and Alt+1–9 is ⌃1–9 (spaces).
-    pub fn key_with(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, _from_page: bool) -> bool {
+    pub fn key_with(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool, from_page: bool) -> bool {
         let v = VIRTUAL_KEY(vk);
         if self.hotkey.recording && self.record_hotkey(vk, ctrl, shift, alt) {
             return true;
@@ -2725,6 +2842,10 @@ impl State {
                 VK_ESCAPE => self.switcher = None,
                 _ => {}
             }
+            return true;
+        }
+        if v == VK_ESCAPE && self.moving_page() {
+            self.end_move(false);
             return true;
         }
         if self.overview && v == VK_ESCAPE {
@@ -2779,7 +2900,18 @@ impl State {
         if mods & (MODS_CMD | MODS_CTRL | MODS_ALT) == 0 {
             return false;
         }
-        self.core.key(key, mods, &text)
+        if self.core.key(key, mods, &text) {
+            return true;
+        }
+        // The browser's own keys (Ctrl+P, Ctrl+Shift+N) while Tsubasa's window has the keyboard: a
+        // page's go through the browser.
+        match (v, ctrl, shift, alt) {
+            _ if from_page => return false,
+            (VK_P, true, false, false) if self.can("print") => self.show(25),
+            (VK_N, true, true, false) if self.can("private-window") => self.show(26),
+            _ => return false,
+        }
+        true
     }
 
     fn panel_key(&mut self, v: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
@@ -3096,6 +3228,14 @@ fn mouse(win: &Win, from: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESUL
                 let _ = TrackMouseEvent(&mut t);
             }
             let dragging = w.0 & 1 != 0;
+            // The button came up where we couldn't see it (another app took the mouse).
+            if !dragging && msg == WM_MOUSEMOVE {
+                win.with(|st| {
+                    if !st.ui.hold {
+                        st.end_move(false);
+                    }
+                });
+            }
             win.with(|st| {
                 st.mouse_move(x, y);
                 if dragging {
@@ -3206,6 +3346,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     }
     let Some(win) = win_of(hwnd) else { return unsafe { DefWindowProcW(hwnd, msg, w, l) } };
     match msg {
+        WM_GETOBJECT => {
+            if let Some(r) = crate::access::asked(hwnd, w, l) {
+                return r;
+            }
+        }
         WM_FLUSH => {
             win.flush();
             return LRESULT(0);
@@ -3306,7 +3451,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 let _ = ScreenToClient(hwnd, &mut p);
             }
             if let Ok(st) = win.st.try_borrow() {
-                let h = if let Some(Drag::Edge(id, _)) = st.drag { Hit::Edge(id) } else if let Some(Drag::DevEdge(id, _)) = st.drag { Hit::DevEdge(id) } else { st.hit_at(p.x as f32 / st.scale, p.y as f32 / st.scale) };
+                let h = if let Some(Drag::Edge(id, _)) = st.drag { Hit::Edge(id) } else if let Some(Drag::DrawerEdge(k, id, _)) = st.drag { Hit::DrawerEdge(k, id) } else { st.hit_at(p.x as f32 / st.scale, p.y as f32 / st.scale) };
                 unsafe {
                     if let Ok(c) = LoadCursorW(None, h.cursor()) {
                         SetCursor(Some(c));
@@ -3334,6 +3479,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             win.with(|st| {
                 st.dpi = (w.0 & 0xffff) as f32;
                 st.scale = st.dpi / 96.0;
+                st.app_icon_ready();
                 for t in st.tabs.values_mut() {
                     t.placed = None;
                     t.content = (0, 0);
@@ -3363,6 +3509,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             let b = unsafe { Box::from_raw(l.0 as *mut (u64, Rendered)) };
             let (key, r) = *b;
             win.with(|st| st.wallpaper_done(key, r));
+            return LRESULT(0);
+        }
+        WM_SETTINGS => {
+            win.with(|st| st.open_settings(crate::settings::section_name(w.0)));
             return LRESULT(0);
         }
         WM_TIMER => {

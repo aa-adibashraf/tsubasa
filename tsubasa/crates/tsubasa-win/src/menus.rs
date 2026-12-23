@@ -138,6 +138,16 @@ impl State {
         if !clean.is_empty() && clean != url {
             m.push(Item::new("Copy clean link", move |st| st.copy(&clean, "Copied without trackers")));
         }
+        // The page: its bookmark, Reader, printing.
+        if let Some(on) = self.bookmarked(id) {
+            m.push(Item::new(if on { "Remove bookmark" } else { "Bookmark" }, move |st| st.toggle_bookmark(id)).keyed("Ctrl+D"));
+        }
+        if web && self.can("script") {
+            m.push(Item::new("Reader", move |st| st.toggle_reader(id)).keyed("Ctrl+Alt+R").enabled(!asleep));
+        }
+        if web && self.can("print") {
+            m.push(Item::new("Print\u{2026}", move |st| st.ask_host("print", id, json!({}))).keyed("Ctrl+P").enabled(!asleep));
+        }
         if web {
             m.extend(self.agent_items(&p));
             m.extend(self.watch_items(&p));
@@ -330,6 +340,7 @@ impl State {
                 }
             }),
             no: None,
+            ..Default::default()
         });
     }
 

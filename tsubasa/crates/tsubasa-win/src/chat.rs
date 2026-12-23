@@ -327,6 +327,10 @@ impl State {
 
     /// The core's ways in: 19 ask, 20 the same with the page in front, 21 the list of chats.
     pub fn open_agents(&mut self, what: u32) {
+        // A private window's pages stay out of agents' chats, which are kept.
+        if self.not_in_private() {
+            return;
+        }
         match what {
             20 => {
                 let tab = self.focused_id().unwrap_or(0);

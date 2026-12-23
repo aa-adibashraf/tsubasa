@@ -2,7 +2,7 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
 ===================================================================
 --- src.orig/chrome/browser/tsubasa/BUILD.gn
 +++ src/chrome/browser/tsubasa/BUILD.gn
-@@ -4,8 +4,67 @@
+@@ -4,8 +4,73 @@
  # Tsubasa's own browser-process code: Tsubasa's window over a Chrome browser window
  # (Phase 1), and Phase 0's window-less pages and surface exporter. Tsubasa's UI
  # itself is libtsubasa_mac.dylib (tsubasa/host/), loaded at run time (--tsubasa-ui).
@@ -28,18 +28,24 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
 +      "permission_hook.h",
 +      "shield.h",
 +      "shield_win.cc",
++      "side_panel_hook.h",
 +      "tsubasa_win.h",
++      "window_hook.h",
 +    ]
 +    deps = [
 +      "//base",
++      "//base:i18n",
 +      "//chrome/browser/profiles:profile",
++      "//components/bookmarks/browser",
 +      "//components/favicon/content",
 +      "//components/favicon/core",
 +      "//components/find_in_page",
 +      "//components/history/core/browser",
 +      "//components/keep_alive_registry",
 +      "//components/omnibox/browser",
++      "//components/performance_manager",
 +      "//components/permissions",
++      "//components/policy/core/common",
 +      "//components/prefs",
 +      "//components/search_engines",
 +      "//components/sessions",
@@ -71,7 +77,7 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
  source_set("tsubasa") {
    sources = [
      "agent_input.h",
-@@ -73,3 +132,4 @@
+@@ -81,3 +146,4 @@
      "QuartzCore.framework",
    ]
  }
@@ -109,7 +115,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/page_host_win.cc
-@@ -0,0 +1,1672 @@
+@@ -0,0 +1,2292 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +//
@@ -131,14 +137,18 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include <memory>
 +#include <set>
 +#include <string>
++#include <utility>
 +#include <vector>
 +
++#include "base/auto_reset.h"
 +#include "base/callback_list.h"
++#include "base/containers/adapters.h"
 +#include "base/command_line.h"
 +#include "base/files/file_path.h"
 +#include "base/files/file_util.h"
 +#include "base/functional/bind.h"
 +#include "base/functional/callback_helpers.h"
++#include "base/i18n/case_conversion.h"
 +#include "base/logging.h"
 +#include "base/memory/raw_ptr.h"
 +#include "base/no_destructor.h"
@@ -147,23 +157,33 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "base/scoped_observation.h"
 +#include "base/process/process.h"
 +#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
 +#include "base/strings/string_util.h"
 +#include "base/strings/utf_string_conversions.h"
 +#include "base/task/cancelable_task_tracker.h"
 +#include "base/task/sequenced_task_runner.h"
++#include "base/values.h"
 +#include "base/timer/timer.h"
 +#include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
 +#include "chrome/browser/autocomplete/chrome_autocomplete_provider_client.h"
 +#include "chrome/browser/autocomplete/chrome_autocomplete_scheme_classifier.h"
++#include "chrome/browser/bookmarks/bookmark_model_factory.h"
++#include "chrome/browser/extensions/extension_view.h"
++#include "chrome/browser/extensions/extension_view_host.h"
 +#include "chrome/browser/favicon/favicon_service_factory.h"
 +#include "chrome/browser/history/history_service_factory.h"
 +#include "chrome/browser/lifetime/application_lifetime.h"
 +#include "chrome/browser/lifetime/browser_shutdown.h"
++#include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
++#include "chrome/browser/prefs/incognito_mode_prefs.h"
++#include "chrome/browser/preloading/preloading_prefs.h"
++#include "chrome/browser/printing/print_view_manager_common.h"
 +#include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
 +#include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
 +#include "chrome/browser/profiles/profile.h"
 +#include "chrome/browser/resource_coordinator/tab_lifecycle_unit_external.h"
 +#include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "chrome/browser/sessions/tab_restore_service_factory.h"
 +#include "chrome/browser/devtools/devtools_window.h"
 +#include "chrome/browser/tsubasa/devtools_hook.h"
 +#include "chrome/browser/tsubasa/extension_window_hook.h"
@@ -173,7 +193,10 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "chrome/browser/tsubasa/permission_hook.h"
 +#include "chrome/browser/tsubasa/real_opener.h"
 +#include "chrome/browser/tsubasa/shield.h"
++#include "chrome/browser/tsubasa/side_panel_hook.h"
 +#include "chrome/browser/tsubasa/tsubasa_win.h"
++#include "chrome/browser/tsubasa/window_hook.h"
++#include "chrome/browser/ui/browser_live_tab_context.h"
 +#include "chrome/browser/ui/browser_tabrestore.h"
 +#include "chrome/browser/ui/browser_tabstrip.h"
 +#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -181,6 +204,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "chrome/browser/ui/startup/startup_tab.h"
 +#include "chrome/browser/ui/startup/startup_tab_provider.h"
 +#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/unload_controller.h"
 +#include "chrome/browser/ui/views/extensions/extensions_toolbar_button.h"
 +#include "chrome/browser/ui/views/frame/browser_view.h"
 +#include "chrome/browser/ui/views/toolbar/toolbar_view.h"
@@ -188,6 +212,9 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "chrome/common/chrome_switches.h"
 +#include "chrome/common/pref_names.h"
 +#include "chrome/common/webui_url_constants.h"
++#include "components/bookmarks/browser/bookmark_model.h"
++#include "components/bookmarks/browser/bookmark_node.h"
++#include "components/bookmarks/browser/bookmark_utils.h"
 +#include "components/constrained_window/modal_dialog_host_property.h"
 +#include "components/favicon/content/content_favicon_driver.h"
 +#include "components/favicon/core/favicon_driver_observer.h"
@@ -195,24 +222,31 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "components/find_in_page/find_tab_helper.h"
 +#include "components/find_in_page/find_types.h"
 +#include "components/history/core/browser/history_service.h"
++#include "components/input/native_web_keyboard_event.h"
 +#include "components/keep_alive_registry/keep_alive_types.h"
 +#include "components/keep_alive_registry/scoped_keep_alive.h"
 +#include "components/omnibox/browser/autocomplete_classifier.h"
 +#include "components/omnibox/browser/autocomplete_controller.h"
 +#include "components/omnibox/browser/autocomplete_input.h"
 +#include "components/omnibox/browser/autocomplete_match.h"
++#include "components/performance_manager/public/graph/page_node.h"
++#include "components/performance_manager/public/performance_manager.h"
 +#include "components/permissions/permission_prompt.h"
 +#include "components/permissions/permission_request.h"
 +#include "components/permissions/permission_util.h"
 +#include "components/permissions/request_type.h"
++#include "components/policy/core/common/policy_pref_names.h"
 +#include "components/prefs/pref_service.h"
 +#include "components/prefs/scoped_user_pref_update.h"
 +#include "components/search_engines/template_url.h"
 +#include "components/search_engines/template_url_data.h"
 +#include "components/search_engines/template_url_service.h"
 +#include "components/search_engines/template_url_starter_pack_data.h"
++#include "components/sessions/content/content_serialized_navigation_builder.h"
 +#include "components/sessions/core/serialized_navigation_entry.h"
 +#include "components/sessions/core/serialized_user_agent_override.h"
++#include "components/sessions/core/tab_restore_service.h"
++#include "components/sessions/core/tab_restore_types.h"
 +#include "components/tabs/public/tab_interface.h"
 +#include "components/web_modal/modal_dialog_host.h"
 +#include "components/web_modal/web_contents_modal_dialog_host.h"
@@ -233,8 +267,12 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "ui/aura/window.h"
 +#include "ui/display/win/screen_win.h"
 +#include "ui/gfx/image/image.h"
++#include "extensions/browser/extension_host.h"
++#include "extensions/browser/extension_host_observer.h"
++#include "extensions/common/extension.h"
 +#include "ui/views/controls/native/native_view_host.h"
 +#include "ui/views/controls/webview/webview.h"
++#include "ui/views/view.h"
 +#include "ui/views/widget/desktop_aura/desktop_native_widget_aura.h"
 +#include "ui/views/widget/widget.h"
 +#include "ui/views/widget/widget_observer.h"
@@ -247,6 +285,8 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +
 +constexpr char kUiSwitch[] = "tsubasa-ui";
 +constexpr char kPlainSwitch[] = "tsubasa-plain";
++// Set once Tsubasa runs: Chrome's tips and its download bubble stay away (as on macOS).
++constexpr char kBrowserSwitch[] = "tsubasa-browser";
 +
 +// tsubasa_win.dll's functions, resolved at run time: nothing here links against it, so the UI
 +// changes without a Chromium rebuild.
@@ -284,6 +324,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  decltype(&tsubasa_win_free_text) free_text = nullptr;
 +  decltype(&tsubasa_win_set_memory) set_memory = nullptr;
 +  decltype(&tsubasa_win_open_external) open_external = nullptr;
++  decltype(&tsubasa_win_start_private) start_private = nullptr;
 +  HMODULE module = nullptr;
 +
 +  bool HasExtras() const { return set_extras && answer && image && page_script && free_text; }
@@ -334,6 +375,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +    TSUBASA_TRY(free_text, tsubasa_win_free_text)
 +    TSUBASA_TRY(set_memory, tsubasa_win_set_memory)
 +    TSUBASA_TRY(open_external, tsubasa_win_open_external)
++    TSUBASA_TRY(start_private, tsubasa_win_start_private)
 +#undef TSUBASA_TRY
 +    module = m;
 +    return true;
@@ -475,8 +517,101 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  return px;
 +}
 +
++// The page's bookmark: no value when it can't have one; `toggle` adds or removes it first.
++std::optional<bool> BookmarkPage(content::WebContents* contents, bool toggle) {
++  if (!contents) {
++    return std::nullopt;
++  }
++  bookmarks::BookmarkModel* model = BookmarkModelFactory::GetForBrowserContext(contents->GetBrowserContext());
++  const GURL url = contents->GetLastCommittedURL();
++  if (!model || !model->loaded() || !url.is_valid() || url.IsAboutBlank()) {
++    return std::nullopt;
++  }
++  if (toggle) {
++    if (bookmarks::IsBookmarkedByUser(model, url)) {
++      bookmarks::RemoveAllBookmarks(model, url, FROM_HERE);
++    } else {
++      bookmarks::AddIfNotBookmarked(model, url, contents->GetTitle());
++    }
++  }
++  return bookmarks::IsBookmarkedByUser(model, url);
++}
++
++// The bookmarks with every word of `query` in their title, address or folder; a folder's together,
++// in the person's order.
++base::ListValue BookmarksMatching(Profile* profile, const std::u16string& query) {
++  base::ListValue out;
++  bookmarks::BookmarkModel* model = BookmarkModelFactory::GetForBrowserContext(profile);
++  if (!model || !model->loaded()) {
++    return out;
++  }
++  const std::vector<std::u16string> words =
++      base::SplitString(base::i18n::ToLower(query), u" ", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++  // As many as Ctrl+T lists; typing finds the rest.
++  constexpr size_t kMost = 400;
++  auto walk = [&](auto& self, const bookmarks::BookmarkNode* folder, const std::u16string& name) -> void {
++    for (const auto& node : folder->children()) {
++      if (!node->is_url() || out.size() >= kMost) {
++        continue;
++      }
++      const std::u16string all =
++          base::i18n::ToLower(node->GetTitle() + u" " + name + u" ") + base::UTF8ToUTF16(node->url().spec());
++      if (!std::ranges::all_of(words, [&](const std::u16string& w) { return all.find(w) != std::u16string::npos; })) {
++        continue;
++      }
++      out.Append(base::DictValue()
++                     .Set("title", node->GetTitle())
++                     .Set("url", node->url().spec())
++                     .Set("folder", name));
++    }
++    for (const auto& node : folder->children()) {
++      if (node->is_folder()) {
++        // The browser's own top folders name themselves; the person's say where they are.
++        self(self, node.get(), folder->is_permanent_node() ? node->GetTitle() : name + u" \u203a " + node->GetTitle());
++      }
++    }
++  };
++  for (const auto& top : model->root_node()->children()) {
++    walk(walk, top.get(), top->GetTitle());
++  }
++  return out;
++}
++
++// Whether a page can go to sleep unasked: out of sight for `hidden`, and nothing would be lost by
++// Chrome's own rules (no half-filled form, call, recent sound, capture, notifications...).
++bool MaySleep(content::WebContents* contents, base::TimeDelta hidden) {
++  namespace pm = performance_manager;
++  if (!contents || contents->GetVisibility() == content::Visibility::VISIBLE || !pm::PerformanceManager::IsAvailable()) {
++    return false;
++  }
++  base::WeakPtr<pm::PageNode> node = pm::PerformanceManager::GetPrimaryPageNodeForWebContents(contents);
++  auto* policy = pm::policies::DiscardEligibilityPolicy::GetFromGraph(pm::PerformanceManager::GetGraph());
++  return node && policy &&
++         policy->CanDiscardWithCustomRecentVisibilityWindow(node.get(), ::mojom::LifecycleUnitDiscardReason::PROACTIVE,
++                                                            hidden) == pm::policies::CanDiscardResult::kEligible;
++}
++
 +class Host;
++// The main window's; and the private windows', over off-the-record browsers (the newest last).
 +Host* g_host = nullptr;
++std::vector<Host*>& PrivateHosts() {
++  static base::NoDestructor<std::vector<Host*>> hosts;
++  return *hosts;
++}
++// The one an extension was last told to open its window in.
++Host* g_extension_host = nullptr;
++
++// Whether a window is still there.
++bool Alive(Host* host) {
++  return host && (host == g_host || std::ranges::find(PrivateHosts(), host) != PrivateHosts().end());
++}
++// The window whose page `contents` is (or is becoming), the one whose tabs are `browser`'s, and the
++// one for `profile`; null: not Tsubasa's.
++Host* HostOf(content::WebContents* contents);
++Host* HostIn(const BrowserWindowInterface* browser);
++Host* HostFor(Profile* profile);
++// A new private window, with `url` if it's valid. False: they're turned off, or this library hasn't them.
++bool OpenPrivateWindow(const GURL& url);
 +
 +// A tab's page: a frameless widget showing the WebContents' view, its window in Tsubasa's column.
 +class PageWindow : public web_modal::WebContentsModalDialogHost, public views::WidgetObserver {
@@ -551,6 +686,136 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  base::ObserverList<web_modal::ModalDialogHostObserver> dialogs_;
 +};
 +
++// The view Chrome's side panel holds for an extension's panel (tsubasa/side_panel_hook.h): while
++// it's there, Tsubasa shows the panel's own page beside `page`, in a drawer like developer tools'.
++// `everywhere`: the panel is the same on every page (it stays by the one it was opened on).
++class SidePanelView;
++std::vector<SidePanelView*>& SidePanels() {
++  static base::NoDestructor<std::vector<SidePanelView*>> panels;
++  return *panels;
++}
++
++class SidePanelView : public views::View, public extensions::ExtensionView, public extensions::ExtensionHostObserver {
++ public:
++  SidePanelView(Host* owner,
++                extensions::ExtensionViewHost* host,
++                uint64_t page,
++                bool everywhere,
++                base::RepeatingClosure close,
++                base::OnceClosure gone)
++      : owner_(owner),
++        host_(host),
++        page_(page),
++        everywhere_(everywhere),
++        close_(std::move(close)),
++        gone_(std::move(gone)),
++        extension_id_(host->extension()->id()),
++        name_(host->extension()->name()) {
++    host_->set_view(this);
++    host_observation_.Observe(host_.get());
++    SidePanels().push_back(this);
++  }
++
++  ~SidePanelView() override {
++    std::erase(SidePanels(), this);
++    Hide();
++    if (host_) {
++      host_->set_view(nullptr);
++      host_observation_.Reset();
++      host_ = nullptr;
++    }
++    // The host goes with it.
++    if (gone_) {
++      std::move(gone_).Run();
++    }
++  }
++
++  // views::View: Chrome's side panel put it up (the first time, or its page is the active one
++  // again; it goes on showing beside its page meanwhile).
++  void AddedToWidget() override {
++    if (!host_) {
++      return;
++    }
++    const bool first = !std::exchange(started_, true);
++    if (first) {
++      host_->CreateRendererSoon();
++    }
++    Show();
++    if (first) {
++      host_->host_contents()->Focus();
++    }
++  }
++
++  // extensions::ExtensionView:
++  gfx::NativeView GetNativeView() override {
++    return host_ ? host_->host_contents()->GetNativeView() : gfx::NativeView();
++  }
++  void ResizeDueToAutoResize(content::WebContents*, const gfx::Size&) override {}
++  void RenderFrameCreated(content::RenderFrameHost*) override {}
++  bool HandleKeyboardEvent(content::WebContents*, const input::NativeWebKeyboardEvent&) override { return false; }
++  void OnLoaded() override {}
++
++  // extensions::ExtensionHostObserver:
++  void OnExtensionHostDestroyed(extensions::ExtensionHost*) override {
++    Hide();
++    host_observation_.Reset();
++    host_ = nullptr;
++  }
++
++  void MoveTo(uint64_t page) {
++    Hide();
++    page_ = page;
++    Show();
++    if (host_) {
++      host_->host_contents()->Focus();
++    }
++  }
++
++  // Not from inside a call of the panel's own (or of the tab strip's): its view goes with it.
++  void CloseSoon() { base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, close_); }
++
++  // On screen or not (its page scrolled away, folded...).
++  void Seen(bool seen) {
++    if (host_ && window_) {
++      host_->host_contents()->UpdateWebContentsVisibility(seen ? content::Visibility::VISIBLE
++                                                               : content::Visibility::HIDDEN);
++    }
++  }
++
++  Host* owner() const { return owner_; }
++  uint64_t page() const { return page_; }
++  bool everywhere() const { return everywhere_; }
++  bool shown() const { return window_ != nullptr; }
++  const std::string& extension_id() const { return extension_id_; }
++
++ private:
++  void Show();
++  void Hide();
++
++  // (Only used while it's `Alive`.)
++  raw_ptr<Host, DanglingUntriaged> owner_;
++  raw_ptr<extensions::ExtensionViewHost> host_;
++  uint64_t page_;
++  const bool everywhere_;
++  base::RepeatingClosure close_;
++  base::OnceClosure gone_;
++  const std::string extension_id_;
++  const std::string name_;
++  std::unique_ptr<PageWindow> window_;
++  bool started_ = false;
++  base::ScopedObservation<extensions::ExtensionHost, extensions::ExtensionHostObserver> host_observation_{this};
++};
++
++// The one showing beside a page (the newest: a second takes the first's place).
++SidePanelView* SidePanelAt(Host* owner, uint64_t page) {
++  for (SidePanelView* panel : base::Reversed(SidePanels())) {
++    if (panel->owner() == owner && panel->page() == page && panel->shown()) {
++      return panel;
++    }
++  }
++  return nullptr;
++}
++
 +// A permission prompt (notifications, location, camera...) as Tsubasa shows it: a card under the
 +// page's grip. Chrome destroys it once answered or when the request goes; the card goes with it.
 +class PermissionCard;
@@ -561,7 +826,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +
 +class PermissionCard : public permissions::PermissionPrompt {
 + public:
-+  PermissionCard(uint64_t tab, permissions::PermissionPrompt::Delegate* delegate);
++  PermissionCard(Host* owner, uint64_t tab, permissions::PermissionPrompt::Delegate* delegate);
 +  ~PermissionCard() override;
 +
 +  // 0 block, 1 allow, 2 allow this time, 3 dismissed.
@@ -591,6 +856,8 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  }
 +
 + private:
++  // (Only used while it's `Alive`.)
++  raw_ptr<Host, DanglingUntriaged> owner_;
 +  uint64_t tab_;
 +  base::WeakPtr<permissions::PermissionPrompt::Delegate> delegate_;
 +};
@@ -598,7 +865,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +// A tab's title, address, loading, audio and favicon, pushed to Tsubasa as they change.
 +class TabWatch : public content::WebContentsObserver, public favicon::FaviconDriverObserver {
 + public:
-+  TabWatch(content::WebContents* contents, uint64_t id);
++  TabWatch(Host* owner, content::WebContents* contents, uint64_t id);
 +  ~TabWatch() override;
 +
 +  void Push();
@@ -614,6 +881,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  void OnFaviconUpdated(favicon::FaviconDriver*, NotificationIconType, const GURL&, bool, const gfx::Image& image) override;
 +
 + private:
++  raw_ptr<Host> owner_;
 +  uint64_t id_;
 +  base::ScopedObservation<favicon::FaviconDriver, favicon::FaviconDriverObserver> favicon_{this};
 +};
@@ -622,7 +890,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +// engine's suggestions) and its History scope (the history service, newest first).
 +class Suggester : public AutocompleteController::Observer {
 + public:
-+  explicit Suggester(Profile* profile) : profile_(profile) {
++  Suggester(Host* owner, Profile* profile) : owner_(owner), profile_(profile) {
 +    AutocompleteControllerConfig config{
 +        .provider_types = static_cast<int>(
 +            AutocompleteProvider::Type::kBookmark | AutocompleteProvider::Type::kHistoryQuick |
@@ -662,6 +930,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  bool sites_loading_ = false;
 +  base::CancelableTaskTracker sites_tracker_;
 +
++  raw_ptr<Host> owner_;
 +  raw_ptr<Profile> profile_;
 +  std::string query_;
 +  std::unique_ptr<AutocompleteController> autocomplete_;
@@ -671,33 +940,47 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +
 +class Host : public TabStripModelObserver, public find_in_page::FindResultObserver {
 + public:
-+  Host(Profile* profile, const Api& api) : profile_(profile), api_(api) {}
++  // `main`: the main window's, for a private one.
++  Host(Profile* profile, const Api& api, Host* main = nullptr) : profile_(profile), api_(api), main_(main) {}
++  ~Host() override {
++    if (win_) {
++      api_.win_free(std::exchange(win_, nullptr));
++    }
++  }
 +
-+  bool Start() {
++  bool is_private() const { return main_ != nullptr; }
++  BrowserWindowInterface* browser() const { return browser_; }
++  Profile* profile() const { return profile_; }
++  bool Owns(content::WebContents* contents) const { return pages_.contains(contents); }
++  bool restoring() const { return restoring_; }
++  void PeekNext(const GURL& url) { peek_pending_.push_back(url); }
++
++  // `first`: a private window's first page.
++  bool Start(const GURL& first = GURL()) {
 +    TsubasaWinDelegate d = {};
 +    d.ctx = this;
-+    d.activate_tab = [](void*, uint64_t tab, uint32_t wake) { g_host->Activate(tab, wake != 0); };
-+    d.close_tab = [](void*, uint64_t tab) { g_host->Close(tab); };
-+    d.navigate_tab = [](void*, uint64_t tab, uint32_t action) { g_host->Navigate(tab, action); };
-+    d.open_text = [](void*, const char* text, uint64_t tab, uint64_t partition) {
-+      g_host->Open(text ? text : "", tab, partition);
++    d.activate_tab = [](void* ctx, uint64_t tab, uint32_t wake) { Of(ctx)->Activate(tab, wake != 0); };
++    d.close_tab = [](void* ctx, uint64_t tab) { Of(ctx)->Close(tab); };
++    d.navigate_tab = [](void* ctx, uint64_t tab, uint32_t action) { Of(ctx)->Navigate(tab, action); };
++    d.open_text = [](void* ctx, const char* text, uint64_t tab, uint64_t partition) {
++      Of(ctx)->Open(text ? text : "", tab, partition);
 +    };
-+    d.restore_url = [](void*, const char* url, const char* title, uint64_t partition, uint32_t asleep) {
-+      g_host->Restore(url ? url : "", title ? title : "", partition, asleep != 0);
++    d.restore_url = [](void* ctx, const char* url, const char* title, uint64_t partition, uint32_t asleep) {
++      Of(ctx)->Restore(url ? url : "", title ? title : "", partition, asleep != 0);
 +    };
-+    d.reopen_tab = [](void*, uint64_t tab, uint64_t partition) { g_host->Reopen(tab, partition); };
-+    d.clear_partition = [](void*, uint64_t partition) { g_host->ClearPartition(partition); };
-+    d.sleep_tab = [](void*, uint64_t tab) { g_host->Sleep(tab); };
-+    d.panel_query = [](void*, const char* q, uint32_t history) { g_host->suggester_->Query(q ? q : "", history != 0); };
-+    d.history_query = [](void*, const char* q, double before) { g_host->suggester_->History(q ? q : "", before); };
-+    d.delete_history_url = [](void*, const char* url) { g_host->suggester_->Delete(url ? url : ""); };
-+    d.find_in_tab = [](void*, uint64_t tab, const char* text, uint32_t forward, uint32_t) {
-+      g_host->Find(tab, text ? text : "", forward != 0);
++    d.reopen_tab = [](void* ctx, uint64_t tab, uint64_t partition) { Of(ctx)->Reopen(tab, partition); };
++    d.clear_partition = [](void* ctx, uint64_t partition) { Of(ctx)->ClearPartition(partition); };
++    d.sleep_tab = [](void* ctx, uint64_t tab) { Of(ctx)->Sleep(tab); };
++    d.panel_query = [](void* ctx, const char* q, uint32_t history) { if (Of(ctx)->suggester_) Of(ctx)->suggester_->Query(q ? q : "", history != 0); };
++    d.history_query = [](void* ctx, const char* q, double before) { if (Of(ctx)->suggester_) Of(ctx)->suggester_->History(q ? q : "", before); };
++    d.delete_history_url = [](void* ctx, const char* url) { if (Of(ctx)->suggester_) Of(ctx)->suggester_->Delete(url ? url : ""); };
++    d.find_in_tab = [](void* ctx, uint64_t tab, const char* text, uint32_t forward, uint32_t) {
++      Of(ctx)->Find(tab, text ? text : "", forward != 0);
 +    };
-+    d.stop_finding = [](void*, uint64_t tab) { g_host->StopFind(tab); };
-+    d.show_browser_page = [](void*, uint32_t which) { g_host->BrowserPage(which); };
-+    d.page_shown = [](void*, uint64_t tab, uint32_t shown) { g_host->Shown(tab, shown != 0); };
-+    d.window_closed = [](void*) { g_host->WindowClosed(); };
++    d.stop_finding = [](void* ctx, uint64_t tab) { Of(ctx)->StopFind(tab); };
++    d.show_browser_page = [](void* ctx, uint32_t which) { Of(ctx)->BrowserPage(which); };
++    d.page_shown = [](void* ctx, uint64_t tab, uint32_t shown) { Of(ctx)->Shown(tab, shown != 0); };
++    d.window_closed = [](void* ctx) { Of(ctx)->WindowClosed(); };
 +    d.permission_answer = [](void*, uint64_t tab, uint32_t answer) {
 +      auto it = PermissionCards().find(tab);
 +      if (it != PermissionCards().end()) {
@@ -711,121 +994,44 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +      return false;
 +    }
 +    keep_alive_ = std::make_unique<ScopedKeepAlive>(KeepAliveOrigin::BROWSER, KeepAliveRestartOption::DISABLED);
-+    profile_keep_alive_ = std::make_unique<ScopedProfileKeepAlive>(profile_, ProfileKeepAliveOrigin::kBrowserWindow);
-+    suggester_ = std::make_unique<Suggester>(profile_);
-+
-+    // The hidden browser's contents view leaves Tsubasa's pages where they are.
-+    // (Any tab of this browser's: one being added isn't in `pages_` yet when the contents view is
-+    // told of it, but already knows the window it goes into.)
-+    views::SetTsubasaOwnsNativeView([](content::WebContents* contents) {
-+      if (!g_host || !contents) {
-+        return false;
-+      }
-+      tabs::TabInterface* tab = tabs::TabInterface::MaybeGetFromContents(contents);
-+      return g_host->pages_.count(contents) != 0 ||
-+             (tab && tab->GetBrowserWindowInterface() == g_host->browser_.get());
-+    });
-+    // Tsubasa wakes its pages itself (Activate): Chrome's own load-when-shown would wake every
-+    // asleep page whose window comes back on screen. (Declared in tsubasa_ca_context_mac.h,
-+    // defined in web_contents_impl.cc on every platform.)
-+    content::SetTsubasaHoldReload([](content::WebContents* contents) {
-+      return g_host && (g_host->restoring_ || g_host->pages_.count(contents) != 0);
-+    });
-+    // Separate logins: new tabs Tsubasa opens get the storage it names; Chrome's own new tabs (a
-+    // link to a new tab) keep the storage of the page they came from.
-+    tsubasa::g_new_tab_site_instance_hook = [](const NavigateParams& params,
-+                                                const GURL& url) -> scoped_refptr<content::SiteInstance> {
-+      if (!g_host || params.browser.get() != g_host->browser_.get()) {
-+        return nullptr;
-+      }
-+      Profile* profile = g_host->profile_;
-+      const uint64_t partition = g_next_partition ? *g_next_partition : PartitionIdOf(params.source_contents);
-+      if (!partition) {
-+        return nullptr;
-+      }
-+      return content::SiteInstance::CreateForFixedStoragePartition(profile, url, SpacePartition(profile, partition));
-+    };
-+    // Extensions' popup windows (chrome.windows.create, type popup: a password manager's unlock,
-+    // a sign-in helper): pages in Tsubasa's Peek, not a window of their own
-+    // (tsubasa/extension_window_hook.h).
-+    tsubasa::g_extension_window_hook = [](Profile* profile) -> BrowserWindowInterface* {
-+      if (!g_host || !g_host->browser_ || g_host->browser_->GetProfile() != profile) {
-+        return nullptr;
-+      }
-+      return g_host->browser_.get();
-+    };
-+    tsubasa::g_peek_next_hook = [](const GURL& url) {
-+      if (g_host) {
-+        g_host->peek_pending_.push_back(url);
-+      }
-+    };
-+    // A page asking to be active (a click into it): Tsubasa's tab, in Tsubasa's window.
-+    tsubasa::g_activate_contents_hook = [](content::WebContents* contents) {
-+      return g_host && g_host->ActivateContents(contents);
-+    };
-+    // Chrome's window for these tabs stays hidden, and its dialogs for a page open in the page.
-+    tsubasa::g_hidden_window_hook = [](const BrowserWindowInterface* browser) {
-+      return g_host && browser && browser == g_host->browser_.get();
-+    };
-+    tsubasa::g_dialog_host_hook = [](const BrowserWindowInterface* browser,
-+                                     content::WebContents* contents) -> web_modal::WebContentsModalDialogHost* {
-+      if (!g_host || !browser || browser != g_host->browser_.get()) {
-+        return nullptr;
-+      }
-+      if (!contents && g_host->model_) {
-+        contents = g_host->model_->GetActiveWebContents();
-+      }
-+      auto it = g_host->pages_.find(contents);
-+      return it != g_host->pages_.end() ? it->second.get() : nullptr;
-+    };
-+    // Permission prompts: Tsubasa's card under the page's grip (Chrome's bubble would anchor to the
-+    // hidden browser window).
-+    tsubasa::g_permission_prompt_hook = [](content::WebContents* contents,
-+                                           permissions::PermissionPrompt::Delegate* delegate)
-+        -> std::unique_ptr<permissions::PermissionPrompt> {
-+      const uint64_t id = g_host ? IdOf(contents) : 0;
-+      if (!id) {
-+        return nullptr;  // not one of Tsubasa's pages: Chrome's own prompt
-+      }
-+      return std::make_unique<PermissionCard>(id, delegate);
-+    };
-+    // Shift-clicks and popups open as Tsubasa's pages, Chrome's history page as Tsubasa's History.
-+    tsubasa::g_navigate_hook = [](NavigateParams* params) {
-+      return g_host && g_host->extras_ && g_host->extras_->Navigating(params);
-+    };
-+    // Started again, or a link from another app: Tsubasa's window (links in its mini window).
-+    tsubasa::g_external_urls_hook = [](const std::vector<GURL>& urls) { return g_host && g_host->External(urls); };
-+    // Developer tools: beside their page in the strip (tsubasa/devtools_hook.h). Other windows'
-+    // (an extension's page, a worker) have a window of their own.
-+    {
-+      ScopedDictPrefUpdate update(profile_->GetPrefs(), prefs::kDevToolsPreferences);
-+      update->Set("currentDockState", "\"undocked\"");
++    if (!is_private()) {
++      profile_keep_alive_ = std::make_unique<ScopedProfileKeepAlive>(profile_, ProfileKeepAliveOrigin::kBrowserWindow);
++      InstallHooks();
 +    }
-+    tsubasa::g_devtools_owns_hook = [](content::WebContents* inspected) {
-+      return g_host && g_host->api_.HasExtras() && g_host->pages_.contains(inspected);
-+    };
-+    tsubasa::g_devtools_changed_hook = [](content::WebContents* inspected) {
-+      if (g_host) {
-+        g_host->PushDevTools(inspected);
-+      }
-+    };
++    suggester_ = std::make_unique<Suggester>(this, profile_);
 +
-+    browser_ = CreateBrowserWindow(BrowserWindowCreateParams(profile_.get(), /*from_user_gesture=*/false));
++    {
++      base::AutoReset<bool> making(&tsubasa::g_making_own_window, true);
++      browser_ = CreateBrowserWindow(BrowserWindowCreateParams(profile_.get(), /*from_user_gesture=*/false));
++    }
++    if (!browser_) {
++      return false;
++    }
 +    model_ = browser_->GetTabStripModel();
 +    model_->AddObserver(this);
 +
 +    StartExtras();
 +    api_.hook_keys(win_);
-+    api_.open_store(win_, profile_->GetPath().AppendASCII("Tsubasa.sqlite").AsUTF8Unsafe().c_str());
-+    EnsureSearchEngine(profile_);
++    if (is_private()) {
++      // Set up as the main window is; nothing in it is saved.
++      api_.start_private(win_, main_->win_);
++    } else {
++      api_.open_store(win_, profile_->GetPath().AppendASCII("Tsubasa.sqlite").AsUTF8Unsafe().c_str());
++      EnsureSearchEngine(profile_);
++    }
 +    api_.show(win_, 0);
 +    // Chrome's bubbles (passwords, translate, a bookmark, site info, the extensions menu and
 +    // extensions' popups) point at its toolbar: keep it over the focused page as that moves.
-+    align_timer_.Start(FROM_HERE, base::Milliseconds(250), base::BindRepeating([] {
-+      if (g_host) {
-+        g_host->AlignBrowserWindow();
++    align_timer_.Start(FROM_HERE, base::Milliseconds(250), this, &Host::AlignBrowserWindow);
++    if (is_private()) {
++      if (first.is_valid()) {
++        chrome::AddTabAt(browser_, first, -1, /*foreground=*/true);
 +      }
-+    }));
++      if (const HWND top = api_.hwnd(win_)) {
++        ::SetForegroundWindow(top);
++      }
++      return true;
++    }
 +    memory_timer_.Start(FROM_HERE, base::Seconds(10), base::BindRepeating([] {
 +      if (g_host) {
 +        g_host->MeasureMemory();
@@ -845,49 +1051,220 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +    return true;
 +  }
 +
++  // Chrome's hooks into Tsubasa, for every window of it.
++  void InstallHooks() {
++    // The hidden browser's contents view leaves Tsubasa's pages where they are.
++    // (Any tab of this browser's: one being added isn't in `pages_` yet when the contents view is
++    // told of it, but already knows the window it goes into.)
++    views::SetTsubasaOwnsNativeView([](content::WebContents* contents) {
++      if (HostOf(contents)) {
++        return true;
++      }
++      tabs::TabInterface* tab = contents ? tabs::TabInterface::MaybeGetFromContents(contents) : nullptr;
++      return tab && HostIn(tab->GetBrowserWindowInterface());
++    });
++    // Tsubasa wakes its pages itself (Activate): Chrome's own load-when-shown would wake every
++    // asleep page whose window comes back on screen. (Declared in tsubasa_ca_context_mac.h,
++    // defined in web_contents_impl.cc on every platform.)
++    content::SetTsubasaHoldReload([](content::WebContents* contents) {
++      return g_host && (g_host->restoring() || HostOf(contents));
++    });
++    // Separate logins: new tabs Tsubasa opens get the storage it names; Chrome's own new tabs (a
++    // link to a new tab) keep the storage of the page they came from.
++    tsubasa::g_new_tab_site_instance_hook = [](const NavigateParams& params,
++                                                const GURL& url) -> scoped_refptr<content::SiteInstance> {
++      Host* host = HostIn(params.browser.get());
++      if (!host) {
++        return nullptr;
++      }
++      Profile* profile = host->profile();
++      const uint64_t partition = g_next_partition ? *g_next_partition : PartitionIdOf(params.source_contents);
++      if (!partition) {
++        return nullptr;
++      }
++      return content::SiteInstance::CreateForFixedStoragePartition(profile, url, SpacePartition(profile, partition));
++    };
++    // Extensions' popup windows (chrome.windows.create, type popup: a password manager's unlock,
++    // a sign-in helper): pages in Tsubasa's Peek, not a window of their own
++    // (tsubasa/extension_window_hook.h).
++    tsubasa::g_extension_window_hook = [](Profile* profile) -> BrowserWindowInterface* {
++      Host* host = HostFor(profile);
++      if (!host) {
++        return nullptr;
++      }
++      g_extension_host = host;
++      return host->browser();
++    };
++    tsubasa::g_peek_next_hook = [](const GURL& url) {
++      if (Alive(g_extension_host)) {
++        g_extension_host->PeekNext(url);
++      }
++    };
++    tsubasa::g_peek_contents_hook = [](content::WebContents* contents) {
++      if (Host* host = HostOf(contents)) {
++        host->api().peek_tab(host->win(), IdOf(contents));
++      }
++    };
++    // Chrome's own ways to things Tsubasa has: a new page, what was closed, a bookmark.
++    tsubasa::g_new_page_hook = [](BrowserWindowInterface* browser) { return Tell(HostIn(browser), "new-page", 0); };
++    tsubasa::g_reopen_hook = [](BrowserWindowInterface* browser) { return Tell(HostIn(browser), "reopen", 0); };
++    tsubasa::g_bookmark_hook = [](content::WebContents* contents) {
++      return Tell(HostOf(contents), "bookmark-page", IdOf(contents));
++    };
++    // Chrome's New Incognito Window (its menus, Ctrl+Shift+N in a page).
++    tsubasa::g_private_window_hook = []() -> bool { return OpenPrivateWindow(GURL()); };
++    // A page asking to be active (a click into it): Tsubasa's tab, in Tsubasa's window.
++    tsubasa::g_activate_contents_hook = [](content::WebContents* contents) {
++      Host* host = HostOf(contents);
++      return host && host->ActivateContents(contents);
++    };
++    // Chrome's window for these tabs stays hidden, and its dialogs for a page open in the page.
++    tsubasa::g_hidden_window_hook = [](const BrowserWindowInterface* browser) { return HostIn(browser) != nullptr; };
++    tsubasa::g_dialog_host_hook = [](const BrowserWindowInterface* browser,
++                                     content::WebContents* contents) -> web_modal::WebContentsModalDialogHost* {
++      Host* host = HostIn(browser);
++      return host ? host->DialogHost(contents) : nullptr;
++    };
++    // Permission prompts: Tsubasa's card under the page's grip (Chrome's bubble would anchor to the
++    // hidden browser window).
++    tsubasa::g_permission_prompt_hook = [](content::WebContents* contents,
++                                           permissions::PermissionPrompt::Delegate* delegate)
++        -> std::unique_ptr<permissions::PermissionPrompt> {
++      Host* host = HostOf(contents);
++      const uint64_t id = host ? IdOf(contents) : 0;
++      if (!id) {
++        return nullptr;  // not one of Tsubasa's pages: Chrome's own prompt
++      }
++      return std::make_unique<PermissionCard>(host, id, delegate);
++    };
++    // Shift-clicks and popups open as Tsubasa's pages, Chrome's history page as Tsubasa's History.
++    tsubasa::g_navigate_hook = [](NavigateParams* params) {
++      Host* from = HostOf(params->source_contents);
++      // A link into a private window ("Open Link in Incognito Window"): Tsubasa's own. In a private
++      // window already: another page there.
++      if (params->disposition == WindowOpenDisposition::kOffTheRecord && g_host) {
++        if (from && from->is_private()) {
++          params->disposition = WindowOpenDisposition::kNewForegroundTab;
++          params->browser = from->browser();
++          return false;
++        }
++        return OpenPrivateWindow(params->url);
++      }
++      Host* host = from ? from : HostIn(params->browser.get());
++      host = host ? host : g_host;
++      return host && host->extras() && host->extras()->Navigating(params);
++    };
++    // Started again, or a link from another app: Tsubasa's window (links in its mini window).
++    tsubasa::g_external_urls_hook = [](const std::vector<GURL>& urls) { return g_host && g_host->External(urls); };
++    // Extensions' side panels: beside their page too.
++    tsubasa::g_side_panel_view_hook = [](extensions::ExtensionViewHost* view_host, BrowserWindowInterface* browser,
++                                         tabs::TabInterface* tab, base::RepeatingClosure close,
++                                         base::OnceClosure gone) -> std::unique_ptr<views::View> {
++      Host* host = HostIn(browser);
++      content::WebContents* page =
++          !host || !host->model_ ? nullptr : tab ? tab->GetContents() : host->model_->GetActiveWebContents();
++      if (!page || !host->Owns(page) || !host->api_.HasExtras()) {
++        return nullptr;
++      }
++      return std::make_unique<SidePanelView>(host, view_host, IdOf(page), /*everywhere=*/!tab, std::move(close),
++                                             std::move(gone));
++    };
++    // Developer tools: beside their page in the strip (tsubasa/devtools_hook.h). Other windows'
++    // (an extension's page, a worker) have a window of their own.
++    {
++      ScopedDictPrefUpdate update(profile_->GetPrefs(), prefs::kDevToolsPreferences);
++      update->Set("currentDockState", "\"undocked\"");
++    }
++    tsubasa::g_devtools_owns_hook = [](content::WebContents* inspected) {
++      Host* host = HostOf(inspected);
++      return host && host->api().HasExtras();
++    };
++    tsubasa::g_devtools_changed_hook = [](content::WebContents* inspected) {
++      if (Host* host = HostOf(inspected)) {
++        host->PushDevTools(inspected);
++      }
++    };
++    // Pages preload as in Chrome (ungoogled-chromium's default is off); what the person chose in
++    // Settings stays.
++    profile_->GetPrefs()->SetDefaultPrefValue(
++        prefs::kNetworkPredictionOptions,
++        base::Value(static_cast<int>(prefetch::NetworkPredictionOptions::kStandard)));
++  }
++
++  // News for a window's interface that needs no answer. False: there's none to tell.
++  static bool Tell(Host* host, const char* what, uint64_t tab) {
++    if (!host || !host->api_.HasExtras()) {
++      return false;
++    }
++    host->api_.answer(host->win_, what, tab, "{}");
++    return true;
++  }
++
++  // The window a page's dialogs open in (none given: the active page's).
++  web_modal::WebContentsModalDialogHost* DialogHost(content::WebContents* contents) {
++    if (!contents && model_) {
++      contents = model_->GetActiveWebContents();
++    }
++    auto it = pages_.find(contents);
++    return it != pages_.end() ? it->second.get() : nullptr;
++  }
++
 +  // What Tsubasa's window can ask for beyond the delegate (extras_win.h), its shield and boosts.
 +  void StartExtras() {
 +    if (!api_.HasExtras()) {
 +      return;
 +    }
 +    ExtrasWin::Ui ui;
-+    ui.answer = base::BindRepeating([](const char* what, uint64_t tab, const std::string& json) {
-+      if (g_host) {
-+        g_host->api_.answer(g_host->win_, what, tab, json.c_str());
-+      }
-+    });
-+    ui.image = base::BindRepeating([](const char* what, const std::string& key, const SkBitmap& picture) {
-+      if (g_host) {
-+        const std::vector<uint8_t> px = Bgra(picture);
-+        g_host->api_.image(g_host->win_, what, key.c_str(), px.empty() ? nullptr : px.data(),
++    // (The extras are this window's and go before it.)
++    ui.answer = base::BindRepeating(
++        [](Host* host, const char* what, uint64_t tab, const std::string& json) {
++          host->api_.answer(host->win_, what, tab, json.c_str());
++        },
++        base::Unretained(this));
++    ui.image = base::BindRepeating(
++        [](Host* host, const char* what, const std::string& key, const SkBitmap& picture) {
++          const std::vector<uint8_t> px = Bgra(picture);
++          host->api_.image(host->win_, what, key.c_str(), px.empty() ? nullptr : px.data(),
 +                           px.empty() ? 0 : picture.width(), px.empty() ? 0 : picture.height());
-+      }
-+    });
-+    ui.contents = base::BindRepeating([](uint64_t tab) -> content::WebContents* {
-+      return g_host ? g_host->ContentsFor(tab) : nullptr;
-+    });
++        },
++        base::Unretained(this));
++    ui.contents = base::BindRepeating(&Host::ContentsFor, base::Unretained(this));
 +    ui.id = base::BindRepeating([](content::WebContents* contents) { return IdOf(contents); });
-+    ui.open = base::BindRepeating([](const GURL& url, bool peek) {
-+      if (!g_host || !g_host->browser_) {
-+        return;
-+      }
-+      if (peek) {
-+        g_host->peek_pending_.push_back(url);  // the page Chrome is about to make
-+      } else {
-+        chrome::AddTabAt(g_host->browser_, url, -1, /*foreground=*/true);
-+      }
-+    });
-+    ui.show_history = base::BindRepeating([] {
-+      if (g_host) {
-+        g_host->api_.show_history(g_host->win_);
-+      }
-+    });
-+    ui.before_popup = base::BindRepeating([] {
-+      if (g_host) {
-+        g_host->PrepareToolbar();
-+      }
-+    });
++    ui.open = base::BindRepeating(
++        [](Host* host, const GURL& url, bool peek) {
++          if (!host->browser_) {
++            return;
++          }
++          if (peek) {
++            host->peek_pending_.push_back(url);  // the page Chrome is about to make
++          } else {
++            chrome::AddTabAt(host->browser_, url, -1, /*foreground=*/true);
++          }
++        },
++        base::Unretained(this));
++    ui.show_history = base::BindRepeating([](Host* host) { host->api_.show_history(host->win_); }, base::Unretained(this));
++    ui.before_popup = base::BindRepeating(&Host::PrepareToolbar, base::Unretained(this));
++    ui.ask = base::BindRepeating(&Host::Ask, base::Unretained(this));
++    ui.move_side = base::BindRepeating(&Host::MoveSidePanel, base::Unretained(this));
 +    extras_ = std::make_unique<ExtrasWin>(profile_, browser_, std::move(ui));
++    if (!is_private()) {
++      ServeExtras();
++    }
++    TsubasaWinExtras x = {};
++    x.size = sizeof(x);
++    x.ctx = this;
++    x.can = ExtrasWin::kCan;
++    x.ask = [](void* ctx, const char* what, uint64_t tab, const char* json) {
++      Host* host = Of(ctx);
++      if (host->extras_ && what) {
++        host->extras_->Ask(what, tab, json ? json : "{}");
++      }
++    };
++    api_.set_extras(win_, &x);
++  }
++
++  // The person's boosts and the shield, for every window's pages: the main one's library has them.
++  void ServeExtras() {
 +    g_page_script_hook = [](const std::string& url) -> std::string {
 +      char* text = g_host ? g_host->api_.page_script(g_host->win_, url.c_str()) : nullptr;
 +      if (!text) {
@@ -898,15 +1275,133 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +      return script;
 +    };
 +    InstallShield(reinterpret_cast<void*>(api_.module));
-+    TsubasaWinExtras x = {};
-+    x.size = sizeof(x);
-+    x.can = ExtrasWin::kCan;
-+    x.ask = [](void*, const char* what, uint64_t tab, const char* json) {
-+      if (g_host && g_host->extras_ && what) {
-+        g_host->extras_->Ask(what, tab, json ? json : "{}");
++  }
++
++  // The extras that are about this window's tabs. False: not one of these.
++  bool Ask(const std::string& what, uint64_t tab, const base::DictValue& q) {
++    auto answer = [&](base::DictValue value) { extras_->Answer(what.c_str(), tab, base::Value(std::move(value))); };
++    if (what == "undo-close") {
++      const std::string* url = q.FindString("url");
++      const bool back = UndoClose(url ? *url : std::string(), static_cast<uint64_t>(q.FindDouble("partition").value_or(0)),
++                                  q.FindBool("front").value_or(true));
++      answer(base::DictValue().Set("back", back));
++    } else if (what == "close-quiet") {
++      Close(tab, /*undo=*/false);
++    } else if (what == "bookmark") {
++      const bool toggle = q.FindBool("toggle").value_or(false);
++      const std::optional<bool> on = BookmarkPage(ContentsFor(tab), toggle);
++      answer(base::DictValue().Set("on", on ? base::Value(*on) : base::Value()).Set("toggled", toggle));
++    } else if (what == "bookmarks") {
++      const std::string* query = q.FindString("query");
++      const std::string text = query ? *query : std::string();
++      answer(base::DictValue().Set("query", text).Set("items", BookmarksMatching(profile_, base::UTF8ToUTF16(text))));
++    } else if (what == "remove-bookmark") {
++      bookmarks::BookmarkModel* bookmark_model = BookmarkModelFactory::GetForBrowserContext(profile_);
++      const std::string* url = q.FindString("url");
++      const GURL gurl(url ? *url : std::string());
++      if (bookmark_model && bookmark_model->loaded() && gurl.is_valid()) {
++        bookmarks::RemoveAllBookmarks(bookmark_model, gurl, FROM_HERE);
 +      }
-+    };
-+    api_.set_extras(win_, &x);
++    } else if (what == "print") {
++      if (content::WebContents* contents = ContentsFor(tab)) {
++        printing::StartPrint(printing::GetWebContentsToPrint(tabs::TabInterface::MaybeGetFromContents(contents)),
++                             profile_->GetPrefs()->GetBoolean(prefs::kPrintPreviewDisabled), /*has_selection=*/false);
++      }
++    } else if (what == "side") {
++      const int action = q.FindInt("action").value_or(0);
++      if (SidePanelView* panel = SidePanelAt(this, tab)) {
++        action == 0 ? panel->CloseSoon() : panel->Seen(action == 6);
++      }
++    } else if (what == "private-window") {
++      // Once this call is done: it's from inside this window's library, which makes the new one.
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
++                                                               base::BindOnce([] { OpenPrivateWindow(GURL()); }));
++    } else if (what == "may-sleep") {
++      base::ListValue tabs;
++      const base::TimeDelta hidden = base::Seconds(q.FindDouble("hidden").value_or(3 * 3600));
++      if (const base::ListValue* asked = q.FindList("tabs")) {
++        for (const base::Value& each : *asked) {
++          const std::optional<double> id = each.GetIfDouble();
++          if (id && MaySleep(ContentsFor(static_cast<uint64_t>(*id)), hidden)) {
++            tabs.Append(each.Clone());
++          }
++        }
++      }
++      answer(base::DictValue().Set("tabs", std::move(tabs)));
++    } else if (what == "preload") {
++      if (const std::optional<bool> on = q.FindBool("on")) {
++        prefetch::SetPreloadPagesState(profile_->GetPrefs(), *on ? prefetch::PreloadPagesState::kStandardPreloading
++                                                                 : prefetch::PreloadPagesState::kNoPreloading);
++      }
++      answer(base::DictValue().Set("on", prefetch::GetPreloadPagesState(*profile_->GetPrefs()) !=
++                                             prefetch::PreloadPagesState::kNoPreloading));
++    } else {
++      return false;
++    }
++    return true;
++  }
++
++  // The panel an extension has open beside another page, when it's the same on every page: comes
++  // over to the page in front instead of closing (its button pressed there). False: it has none.
++  bool MoveSidePanel(const std::string& extension_id) {
++    const uint64_t page = model_ ? IdOf(model_->GetActiveWebContents()) : 0;
++    for (SidePanelView* panel : SidePanels()) {
++      if (page && panel->everywhere() && panel->shown() && panel->owner() == this && panel->page() != page &&
++          panel->extension_id() == extension_id) {
++        panel->MoveTo(page);
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // Ctrl+Shift+T: a closed tab again, with where it had been (back and forward) from Chrome's list
++  // of them. `text`: its address, or nothing for the one closed last.
++  bool UndoClose(const std::string& text, uint64_t partition, bool front) {
++    const GURL url(text);
++    sessions::TabRestoreService* service = TabRestoreServiceFactory::GetForProfile(profile_);
++    const sessions::tab_restore::Tab* found = nullptr;
++    if (service) {
++      for (const auto& entry : service->entries()) {
++        if (entry->type != sessions::tab_restore::Type::TAB) {
++          continue;
++        }
++        const auto* tab = static_cast<const sessions::tab_restore::Tab*>(entry.get());
++        if (!tab->navigations.empty() &&
++            (text.empty() || tab->navigations[tab->normalized_navigation_index()].virtual_url() == url)) {
++          found = tab;
++          break;
++        }
++      }
++    }
++    if (found && !partition) {
++      const auto tabs = service->RestoreEntryById(
++          BrowserLiveTabContext::From(browser_), found->id,
++          front ? WindowOpenDisposition::kNewForegroundTab : WindowOpenDisposition::kNewBackgroundTab);
++      return tabs && !tabs->empty();
++    }
++    if (found) {
++      // A space with its own logins: Chrome would bring it back with everyone's.
++      const std::vector<sessions::SerializedNavigationEntry> navigations = found->navigations;
++      const int at = found->normalized_navigation_index();
++      service->RemoveEntryById(found->id);
++      std::unique_ptr<content::WebContents> contents =
++          NewContentsIn(profile_, partition, navigations[at].virtual_url(), !front);
++      std::vector<std::unique_ptr<content::NavigationEntry>> entries =
++          sessions::ContentSerializedNavigationBuilder::ToNavigationEntries(navigations, profile_);
++      contents->GetController().Restore(at, content::RestoreType::kRestored, &entries);
++      content::WebContents* raw = contents.get();
++      model_->AppendWebContents(std::move(contents), /*foreground=*/front);
++      raw->GetController().LoadIfNecessary();
++      return true;
++    }
++    if (!url.is_valid()) {
++      return false;
++    }
++    g_next_partition = partition;
++    chrome::AddTabAt(browser_, url, -1, front);
++    g_next_partition.reset();
++    return true;
 +  }
 +
 +  // Links from other apps, each in the mini window, which comes forward by itself (or as a page, for
@@ -956,28 +1451,39 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +            kb[process.pid()] = process.os_dump().private_footprint_kb;
 +            total += process.os_dump().private_footprint_kb;
 +          }
-+          TabStripModel* model = g_host->model_;
-+          std::map<base::ProcessId, std::vector<uint64_t>> pages;
-+          for (int i = 0; i < model->count(); ++i) {
-+            content::WebContents* contents = model->GetWebContentsAt(i);
-+            content::RenderProcessHost* process =
-+                contents->GetPrimaryMainFrame() ? contents->GetPrimaryMainFrame()->GetProcess() : nullptr;
-+            if (process && process->IsReady() && !contents->WasDiscarded()) {
-+              pages[process->GetProcess().Pid()].push_back(IdOf(contents));
-+            }
++          // Each window's own pages; the total is Tsubasa's.
++          std::vector<Host*> hosts = PrivateHosts();
++          hosts.push_back(g_host);
++          for (Host* host : hosts) {
++            host->SetMemory(kb, total);
 +          }
-+          std::vector<uint64_t> ids;
-+          std::vector<uint32_t> mb;
-+          for (const auto& [pid, tabs] : pages) {
-+            const uint64_t each = kb.count(pid) ? kb[pid] / 1024 / tabs.size() : 0;
-+            for (uint64_t id : tabs) {
-+              ids.push_back(id);
-+              mb.push_back(static_cast<uint32_t>(each));
-+            }
-+          }
-+          g_host->api_.set_memory(g_host->win_, static_cast<uint32_t>(total / 1024), ids.data(), mb.data(),
-+                                  static_cast<uint32_t>(ids.size()));
 +        }));
++  }
++
++  void SetMemory(const std::map<base::ProcessId, uint64_t>& kb, uint64_t total) {
++    if (!model_) {
++      return;
++    }
++    std::map<base::ProcessId, std::vector<uint64_t>> pages;
++    for (int i = 0; i < model_->count(); ++i) {
++      content::WebContents* contents = model_->GetWebContentsAt(i);
++      content::RenderProcessHost* process =
++          contents->GetPrimaryMainFrame() ? contents->GetPrimaryMainFrame()->GetProcess() : nullptr;
++      if (process && process->IsReady() && !contents->WasDiscarded()) {
++        pages[process->GetProcess().Pid()].push_back(IdOf(contents));
++      }
++    }
++    std::vector<uint64_t> ids;
++    std::vector<uint32_t> mb;
++    for (const auto& [pid, tabs] : pages) {
++      const auto it = kb.find(pid);
++      const uint64_t each = it != kb.end() ? it->second / 1024 / tabs.size() : 0;
++      for (uint64_t id : tabs) {
++        ids.push_back(id);
++        mb.push_back(static_cast<uint32_t>(each));
++      }
++    }
++    api_.set_memory(win_, static_cast<uint32_t>(total / 1024), ids.data(), mb.data(), static_cast<uint32_t>(ids.size()));
 +  }
 +
 +  ExtrasWin* extras() const { return extras_.get(); }
@@ -1039,10 +1545,13 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +    return true;
 +  }
 +
-+  void Close(uint64_t tab) {
++  // `undo`: the person's, kept in Chrome's list of closed tabs (an agent's isn't).
++  void Close(uint64_t tab, bool undo = true) {
 +    if (content::WebContents* contents = ContentsFor(tab)) {
 +      KeepWindowForLastClose();
-+      model_->CloseWebContentsAt(model_->GetIndexOfWebContents(contents), TabCloseTypes::CLOSE_USER_GESTURE);
++      model_->CloseWebContentsAt(model_->GetIndexOfWebContents(contents),
++                                 undo ? TabCloseTypes::CLOSE_USER_GESTURE | TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB
++                                      : TabCloseTypes::CLOSE_USER_GESTURE);
 +    }
 +  }
 +
@@ -1117,11 +1626,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +      g_next_partition.reset();
 +      if (asleep && model_->count() > 0) {
 +        const uint64_t id = IdOf(model_->GetWebContentsAt(model_->count() - 1));
-+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce([](uint64_t id) {
-+          if (g_host) {
-+            g_host->Sleep(id);
-+          }
-+        }, id));
++        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce(&Host::Sleep, weak_factory_.GetWeakPtr(), id));
 +      }
 +    } else if (asleep) {
 +      sessions::SerializedNavigationEntry entry;
@@ -1318,7 +1823,23 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +
 +  // Tsubasa's window closed: the browser quits. Gone at once from the screen; the keep-alives that
 +  // held the browser open without a visible window of its own let go, or it would stay running.
++  // A private one's ends that window alone, without asking its pages: nothing of them is kept.
 +  void WindowClosed() {
++    if (is_private()) {
++      if (const HWND top = api_.hwnd(win_)) {
++        ::ShowWindow(top, SW_HIDE);
++      }
++      if (browser_) {
++        UnloadController::From(browser_)->RunBeforeUnloadForShutdown(/*skip_beforeunload=*/true, base::DoNothing());
++        browser_->GetWindow()->Close();
++      }
++      return;
++    }
++    for (Host* host : PrivateHosts()) {
++      if (const HWND top = host->api_.hwnd(host->win_)) {
++        ::ShowWindow(top, SW_HIDE);
++      }
++    }
 +    api_.freeze_store(win_, 1);
 +    if (const HWND top = api_.hwnd(win_)) {
 +      ::ShowWindow(top, SW_HIDE);
@@ -1374,17 +1895,14 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +        }
 +        if (placeholder_) {
 +          // A page again: the blank tab that kept the window goes.
-+          base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce([] {
-+            if (g_host) {
-+              g_host->ClosePlaceholder();
-+            }
-+          }));
++          base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++              FROM_HERE, base::BindOnce(&Host::ClosePlaceholder, weak_factory_.GetWeakPtr()));
 +        }
 +        const uint64_t id = IdOf(added.contents);
 +        auto page = std::make_unique<PageWindow>(added.contents);
 +        const HWND hwnd = page->hwnd();
 +        pages_[added.contents] = std::move(page);
-+        watches_[added.contents] = std::make_unique<TabWatch>(added.contents, id);
++        watches_[added.contents] = std::make_unique<TabWatch>(this, added.contents, id);
 +        const bool active = selection.active_tab_changed() && selection.new_contents == added.contents;
 +        api_.add_tab(win_, id, hwnd, /*append=*/restoring_, active);
 +        watches_[added.contents]->Push();
@@ -1431,6 +1949,12 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +          api_.remove_tab(win_, id);
 +        }
 +        devtools_.erase(id);
++        // A panel that's the same on every page closes with the one it's beside.
++        for (SidePanelView* panel : SidePanels()) {
++          if (id && panel->everywhere() && panel->owner() == this && panel->page() == id) {
++            panel->CloseSoon();
++          }
++        }
 +        pages_.erase(removed.contents);
 +      }
 +    } else if (change.type() == TabStripModelChange::kReplaced) {
@@ -1448,7 +1972,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +        pages_.erase(it);
 +      }
 +      watches_.erase(replace->old_contents);
-+      watches_[replace->new_contents] = std::make_unique<TabWatch>(replace->new_contents, id);
++      watches_[replace->new_contents] = std::make_unique<TabWatch>(this, replace->new_contents, id);
 +      api_.set_tab_asleep(win_, id, replace->new_contents->WasDiscarded());
 +      watches_[replace->new_contents]->Push();
 +      if (extras_) {
@@ -1465,6 +1989,29 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +
 +  void OnTabStripModelDestroyed(TabStripModel* model) override {
 +    extras_.reset();
++    if (is_private()) {
++      // What looks at the private profile goes now, before it does; the window once Chrome, which is
++      // telling us, is done.
++      align_timer_.Stop();
++      suggester_.reset();
++      devtools_.clear();
++      watches_.clear();
++      pages_.clear();
++      placeholder_ = nullptr;
++      model_ = nullptr;
++      browser_ = nullptr;
++      profile_ = nullptr;
++      if (const HWND top = api_.hwnd(win_)) {
++        ::ShowWindow(top, SW_HIDE);
++      }
++      keep_alive_.reset();
++      std::erase(PrivateHosts(), this);
++      if (g_extension_host == this) {
++        g_extension_host = nullptr;
++      }
++      base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, this);
++      return;
++    }
 +    placeholder_ = nullptr;
 +    model_ = nullptr;
 +    browser_ = nullptr;
@@ -1481,8 +2028,12 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  }
 +
 + private:
++  static Host* Of(void* ctx) { return static_cast<Host*>(ctx); }
++
 +  raw_ptr<Profile> profile_;
 +  Api api_;
++  // A private window's: the main one, which outlives it.
++  raw_ptr<Host> main_ = nullptr;
 +  raw_ptr<TsubasaWin> win_ = nullptr;
 +  raw_ptr<BrowserWindowInterface> browser_ = nullptr;
 +  raw_ptr<TabStripModel> model_ = nullptr;
@@ -1503,9 +2054,88 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  bool restoring_ = false;
 +  base::RepeatingTimer align_timer_;
 +  base::RepeatingTimer memory_timer_;
++  base::WeakPtrFactory<Host> weak_factory_{this};
 +};
 +
-+TabWatch::TabWatch(content::WebContents* contents, uint64_t id) : content::WebContentsObserver(contents), id_(id) {
++void SidePanelView::Show() {
++  if (!host_ || window_ || !Alive(owner_) || !owner_->extras()) {
++    return;
++  }
++  window_ = std::make_unique<PageWindow>(host_->host_contents());
++  host_->host_contents()->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
++  const base::DictValue said = base::DictValue()
++                                   .Set("window", static_cast<double>(reinterpret_cast<intptr_t>(window_->hwnd())))
++                                   .Set("extension", extension_id_)
++                                   .Set("name", name_);
++  owner_->extras()->Answer("side", page_, base::Value(said.Clone()));
++}
++
++void SidePanelView::Hide() {
++  if (!window_) {
++    return;
++  }
++  std::unique_ptr<PageWindow> window = std::move(window_);
++  // (Another may have taken its place there.)
++  if (Alive(owner_) && owner_->extras() && !SidePanelAt(owner_, page_)) {
++    owner_->extras()->Answer("side", page_, base::Value(base::DictValue().Set("window", 0)));
++  }
++}
++
++Host* HostOf(content::WebContents* contents) {
++  if (!contents) {
++    return nullptr;
++  }
++  for (Host* host : PrivateHosts()) {
++    if (host->Owns(contents)) {
++      return host;
++    }
++  }
++  return g_host && g_host->Owns(contents) ? g_host : nullptr;
++}
++
++Host* HostIn(const BrowserWindowInterface* browser) {
++  if (!browser) {
++    return nullptr;
++  }
++  for (Host* host : PrivateHosts()) {
++    if (host->browser() == browser) {
++      return host;
++    }
++  }
++  return g_host && g_host->browser() == browser ? g_host : nullptr;
++}
++
++Host* HostFor(Profile* profile) {
++  if (!profile) {
++    return nullptr;
++  }
++  for (Host* host : base::Reversed(PrivateHosts())) {
++    if (host->browser() && host->profile() == profile) {
++      return host;
++    }
++  }
++  return g_host && g_host->browser() && g_host->profile() == profile ? g_host : nullptr;
++}
++
++bool OpenPrivateWindow(const GURL& url) {
++  if (!g_host || !g_host->browser() || !g_host->api().start_private || !g_host->api().HasExtras() ||
++      browser_shutdown::HasShutdownStarted() ||
++      IncognitoModePrefs::GetAvailability(g_host->profile()) == policy::IncognitoModeAvailability::kDisabled) {
++    return false;
++  }
++  Host* host = new Host(g_host->profile()->GetPrimaryOTRProfile(/*create_if_needed=*/true), g_host->api(), g_host);
++  // In the list first: Chrome asks whose its tabs are as they're made.
++  PrivateHosts().push_back(host);
++  if (!host->Start(url)) {
++    std::erase(PrivateHosts(), host);
++    delete host;
++    return false;
++  }
++  return true;
++}
++
++TabWatch::TabWatch(Host* owner, content::WebContents* contents, uint64_t id)
++    : content::WebContentsObserver(contents), owner_(owner), id_(id) {
 +  if (auto* driver = favicon::ContentFaviconDriver::FromWebContents(contents)) {
 +    favicon_.Observe(driver);
 +  }
@@ -1515,28 +2145,26 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +
 +void TabWatch::Push() {
 +  content::WebContents* c = web_contents();
-+  if (!c || !g_host) {
++  if (!c) {
 +    return;
 +  }
 +  const std::string title = base::UTF16ToUTF8(c->GetTitle());
 +  const std::string url = c->GetVisibleURL().spec();
 +  const float loading = c->IsLoading() ? static_cast<float>(c->GetLoadProgress()) : -1.f;
 +  const uint32_t audio = c->IsAudioMuted() ? 2 : (c->IsCurrentlyAudible() ? 1 : 0);
-+  g_host->api().set_tab_partition(g_host->win(), id_, PartitionIdOf(c));
-+  g_host->api().update_tab(g_host->win(), id_, title.c_str(), url.c_str(), loading, audio);
-+  if (g_host->extras()) {
-+    g_host->extras()->Changed(id_);
++  owner_->api().set_tab_partition(owner_->win(), id_, PartitionIdOf(c));
++  owner_->api().update_tab(owner_->win(), id_, title.c_str(), url.c_str(), loading, audio);
++  if (owner_->extras()) {
++    owner_->extras()->Changed(id_);
 +  }
 +}
 +
 +void TabWatch::DidToggleFullscreenModeForTab(bool entered, bool) {
-+  if (g_host) {
-+    g_host->api().set_tab_fullscreen(g_host->win(), id_, entered ? 1 : 0);
-+  }
++  owner_->api().set_tab_fullscreen(owner_->win(), id_, entered ? 1 : 0);
 +}
 +
-+PermissionCard::PermissionCard(uint64_t tab, permissions::PermissionPrompt::Delegate* delegate)
-+    : tab_(tab), delegate_(delegate->GetWeakPtr()) {
++PermissionCard::PermissionCard(Host* owner, uint64_t tab, permissions::PermissionPrompt::Delegate* delegate)
++    : owner_(owner), tab_(tab), delegate_(delegate->GetWeakPtr()) {
 +  std::vector<std::string> items;
 +  bool once = true;
 +  for (const auto& request : delegate->Requests()) {
@@ -1553,8 +2181,8 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +    lines.push_back(s.c_str());
 +  }
 +  PermissionCards()[tab_] = this;
-+  if (g_host) {
-+    g_host->api().show_permission(g_host->win(), tab_, site.c_str(), lines.data(), static_cast<uint32_t>(lines.size()),
++  if (Alive(owner_)) {
++    owner_->api().show_permission(owner_->win(), tab_, site.c_str(), lines.data(), static_cast<uint32_t>(lines.size()),
 +                                  once && !items.empty(), delegate->ShouldCurrentRequestUseQuietUI());
 +  }
 +}
@@ -1564,20 +2192,20 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  if (it != PermissionCards().end() && it->second == this) {
 +    PermissionCards().erase(it);
 +  }
-+  if (g_host) {
-+    g_host->api().close_permission(g_host->win(), tab_);
++  if (Alive(owner_)) {
++    owner_->api().close_permission(owner_->win(), tab_);
 +  }
 +}
 +
 +void TabWatch::OnFaviconUpdated(favicon::FaviconDriver*, NotificationIconType, const GURL&, bool,
 +                                const gfx::Image& image) {
-+  if (!g_host || image.IsEmpty()) {
++  if (image.IsEmpty()) {
 +    return;
 +  }
 +  const SkBitmap bitmap = image.AsBitmap();
 +  const std::vector<uint8_t> px = Bgra(bitmap);
 +  if (!px.empty()) {
-+    g_host->api().set_favicon(g_host->win(), id_, px.data(), bitmap.width(), bitmap.height());
++    owner_->api().set_favicon(owner_->win(), id_, px.data(), bitmap.width(), bitmap.height());
 +  }
 +}
 +
@@ -1697,7 +2325,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +      base::UTF8ToUTF16(text), options,
 +      base::BindOnce(
 +          [](base::WeakPtr<Suggester> self, std::string text, bool append, history::QueryResults results) {
-+            if (!self || !g_host) {
++            if (!self) {
 +              return;
 +            }
 +            std::vector<std::string> titles, urls;
@@ -1714,7 +2342,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +                               r.visit_time().InSecondsFSinceUnixEpoch()});
 +              ++i;
 +            }
-+            g_host->api().set_history(g_host->win(), text.c_str(), items.data(), static_cast<uint32_t>(items.size()),
++            self->owner_->api().set_history(self->owner_->win(), text.c_str(), items.data(), static_cast<uint32_t>(items.size()),
 +                                      append, !results.reached_beginning());
 +          },
 +          weak_factory_.GetWeakPtr(), text, before > 0),
@@ -1742,14 +2370,11 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +
 +void Suggester::Send(const std::string& query, const std::vector<std::pair<std::string, std::string>>& items,
 +                     const std::vector<bool>& search) {
-+  if (!g_host) {
-+    return;
-+  }
 +  std::vector<TsubasaWinSuggestion> out;
 +  for (size_t i = 0; i < items.size(); ++i) {
 +    out.push_back({items[i].first.c_str(), items[i].second.c_str(), search[i] ? 1u : 0u, 0, 0});
 +  }
-+  g_host->api().set_suggestions(g_host->win(), query.c_str(), out.data(), static_cast<uint32_t>(out.size()));
++  owner_->api().set_suggestions(owner_->win(), query.c_str(), out.data(), static_cast<uint32_t>(out.size()));
 +}
 +
 +}  // namespace
@@ -1773,6 +2398,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  }
 +  // Tsubasa's window instead of Chrome's own startup window (Chrome reads this after us).
 +  command_line->AppendSwitch(switches::kNoStartupWindow);
++  command_line->AppendSwitch(kBrowserSwitch);
 +  // Lives for the rest of the browser run.
 +  g_host = new Host(profile, api);
 +  if (!g_host->Start()) {
@@ -1786,7 +2412,7 @@ Index: src/chrome/browser/tsubasa/tsubasa_win.h
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/tsubasa_win.h
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,178 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +//
@@ -1885,6 +2511,10 @@ Index: src/chrome/browser/tsubasa/tsubasa_win.h
 +void tsubasa_win_save(TsubasaWin*);
 +// Quitting: 1 saves now and keeps that save (the tabs' removals aren't saved); 0 undoes it.
 +void tsubasa_win_freeze_store(TsubasaWin*, uint32_t frozen);
++
++// Makes the window a private one, set up as `main` is and saved nowhere: instead of
++// tsubasa_win_open_store, before its pages are added.
++void tsubasa_win_start_private(TsubasaWin*, TsubasaWin* main);
 +
 +// The browser's tabs. `page`: the tab's page window (made a child of the returned column window,
 +// sized and shown by Tsubasa), or NULL to put a page into the column yourself. `append`: at the
@@ -1987,20 +2617,20 @@ Index: src/chrome/browser/chrome_browser_main.cc
  #endif
  
  namespace {
-@@ -1625,6 +1627,13 @@ void ChromeBrowserMainParts::PostProfile
-   }
+@@ -1628,6 +1630,13 @@
  #endif
  
-+#if BUILDFLAG(IS_WIN)
+ #if BUILDFLAG(IS_WIN)
 +  // Tsubasa on Windows: Tsubasa's window (tsubasa_win.dll) for the first profile.
 +  if (is_initial_profile) {
 +    tsubasa::PageHostWin::MaybeStart(profile);
 +  }
 +#endif
 +
- #if BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_WIN)
    // Verify that the profile is not on a network share and if so prepare to show
    // notification to the user.
+   if (NetworkProfileBubble::ShouldCheckNetworkProfile(profile)) {
 Index: src/chrome/browser/tsubasa/navigate_hook.h
 ===================================================================
 --- src.orig/chrome/browser/tsubasa/navigate_hook.h
@@ -2045,9 +2675,9 @@ Index: src/chrome/browser/tsubasa/navigate_hook.h
 +                                                                  content::WebContents* contents);
 +inline DialogHostHook g_dialog_host_hook = nullptr;
 +
- }  // namespace tsubasa
- 
- #endif  // CHROME_BROWSER_TSUBASA_NAVIGATE_HOOK_H_
+ // Chrome's Bookmark This Tab for `contents`: true when Tsubasa did it (and said so in the page's
+ // grip) instead of Chrome, whose bubble hangs from the toolbar. Null when Tsubasa isn't running.
+ using BookmarkHook = bool (*)(content::WebContents* contents);
 Index: src/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
 ===================================================================
 --- src.orig/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
@@ -2196,7 +2826,7 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/extras_win.cc
-@@ -0,0 +1,997 @@
+@@ -0,0 +1,1046 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +
@@ -2240,6 +2870,8 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +#include "chrome/browser/ui/browser_commands.h"
 +#include "chrome/browser/ui/browser_tabstrip.h"
 +#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/extensions/api/side_panel/side_panel_service.h"
++#include "chrome/browser/extensions/extension_action_runner.h"
 +#include "chrome/browser/ui/extensions/extensions_container.h"
 +#include "chrome/browser/ui/navigator/browser_navigator_params.h"
 +#include "chrome/browser/ui/tabs/tab_strip_model.h"
@@ -2275,6 +2907,7 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +#include "extensions/browser/extension_registry.h"
 +#include "extensions/browser/extension_registry_observer.h"
 +#include "extensions/common/extension.h"
++#include "extensions/common/extension_set.h"
 +#include "extensions/common/extension_resource.h"
 +#include "extensions/common/manifest_handlers/icons_handler.h"
 +#include "third_party/skia/include/core/SkBitmap.h"
@@ -2288,7 +2921,11 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +
 +namespace {
 +
-+ExtrasWin* g_extras = nullptr;
++// Every window's.
++std::vector<ExtrasWin*>& All() {
++  static base::NoDestructor<std::vector<ExtrasWin*>> all;
++  return *all;
++}
 +
 +int IntOf(const base::DictValue& d, const char* key) {
 +  return d.FindInt(key).value_or(static_cast<int>(d.FindDouble(key).value_or(0)));
@@ -2351,7 +2988,8 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +const char ExtrasWin::kCan[] =
 +    "script,site,zoom,permission,media,downloads,download,extensions,extension,engines,engine,developer,"
 +    "import-sources,import,icon,snapshot,shield,shield-off,hover,duplicate,pip,page-script,protocol,agent-tab,"
-+    "links,open-app";
++    "links,open-app,undo-close,close-quiet,bookmark,bookmarks,remove-bookmark,print,private-window,may-sleep,"
++    "preload,side";
 +
 +// --- An agent's DevTools protocol session on a tab ---
 +
@@ -2647,6 +3285,18 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +    }
 +    // Run: as a click on its button in Chrome's toolbar (its popup opens from there, which
 +    // page_host_win.cc keeps along the top of the page in front).
++    // One whose button opens its side panel: a panel that's the same on every page comes over from
++    // the page it's beside.
++    extensions::SidePanelService* panels = extensions::SidePanelService::Get(profile_);
++    if (panels && panels->OpenSidePanelOnIconClick(id) && owner_->ui_.move_side.Run(id)) {
++      const extensions::Extension* extension = extensions::ExtensionRegistry::Get(profile_)->enabled_extensions().GetByID(id);
++      extensions::ExtensionActionRunner* runner =
++          extensions::ExtensionActionRunner::GetForWebContents(browser->GetTabStripModel()->GetActiveWebContents());
++      if (extension && runner) {
++        runner->GrantTabPermissions({extension});
++      }
++      return;
++    }
 +    ExtensionsContainer* container = ExtensionsContainer::From(*browser);
 +    if (ToolbarActionViewModel* model = container ? container->GetActionForId(id) : nullptr) {
 +      owner_->ui_.before_popup.Run();
@@ -2738,29 +3388,31 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +
 +ExtrasWin::ExtrasWin(Profile* profile, BrowserWindowInterface* browser, Ui ui)
 +    : profile_(profile), browser_(browser), ui_(std::move(ui)) {
-+  g_extras = this;
++  All().push_back(this);
 +  g_media_tell_hook = [](uint64_t tab, const base::Value& media) {
-+    if (g_extras) {
-+      g_extras->Answer("media", tab, media);
++    if (ExtrasWin* extras = Of(tab)) {
++      extras->Answer("media", tab, media);
 +    }
 +  };
 +  g_media_picture_hook = [](uint64_t tab, const SkBitmap& picture) {
-+    if (g_extras) {
-+      g_extras->ui_.image.Run("media", base::NumberToString(tab), picture);
++    if (ExtrasWin* extras = Of(tab)) {
++      extras->ui_.image.Run("media", base::NumberToString(tab), picture);
 +    }
 +  };
 +  // Links under the pointer: previewed in the page's own frame.
 +  g_target_url_hook = [](content::WebContents* contents, const GURL& url) -> bool {
-+    const uint64_t tab = g_extras ? g_extras->ui_.id.Run(contents) : 0;
-+    if (!tab || g_extras->ui_.contents.Run(tab) != contents) {
++    uint64_t tab = 0;
++    ExtrasWin* extras = Of(contents, &tab);
++    if (!extras) {
 +      return false;
 +    }
-+    g_extras->Answer("hover", tab, base::Value(base::DictValue().Set("url", url.is_valid() ? url.spec() : "")));
++    extras->Answer("hover", tab, base::Value(base::DictValue().Set("url", url.is_valid() ? url.spec() : "")));
 +    return true;
 +  };
 +  g_shield_report_hook = [](content::WebContents* contents, int blocked, bool on) {
-+    if (const uint64_t tab = g_extras ? g_extras->ui_.id.Run(contents) : 0) {
-+      g_extras->Answer("shield", tab, base::Value(base::DictValue().Set("blocked", blocked).Set("on", on)));
++    uint64_t tab = 0;
++    if (ExtrasWin* extras = Of(contents, &tab)) {
++      extras->Answer("shield", tab, base::Value(base::DictValue().Set("blocked", blocked).Set("on", on)));
 +    }
 +  };
 +  // A page asks to open an app: Tsubasa's card on the page (Chrome's dialog would open over the
@@ -2768,8 +3420,9 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +  g_external_protocol_hook = [](content::WebContents* contents, const GURL& url, const std::u16string& program,
 +                                const std::optional<url::Origin>& origin,
 +                                const content::WeakDocumentPtr& initiator) -> bool {
-+    const uint64_t tab = g_extras ? g_extras->ui_.id.Run(contents) : 0;
-+    if (!tab || g_extras->ui_.contents.Run(tab) != contents) {
++    uint64_t tab = 0;
++    ExtrasWin* extras = Of(contents, &tab);
++    if (!extras) {
 +      return false;
 +    }
 +    Profile* profile = Profile::FromBrowserContext(contents->GetBrowserContext());
@@ -2778,7 +3431,7 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +        profile->GetPrefs()->GetBoolean(prefs::kExternalProtocolDialogShowAlwaysOpenCheckbox) &&
 +        ExternalProtocolHandler::MayRememberAllowDecisionsForThisOrigin(base::OptionalToPtr(origin));
 +    AppPrompts()[tab] = AppPrompt{contents->GetWeakPtr(), url, origin, initiator};
-+    g_extras->Answer(
++    extras->Answer(
 +        "open-app", tab,
 +        base::Value(base::DictValue()
 +                        .Set("site", origin && !origin->opaque() && !origin->host().empty() ? std::string(origin->host())
@@ -2791,8 +3444,31 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +  services_ = std::make_unique<Services>(this, profile);
 +}
 +
++ExtrasWin* ExtrasWin::Of(uint64_t tab) {
++  for (ExtrasWin* extras : All()) {
++    if (extras->ui_.contents.Run(tab)) {
++      return extras;
++    }
++  }
++  return nullptr;
++}
++
++ExtrasWin* ExtrasWin::Of(content::WebContents* contents, uint64_t* tab) {
++  for (ExtrasWin* extras : All()) {
++    const uint64_t id = extras->ui_.id.Run(contents);
++    if (id && extras->ui_.contents.Run(id) == contents) {
++      *tab = id;
++      return extras;
++    }
++  }
++  return nullptr;
++}
++
 +ExtrasWin::~ExtrasWin() {
-+  g_extras = nullptr;
++  std::erase(All(), this);
++  if (!All().empty()) {
++    return;
++  }
 +  g_media_tell_hook = nullptr;
 +  g_media_picture_hook = nullptr;
 +  g_target_url_hook = nullptr;
@@ -2831,6 +3507,9 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +void ExtrasWin::Ask(const std::string& what, uint64_t tab, const std::string& json) {
 +  std::optional<base::DictValue> parsed = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
 +  base::DictValue q = parsed ? std::move(*parsed) : base::DictValue();
++  if (ui_.ask.Run(what, tab, q)) {
++    return;
++  }
 +  content::WebContents* contents = tab ? ui_.contents.Run(tab) : nullptr;
 +
 +  if (what == "script") {
@@ -3198,7 +3877,7 @@ Index: src/chrome/browser/tsubasa/extras_win.h
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/extras_win.h
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,113 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +//
@@ -3253,6 +3932,10 @@ Index: src/chrome/browser/tsubasa/extras_win.h
 +    base::RepeatingClosure show_history;
 +    // Chrome's toolbar put where a bubble from it should open.
 +    base::RepeatingClosure before_popup;
++    // What's about the window's tabs and answered there (page_host_win.cc). False: not one of those.
++    base::RepeatingCallback<bool(const std::string& what, uint64_t tab, const base::DictValue& q)> ask;
++    // An extension's side panel, open beside another page: over to the one in front. False: none is.
++    base::RepeatingCallback<bool(const std::string& extension_id)> move_side;
 +  };
 +
 +  ExtrasWin(Profile* profile, BrowserWindowInterface* browser, Ui ui);
@@ -3272,6 +3955,10 @@ Index: src/chrome/browser/tsubasa/extras_win.h
 +  bool Navigating(NavigateParams* params);
 +
 +  void Answer(const char* what, uint64_t tab, const base::Value& value);
++
++  // The window with this tab's page (`contents`: exactly that one); null: none has.
++  static ExtrasWin* Of(uint64_t tab);
++  static ExtrasWin* Of(content::WebContents* contents, uint64_t* tab);
 +
 + private:
 +  class Services;
@@ -4062,7 +4749,7 @@ Index: src/chrome/browser/tsubasa/shield_win.cc
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/shield_win.cc
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,450 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +
@@ -4409,6 +5096,11 @@ Index: src/chrome/browser/tsubasa/shield_win.cc
 +    if (danger == 0) {
 +      return PROCEED;
 +    }
++    if (navigation_handle()->IsInPrerenderedMainFrame()) {
++      // Loaded ahead of a click: showing it later runs no throttle. Given up here, the click loads
++      // it again and gets the warning.
++      return CANCEL_AND_IGNORE;
++    }
 +    VLOG(1) << "tsubasa: shield warned about " << url.host() << (danger == 1 ? " (malware)" : " (phishing)");
 +    return ThrottleCheckResult(BLOCK_REQUEST, net::ERR_BLOCKED_BY_CLIENT, WarningPage(url, danger));
 +  }
@@ -4428,6 +5120,7 @@ Index: src/chrome/browser/tsubasa/shield_win.cc
 +  f.danger = reinterpret_cast<decltype(f.danger)>(::GetProcAddress(dll, "tsubasa_shield_danger"));
 +  f.pass = reinterpret_cast<decltype(f.pass)>(::GetProcAddress(dll, "tsubasa_shield_pass"));
 +  f.on_for = reinterpret_cast<decltype(f.on_for)>(::GetProcAddress(dll, "tsubasa_shield_on_for"));
++  f.ads = reinterpret_cast<decltype(f.ads)>(::GetProcAddress(dll, "tsubasa_shield_ads"));
 +  if (!f.check || !f.cosmetic || !f.free_string || !f.danger || !f.pass || !f.on_for) {
 +    return false;
 +  }
@@ -4450,6 +5143,11 @@ Index: src/chrome/browser/tsubasa/shield_win.cc
 +    if (content::WebContents* contents = content::WebContents::FromRenderFrameHost(frame)) {
 +      ShieldTab::CreateForWebContents(contents);
 +    }
++  }
++  // Ads aren't the shield's to block: requests go straight to the network service instead of through
++  // the browser process. Turned on, it's from the next page load.
++  if (g_shield->ads && !g_shield->ads()) {
++    return;
 +  }
 +  std::string top;
 +  if (isolation_info.top_frame_origin() && !isolation_info.top_frame_origin()->opaque()) {
@@ -4490,7 +5188,8 @@ Index: src/chrome/browser/tsubasa/shield_win.cc
 +  if (g_page_script_hook && registry.GetNavigationHandle().IsInPrimaryMainFrame()) {
 +    BoostTab::CreateForWebContents(registry.GetNavigationHandle().GetWebContents());
 +  }
-+  if (g_shield && registry.GetNavigationHandle().IsInPrimaryMainFrame()) {
++  if (g_shield && (registry.GetNavigationHandle().IsInPrimaryMainFrame() ||
++                   registry.GetNavigationHandle().IsInPrerenderedMainFrame())) {
 +    registry.AddThrottle(std::make_unique<ShieldThrottle>(registry));
 +  }
 +}
@@ -4510,10 +5209,10 @@ Index: src/chrome/browser/ui/views/frame/browser_view.cc
  #include "chrome/browser/themes/theme_service_factory.h"
  #include "chrome/browser/translate/chrome_translate_client.h"
 +#include "chrome/browser/tsubasa/navigate_hook.h"  // nogncheck
+ #include "chrome/browser/tsubasa/window_hook.h"
  #include "chrome/browser/ui/accelerator_table.h"
  #include "chrome/browser/ui/actions/chrome_action_id.h"
- #include "chrome/browser/ui/actions/chrome_action_properties.h"
-@@ -1637,6 +1638,12 @@
+@@ -1644,6 +1645,12 @@
  // BrowserView, BrowserWindow implementation:
  
  void BrowserView::Show() {
@@ -4526,7 +5225,7 @@ Index: src/chrome/browser/ui/views/frame/browser_view.cc
    // Attempts to show closed windows should no-op.
    if (browser_widget_->IsClosed()) {
      return;
-@@ -1702,6 +1709,12 @@
+@@ -1709,6 +1716,12 @@
  }
  
  void BrowserView::ShowInactive() {
@@ -4539,7 +5238,7 @@ Index: src/chrome/browser/ui/views/frame/browser_view.cc
    if (!browser_widget_->IsVisible()) {
      browser_widget_->ShowInactive();
    }
-@@ -1740,6 +1753,12 @@
+@@ -1747,6 +1760,12 @@
  }
  
  void BrowserView::Activate() {
@@ -4552,7 +5251,7 @@ Index: src/chrome/browser/ui/views/frame/browser_view.cc
    if (browser_widget_->IsClosed()) {
      // Since the activation is asynchronous, it's possible that the browser has
      // been closed before the activation is ready, in this case, we don't have
-@@ -3471,11 +3490,25 @@
+@@ -3487,11 +3506,25 @@
  }
  
  WebContentsModalDialogHost* BrowserView::GetWebContentsModalDialogHost() {

@@ -1937,7 +1937,7 @@ impl Tsubasa {
         // ⌘Y with the panel open: its History; ⌥⌘B: its Bookmarks.
         let to = keymap::tsubasa_binding(key, m).and_then(|b| match b.action {
             Action::Cmd(Cmd::History) => Some(panel::Scope::History),
-            Action::Cmd(Cmd::Bookmarks) => Some(panel::Scope::Bookmarks),
+            Action::Cmd(Cmd::Bookmarks) if !self.m.without.contains(&Cmd::Bookmarks) => Some(panel::Scope::Bookmarks),
             _ => None,
         });
         if let Some(to) = to {
@@ -1968,7 +1968,7 @@ impl Tsubasa {
             }
             Key::Tab => {
                 if self.panel.addr.is_none() {
-                    self.panel.next_scope(m.shift);
+                    self.panel.next_scope(m.shift, !self.m.without.contains(&Cmd::Bookmarks));
                     self.ask_suggestions();
                 }
             }
@@ -2115,6 +2115,9 @@ impl Tsubasa {
 
     /// A command, from a key or the panel. False if it did nothing.
     pub fn run(&mut self, c: Cmd) -> bool {
+        if self.m.without.contains(&c) {
+            return false;
+        }
         let focus = self.m.space().focus;
         match c {
             Cmd::NewPage => self.commands.push(Command::Open { text: String::new(), into: None }),
@@ -2221,6 +2224,29 @@ impl Tsubasa {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_a_browser_cannot_do_are_not_offered() {
+        let mut r = Tsubasa::new(crate::sample::model((1440.0, 900.0)));
+        r.m.without = vec![Cmd::Rewind, Cmd::Bookmarks];
+        r.open_panel(false);
+        r.set_query("rewind");
+        let listed = |r: &Tsubasa, c: Cmd| r.panel_results().iter().flat_map(|g| g.items.clone()).any(|i| matches!(i, Item::Cmd(i) if COMMANDS[i].cmd == c));
+        assert!(!listed(&r, Cmd::Rewind));
+        r.m.without.clear();
+        assert!(listed(&r, Cmd::Rewind));
+        r.m.without = vec![Cmd::Rewind, Cmd::Bookmarks];
+        r.close_panel();
+        r.commands.clear();
+        assert!(!r.key(&Key::Text("y".into()), Mods { cmd: true, alt: true, ..Mods::default() }));
+        assert!(r.commands.is_empty());
+        // Tab goes round the scopes there are.
+        r.open_panel(false);
+        for want in [panel::Scope::Pages, panel::Scope::Commands, panel::Scope::History, panel::Scope::All] {
+            r.key(&Key::Tab, Mods::default());
+            assert_eq!(r.panel.scope(), want);
+        }
+    }
 
     #[test]
     fn a_board_is_before_the_first_page_and_only_gone_to() {

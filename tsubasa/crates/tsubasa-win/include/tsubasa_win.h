@@ -97,6 +97,10 @@ void tsubasa_win_save(TsubasaWin*);
 // Quitting: 1 saves now and keeps that save (the tabs' removals aren't saved); 0 undoes it.
 void tsubasa_win_freeze_store(TsubasaWin*, uint32_t frozen);
 
+// Makes the window a private one, set up as `main` is and saved nowhere: instead of
+// tsubasa_win_open_store, before its pages are added.
+void tsubasa_win_start_private(TsubasaWin*, TsubasaWin* main);
+
 // The browser's tabs. `page`: the tab's page window (made a child of the returned column window,
 // sized and shown by Tsubasa), or NULL to put a page into the column yourself. `append`: at the
 // end of the strip (restoring); otherwise right of the focused page.
