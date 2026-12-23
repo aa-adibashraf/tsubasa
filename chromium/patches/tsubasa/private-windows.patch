@@ -1,0 +1,776 @@
+Index: src/chrome/browser/app_controller_mac.mm
+===================================================================
+--- src.orig/chrome/browser/app_controller_mac.mm
++++ src/chrome/browser/app_controller_mac.mm
+@@ -1767,6 +1767,9 @@ class AppControllerProfileObserver : pub
+       break;
+     case IDC_NEW_INCOGNITO_WINDOW:
+     case IDC_NEW_ISOLATED_WINDOW:
++      if (tsubasa::g_private_window_hook && tsubasa::g_private_window_hook()) {
++        break;
++      }
+       CreateBrowser(profile->GetPrimaryOTRProfile(/*create_if_needed=*/true));
+       break;
+     case IDC_RESTORE_TAB:
+Index: src/chrome/browser/tsubasa/navigate_hook.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/navigate_hook.h
++++ src/chrome/browser/tsubasa/navigate_hook.h
+@@ -57,6 +57,11 @@ inline TargetURLHook g_target_url_hook =
+ using BookmarkHook = bool (*)(content::WebContents* contents);
+ inline BookmarkHook g_bookmark_hook = nullptr;
+ 
++// Chrome's New Incognito Window: true when Tsubasa opened a private window of its own. Null when
++// Tsubasa isn't running.
++using PrivateWindowHook = bool (*)();
++inline PrivateWindowHook g_private_window_hook = nullptr;
++
+ }  // namespace tsubasa
+ 
+ #endif  // CHROME_BROWSER_TSUBASA_NAVIGATE_HOOK_H_
+Index: src/chrome/browser/tsubasa/page_host.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.h
++++ src/chrome/browser/tsubasa/page_host.h
+@@ -15,6 +15,8 @@
+ #include "chrome/browser/profiles/profile_observer.h"
+ #include "ui/gfx/geometry/size.h"
+ 
++class BrowserWindowInterface;
++class GURL;
+ class Profile;
+ 
+ namespace base::apple {
+@@ -118,10 +120,19 @@ class PageHost : public ProfileObserver
+ 
+   struct Ui;
+   class BrowserStrip;
++  struct PrivateWindow;
+ 
+   void OpenPages();
+   void StartUi();
+   void StartBrowserStrip();
++  // A browser window for `profile` with Tsubasa's interface over it: the main one, or a private one
++  // (`first_url`: its first page, if valid).
++  void AttachToBrowser(Profile* profile, BrowserStrip& strip, std::unique_ptr<Ui>& ui, bool is_private, const GURL& first_url);
++  void OpenPrivateWindow(const GURL& url);
++  void PrivateWindowClosed(PrivateWindow* window);
++  // The window whose page `contents` is, or whose browser is `browser`; null: not Tsubasa's.
++  static BrowserStrip* StripOf(content::WebContents* contents);
++  static BrowserStrip* StripIn(const BrowserWindowInterface* browser);
+   void SnapshotTest(size_t page, int round);
+   void StartControlChannel();
+   void ResizePage(uint32_t page_id, const gfx::Size& size_dip);
+@@ -136,6 +147,7 @@ class PageHost : public ProfileObserver
+   std::vector<std::unique_ptr<content::WebContents>> pages_;
+   std::unique_ptr<Ui> ui_;
+   std::unique_ptr<BrowserStrip> browser_strip_;
++  std::vector<std::unique_ptr<PrivateWindow>> private_windows_;
+   // The page ThrottleOthers last left at full rate.
+   uint32_t throttle_focused_ = 0;
+   // Mouse buttons held (blink::WebInputEvent button-down modifier bits).
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -23,7 +23,9 @@
+ #include "base/strings/string_split.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/bookmarks/bookmark_model_factory.h"
++#include "chrome/browser/prefs/incognito_mode_prefs.h"
+ #include "chrome/browser/printing/print_view_manager_common.h"
++#include "components/policy/core/common/policy_pref_names.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+@@ -229,6 +231,7 @@ API_AVAILABLE(macos(14.0))
+ @property(copy) void (^clearPartition)(uint64_t partition);
+ @property(copy) void (^extension)(NSString* extensionId, uint32_t action);
+ @property(copy) void (^print)(TsubasaTab tab);
++@property(copy) void (^newPrivateWindow)(void);
+ @property(copy) int (^bookmark)(TsubasaTab tab, BOOL toggle);
+ @property(copy) NSArray* (^bookmarks)(NSString* query);
+ @property(copy) void (^removeBookmark)(NSString* url);
+@@ -296,6 +299,9 @@ API_AVAILABLE(macos(14.0))
+ - (void)tsubasaRemoveBookmarkURL:(NSString*)url {
+   if (self.removeBookmark) self.removeBookmark(url);
+ }
++- (void)tsubasaNewPrivateWindow {
++  if (self.newPrivateWindow) self.newPrivateWindow();
++}
+ - (void)tsubasaPrintTab:(TsubasaTab)tab {
+   if (self.print) self.print(tab);
+ }
+@@ -1495,6 +1501,9 @@ class PageHost::BrowserStrip : public Ta
+   raw_ptr<BrowserWindowInterface> browser_ = nullptr;
+   raw_ptr<TabStripModel> model_ = nullptr;
+   id controller_ = nil;  // TsubasaWindowController
++  // A private window's: its closing ends that window, not Tsubasa.
++  base::OnceClosure on_private_closed_;
++  base::WeakPtrFactory<BrowserStrip> weak_factory_{this};
+ 
+   // ⌘W on the very last page: Chrome would close its window (and Tsubasa quit). A blank tab Tsubasa
+   // doesn't show keeps the window; the space is empty and ⌘T opens. The next page closes it.
+@@ -1560,6 +1569,10 @@ class PageHost::BrowserStrip : public Ta
+   void OnTabStripModelDestroyed(TabStripModel* model) override {
+     browser_ = nullptr;
+     model_ = nullptr;
++    if (on_private_closed_) {
++      std::move(on_private_closed_).Run();
++      return;
++    }
+     if (!browser_shutdown::HasShutdownStarted()) {
+       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce([] {
+         if (!browser_shutdown::HasShutdownStarted()) {
+@@ -1583,11 +1596,8 @@ class PageHost::BrowserStrip : public Ta
+           }
+           if (placeholder_) {
+             // A real page again: the blank tab that kept the window goes.
+-            base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce([] {
+-              if (g_page_host && g_page_host->browser_strip_) {
+-                g_page_host->browser_strip_->ClosePlaceholder();
+-              }
+-            }));
++            base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++                FROM_HERE, base::BindOnce(&BrowserStrip::ClosePlaceholder, weak_factory_.GetWeakPtr()));
+           }
+           const TsubasaTab id = Remember(added.contents);
+           const bool active = selection.active_tab_changed() && selection.new_contents == added.contents;
+@@ -2508,6 +2518,11 @@ struct PageHost::Ui {
+   std::unique_ptr<TsubasaServices> services;
+ };
+ 
++struct PageHost::PrivateWindow {
++  std::unique_ptr<BrowserStrip> strip;
++  std::unique_ptr<Ui> ui;
++};
++
+ // static
+ // Tsubasa's UI inside the app (installed by chromium/package.sh); empty when it isn't there (a
+ // build straight from out/, run with --tsubasa-ui).
+@@ -2641,40 +2656,117 @@ void PageHost::StartBrowserStrip() {
+     browser_strip_ = std::make_unique<BrowserStrip>();
+     // Chrome's contents view leaves our tabs' views to Tsubasa.
+     views::SetTsubasaOwnsNativeView([](content::WebContents* contents) {
+-      return g_page_host && g_page_host->browser_strip_ &&
+-             g_page_host->browser_strip_->Owns(contents);
++      return StripOf(contents) != nullptr;
+     });
+     content::SetTsubasaOwnsWebContentsView([](content::WebContents* contents) {
+-      return g_page_host && g_page_host->browser_strip_ &&
+-             g_page_host->browser_strip_->Owns(contents);
++      return StripOf(contents) != nullptr;
+     });
+     // uBlock Origin and the Web Store's fixups, built in.
+     tsubasa::LoadBuiltinExtensions(profile_.get());
+     // Tsubasa wakes its pages itself (the activate block above): Chrome's own load-when-shown
+     // would wake every asleep page whose window comes back from behind another app.
+     content::SetTsubasaHoldReload([](content::WebContents* contents) {
+-      return g_restoring_asleep || (g_page_host && g_page_host->browser_strip_ &&
+-                                    g_page_host->browser_strip_->Owns(contents));
++      return g_restoring_asleep || StripOf(contents);
+     });
+     // Picture in picture's "back to tab": to the page in whichever space it is.
+     content::SetTsubasaPipFocus([](content::WebContents* contents) {
+       if (@available(macOS 14, *)) {
+-        if (!g_page_host || !g_page_host->ui_) return;
+-        TsubasaWindowController* controller = g_page_host->ui_->controller;
++        BrowserStrip* owner = StripOf(contents);
++        if (!owner) return;
++        TsubasaWindowController* controller = owner->controller_;
+         const TsubasaTab tab = IdOf(contents);
+         if (tab && [controller respondsToSelector:@selector(goToTab:)]) [controller goToTab:tab];
+       }
+     });
++    AttachToBrowser(profile_.get(), *browser_strip_, ui_, /*is_private=*/false, GURL());
++  } else {
++    LOG(ERROR) << "tsubasa: --tsubasa-browser needs macOS 14";
++  }
++}
++
++// static
++PageHost::BrowserStrip* PageHost::StripOf(content::WebContents* contents) {
++  if (!g_page_host || !contents) {
++    return nullptr;
++  }
++  for (const auto& window : g_page_host->private_windows_) {
++    if (window->strip->Owns(contents)) {
++      return window->strip.get();
++    }
++  }
++  BrowserStrip* strip = g_page_host->browser_strip_.get();
++  return strip && strip->Owns(contents) ? strip : nullptr;
++}
++
++// static
++PageHost::BrowserStrip* PageHost::StripIn(const BrowserWindowInterface* browser) {
++  if (!g_page_host || !browser) {
++    return nullptr;
++  }
++  for (const auto& window : g_page_host->private_windows_) {
++    if (window->strip->browser_ == browser) {
++      return window->strip.get();
++    }
++  }
++  BrowserStrip* strip = g_page_host->browser_strip_.get();
++  return strip && strip->browser_ == browser ? strip : nullptr;
++}
++
++// A private window: Tsubasa's interface over a window of the profile's off-the-record one (what
++// Chrome's incognito windows use), so its cookies, logins, cache and permissions are only in memory
++// and go when the last private window closes, and nothing in it reaches the history. The
++// interface's own part has no store (startPrivateFrom:).
++void PageHost::OpenPrivateWindow(const GURL& url) {
++  if (@available(macOS 14, *)) {
++    if (!profile_ || !browser_strip_ || !browser_strip_->browser_ ||
++        IncognitoModePrefs::GetAvailability(profile_.get()) == policy::IncognitoModeAvailability::kDisabled) {
++      return;
++    }
++    auto window = std::make_unique<PrivateWindow>();
++    window->strip = std::make_unique<BrowserStrip>();
++    BrowserStrip* strip = window->strip.get();
++    PrivateWindow* raw = window.get();
++    strip->on_private_closed_ = base::BindOnce(&PageHost::PrivateWindowClosed, base::Unretained(this), base::Unretained(raw));
++    // In the list first: Chrome asks whose its tabs are as they're made.
++    private_windows_.push_back(std::move(window));
++    AttachToBrowser(profile_->GetPrimaryOTRProfile(/*create_if_needed=*/true), *strip, raw->ui, /*is_private=*/true, url);
++  }
++}
++
++void PageHost::PrivateWindowClosed(PrivateWindow* window) {
++  // What watches the private profile goes now, before the profile does; the strip, which is
++  // telling us, once it's done.
++  if (@available(macOS 14, *)) {
++    [static_cast<TsubasaWindowController*>(window->strip->controller_) endPrivate];
++  }
++  window->ui.reset();
++  auto it = std::ranges::find(private_windows_, window, &std::unique_ptr<PrivateWindow>::get);
++  if (it != private_windows_.end()) {
++    std::unique_ptr<PrivateWindow> gone = std::move(*it);
++    private_windows_.erase(it);
++    base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, std::move(gone));
++  }
++}
++
++void PageHost::AttachToBrowser(Profile* window_profile,
++                               BrowserStrip& window_strip,
++                               std::unique_ptr<Ui>& window_ui,
++                               bool is_private,
++                               const GURL& first_url) {
++  if (@available(macOS 14, *)) {
++    const base::CommandLine& command_line =
++        *base::CommandLine::ForCurrentProcess();
+     BrowserWindowInterface* browser = CreateBrowserWindow(
+-        BrowserWindowCreateParams(profile_.get(), /*from_user_gesture=*/true));
+-    browser_strip_->browser_ = browser;
+-    browser_strip_->model_ = browser->GetTabStripModel();
+-    const std::vector<std::string> urls = base::SplitString(
+-        command_line.GetSwitchValueASCII(kPagesSwitch), ",",
+-        base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++        BrowserWindowCreateParams(window_profile, /*from_user_gesture=*/true));
++    window_strip.browser_ = browser;
++    window_strip.model_ = browser->GetTabStripModel();
++    const std::vector<std::string> urls =
++        is_private ? (first_url.is_valid() ? std::vector<std::string>{first_url.spec()} : std::vector<std::string>())
++                   : base::SplitString(command_line.GetSwitchValueASCII(kPagesSwitch), ",", base::TRIM_WHITESPACE,
++                                       base::SPLIT_WANT_NONEMPTY);
+     // TSUBASA_ACTIVE_TAB=N: which tab starts active (debugging).
+     const size_t active =
+-        getenv("TSUBASA_ACTIVE_TAB") ? static_cast<size_t>(atoi(getenv("TSUBASA_ACTIVE_TAB"))) : 0;
++        getenv("TSUBASA_ACTIVE_TAB") && !is_private ? static_cast<size_t>(atoi(getenv("TSUBASA_ACTIVE_TAB"))) : 0;
+     for (size_t i = 0; i < urls.size(); ++i) {
+       chrome::AddTabAt(browser, GURL(urls[i]), -1, /*foreground=*/i == active);
+     }
+@@ -2682,13 +2774,13 @@ void PageHost::StartBrowserStrip() {
+     // window (Chrome needs a tab), so an empty space opens ⌘T rather than a New Tab page. Tsubasa's
+     // own pages come back from its store a moment later; the first one closes it.
+     if (urls.empty()) {
+-      browser_strip_->placeholder_ =
++      window_strip.placeholder_ =
+           chrome::AddAndReturnTabAt(browser, GURL(url::kAboutBlankURL), -1, /*foreground=*/true);
+     }
+     browser->GetWindow()->Show();
+     NSWindow* window =
+         browser->GetWindow()->GetNativeWindow().GetNativeNSWindow();
+-    TabStripModel* model = browser_strip_->model_;
++    TabStripModel* model = window_strip.model_;
+     NSString* error = nil;
+     NSString* dylib = base::SysUTF8ToNSString(command_line.GetSwitchValuePath(kUiSwitch).value());
+     TsubasaWindowController* controller = [[TsubasaControllerClass(dylib, &error) alloc] initWithDylib:dylib
+@@ -2698,13 +2790,13 @@ void PageHost::StartBrowserStrip() {
+       LOG(ERROR) << "tsubasa: --tsubasa-browser: " << base::SysNSStringToUTF8(error);
+       return;
+     }
+-    ui_ = std::make_unique<Ui>();
+-    ui_->controller = controller;
+-    browser_strip_->controller_ = controller;
+-    browser_strip_->WatchFullscreen();
++    window_ui = std::make_unique<Ui>();
++    window_ui->controller = controller;
++    window_strip.controller_ = controller;
++    window_strip.WatchFullscreen();
+     // Tsubasa's focus is the browser's active tab, both ways; Tsubasa's requests act
+     // on Chrome's tabs.
+-    BrowserStrip* strip = browser_strip_.get();
++    BrowserStrip* strip = &window_strip;
+     TsubasaTabsDelegate* delegate = [[TsubasaTabsDelegate alloc] init];
+     __weak TsubasaWindowController* weak_controller = controller;
+     delegate.activate = ^(TsubasaTab tab, BOOL wake) {
+@@ -2767,7 +2859,7 @@ void PageHost::StartBrowserStrip() {
+         }
+       }
+     };
+-    Profile* profile = profile_.get();
++    Profile* profile = window_profile;
+     BrowserWindowInterface* browser_window = browser;
+     delegate.open = ^(NSString* text, TsubasaTab tab) {
+       const GURL url = UrlForText(profile, text);
+@@ -2784,8 +2876,8 @@ void PageHost::StartBrowserStrip() {
+         g_opening_typed = false;
+       }
+     };
+-    ui_->suggester = std::make_unique<TsubasaSuggester>(profile, controller);
+-    TsubasaSuggester* suggester = ui_->suggester.get();
++    window_ui->suggester = std::make_unique<TsubasaSuggester>(profile, controller);
++    TsubasaSuggester* suggester = window_ui->suggester.get();
+     delegate.query = ^(NSString* text, BOOL history) {
+       suggester->Query(text, history);
+     };
+@@ -2796,11 +2888,13 @@ void PageHost::StartBrowserStrip() {
+       suggester->Delete(url);
+     };
+     // Find in page: Tsubasa's find bar, and Chrome's own find (its menu) opens it instead.
+-    ui_->finder = std::make_unique<TsubasaFinder>(controller, &IdOf);
+-    TsubasaFinder* finder = ui_->finder.get();
++    window_ui->finder = std::make_unique<TsubasaFinder>(controller, &IdOf);
++    TsubasaFinder* finder = window_ui->finder.get();
+     // Files a page asks for: Tsubasa's picker.
+-    g_tsubasa_controller = controller;
+-    ui::SelectFileDialog::SetFactory(MakeTsubasaFileDialogFactory());
++    if (!is_private) {
++      g_tsubasa_controller = controller;
++      ui::SelectFileDialog::SetFactory(MakeTsubasaFileDialogFactory());
++    }
+     delegate.find = ^(TsubasaTab tab, NSString* text, BOOL forward, BOOL next) {
+       finder->Find(strip->ContentsFor(tab), text, forward);
+     };
+@@ -2814,7 +2908,7 @@ void PageHost::StartBrowserStrip() {
+         TsubasaProtocolPrompt p = std::move(pit->second);
+         ProtocolPrompts().erase(pit);
+         if (@available(macOS 14, *)) {
+-          id ui = g_page_host && g_page_host->ui_ ? g_page_host->ui_->controller : nil;
++          TsubasaWindowController* ui = weak_controller;
+           if ([ui respondsToSelector:@selector(closePermissionPromptForTab:)]) {
+             [ui closePermissionPromptForTab:tab];
+           }
+@@ -2844,7 +2938,7 @@ void PageHost::StartBrowserStrip() {
+     };
+     // Memory: every process's private footprint, every 10 s; a renderer's split among its pages.
+     static base::NoDestructor<base::RepeatingTimer> memory_timer;
+-    memory_timer->Start(FROM_HERE, base::Seconds(10), base::BindRepeating([] {
++    if (!is_private) memory_timer->Start(FROM_HERE, base::Seconds(10), base::BindRepeating([] {
+       auto* instrumentation = memory_instrumentation::MemoryInstrumentation::GetInstance();
+       if (!instrumentation || !g_page_host || !g_page_host->browser_strip_) {
+         return;
+@@ -2856,13 +2950,20 @@ void PageHost::StartBrowserStrip() {
+             if (!dump || !g_page_host || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->model_) {
+               return;
+             }
++            std::vector<BrowserStrip*> strips = {g_page_host->browser_strip_.get()};
++            for (const auto& window : g_page_host->private_windows_) {
++              if (window->strip->model_ && window->strip->controller_) {
++                strips.push_back(window->strip.get());
++              }
++            }
+             std::map<base::ProcessId, uint64_t> kb;
+             uint64_t total = 0;
+             for (const auto& process : dump->process_dumps()) {
+               kb[process.pid()] = process.os_dump().private_footprint_kb;
+               total += process.os_dump().private_footprint_kb;
+             }
+-            TabStripModel* model = g_page_host->browser_strip_->model_;
++            for (BrowserStrip* each : strips) {
++            TabStripModel* model = each->model_;
+             std::map<base::ProcessId, std::vector<TsubasaTab>> pages;
+             for (int i = 0; i < model->count(); ++i) {
+               content::WebContents* contents = model->GetWebContentsAt(i);
+@@ -2879,20 +2980,22 @@ void PageHost::StartBrowserStrip() {
+                 tabs[@(id)] = @(mb);
+               }
+             }
+-            TsubasaWindowController* controller = g_page_host->ui_->controller;
++            TsubasaWindowController* controller = each->controller_;
+             if ([controller respondsToSelector:@selector(setMemory:)]) {
+               [controller setMemory:@{@"total" : @(total / 1024), @"tabs" : tabs}];
+             }
++            }
+           }));
+     }));
+     // Links under the pointer: Tsubasa previews them in the page's own frame (its own tabs only;
+     // Chrome's other windows keep their bubble).
+     tsubasa::g_target_url_hook = [](content::WebContents* contents, const GURL& url) -> bool {
+       const TsubasaTab tab = IdOf(contents);
+-      if (!g_page_host || !tab || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->ContentsFor(tab)) {
++      BrowserStrip* owner = tab ? StripOf(contents) : nullptr;
++      if (!owner) {
+         return false;
+       }
+-      TsubasaWindowController* controller = g_page_host->ui_->controller;
++      TsubasaWindowController* controller = owner->controller_;
+       if (![controller respondsToSelector:@selector(setTab:hoverURL:)]) {
+         return false;
+       }
+@@ -2901,10 +3004,11 @@ void PageHost::StartBrowserStrip() {
+     };
+     tsubasa::g_shield_report_hook = [](content::WebContents* contents, int blocked, bool on) {
+       const TsubasaTab tab = IdOf(contents);
+-      if (!g_page_host || !tab) {
++      BrowserStrip* owner = tab ? StripOf(contents) : nullptr;
++      if (!owner) {
+         return;
+       }
+-      TsubasaWindowController* controller = g_page_host->ui_->controller;
++      TsubasaWindowController* controller = owner->controller_;
+       if ([controller respondsToSelector:@selector(setTab:shield:)]) {
+         [controller setTab:tab shield:@{@"blocked" : @(blocked), @"on" : @(on)}];
+       }
+@@ -2912,26 +3016,26 @@ void PageHost::StartBrowserStrip() {
+     tsubasa::g_permission_prompt_hook =
+         [](content::WebContents* contents,
+            permissions::PermissionPrompt::Delegate* delegate) -> std::unique_ptr<permissions::PermissionPrompt> {
+-      if (!g_page_host || !g_page_host->ui_ || !g_page_host->browser_strip_ ||
+-          !g_page_host->browser_strip_->Owns(contents) || delegate->Requests().empty()) {
++      BrowserStrip* owner = StripOf(contents);
++      if (!owner || !owner->controller_ || delegate->Requests().empty()) {
+         return nullptr;
+       }
+       const TsubasaTab tab = IdOf(contents);
+       if (!tab) {
+         return nullptr;
+       }
+-      return std::make_unique<TsubasaPermissionPrompt>(g_page_host->ui_->controller, tab, delegate);
++      return std::make_unique<TsubasaPermissionPrompt>(owner->controller_, tab, delegate);
+     };
+     tsubasa::g_external_protocol_hook = [](content::WebContents* contents, const GURL& url,
+                                            const std::u16string& program_name,
+                                            const std::optional<url::Origin>& origin,
+                                            const content::WeakDocumentPtr& initiator) -> bool {
+-      if (!g_page_host || !g_page_host->ui_ || !g_page_host->browser_strip_ ||
+-          !g_page_host->browser_strip_->Owns(contents)) {
++      BrowserStrip* owner = StripOf(contents);
++      if (!owner) {
+         return false;
+       }
+       const TsubasaTab tab = IdOf(contents);
+-      id controller = g_page_host->ui_->controller;
++      id controller = owner->controller_;
+       if (!tab || ![controller respondsToSelector:@selector(showPermissionPrompt:forTab:)]) {
+         return false;
+       }
+@@ -2963,12 +3067,12 @@ void PageHost::StartBrowserStrip() {
+       return false;
+     };
+     tsubasa::g_find_hook = [](content::WebContents* contents, bool find_next, bool forward) -> bool {
+-      if (!g_page_host || !g_page_host->ui_ || !g_page_host->browser_strip_ ||
+-          !g_page_host->browser_strip_->Owns(contents)) {
++      BrowserStrip* owner = StripOf(contents);
++      if (!owner) {
+         return false;
+       }
+       if (@available(macOS 14, *)) {
+-        [g_page_host->ui_->controller showFindForTab:IdOf(contents) step:find_next ? (forward ? 1 : -1) : 0];
++        [static_cast<TsubasaWindowController*>(owner->controller_) showFindForTab:IdOf(contents) step:find_next ? (forward ? 1 : -1) : 0];
+         return true;
+       }
+       return false;
+@@ -3019,7 +3123,7 @@ void PageHost::StartBrowserStrip() {
+       g_next_partition.reset();
+     };
+     // Settings' search engine.
+-    EnsureSearchEngine(profile);
++    if (!is_private) EnsureSearchEngine(profile);
+     // Pages preload as in Chrome (ungoogled-chromium's default is off); what the person chose in
+     // Settings stays.
+     profile->GetPrefs()->SetDefaultPrefValue(prefs::kNetworkPredictionOptions,
+@@ -3071,7 +3175,7 @@ void PageHost::StartBrowserStrip() {
+     };
+     // Links from other apps (Tsubasa as the default browser): the mini window.
+     // A test: macOS's sign-in, handed to the browser (TSUBASA_TEST_AUTH_SESSION; above).
+-    if (getenv("TSUBASA_TEST_AUTH_SESSION")) {
++    if (getenv("TSUBASA_TEST_AUTH_SESSION") && !is_private) {
+       base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE, base::BindOnce([] { StartTestAuthSession(); }),
+                                                                       base::Seconds(8));
+     }
+@@ -3278,7 +3382,7 @@ void PageHost::StartBrowserStrip() {
+         done(@{}, nil);
+         return;
+       }
+-      TsubasaAgentProtocol* session = TsubasaAgentProtocol::For(strip->ContentsFor(tab), tab, ui_ ? ui_->controller : nil);
++      TsubasaAgentProtocol* session = TsubasaAgentProtocol::For(strip->ContentsFor(tab), tab, weak_controller);
+       if (!session) {
+         done(nil, @"no page");
+         return;
+@@ -3343,7 +3447,7 @@ void PageHost::StartBrowserStrip() {
+     };
+     // Debugging: TSUBASA_TEST_IMPORT=<browser> lists the sources found and imports that browser's
+     // first profile at start (into this profile; use a throwaway one). Results go to the log.
+-    if (const char* want = getenv("TSUBASA_TEST_IMPORT")) {
++    if (const char* want = is_private ? nullptr : getenv("TSUBASA_TEST_IMPORT")) {
+       tsubasa::FindImportSourcesAsync(base::BindOnce(
+           [](Profile* profile, std::string want, std::vector<tsubasa::ImportSource> found) {
+             const tsubasa::ImportSource* pick = nullptr;
+@@ -3389,16 +3493,17 @@ void PageHost::StartBrowserStrip() {
+              policy->CanDiscardWithCustomRecentVisibilityWindow(node.get(), ::mojom::LifecycleUnitDiscardReason::PROACTIVE,
+                                                                 base::Seconds(hidden)) == pm::policies::CanDiscardResult::kEligible;
+     };
++    base::WeakPtr<BrowserStrip> weak_strip = strip->weak_factory_.GetWeakPtr();
+     delegate.sleepTab = ^(TsubasaTab tab) {
+       // Not now: at launch Tsubasa puts restored pages to sleep from PostProfileInit, and a
+       // discard then initialises the session navigation driver before Chrome sets its own
+       // (a DCHECK in ContentSerializedNavigationDriver::SetInstance). Once the loop runs.
+       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+           FROM_HERE, base::BindOnce(^{
+-            if (!g_page_host || !g_page_host->browser_strip_) {
++            if (!weak_strip || !weak_strip->model_) {
+               return;
+             }
+-            content::WebContents* contents = g_page_host->browser_strip_->ContentsFor(tab);
++            content::WebContents* contents = weak_strip->ContentsFor(tab);
+             if (!contents) {
+               return;
+             }
+@@ -3426,8 +3531,8 @@ void PageHost::StartBrowserStrip() {
+                               done(result.has_value() ? skia::SkBitmapToNSImage(result->bitmap) : nil);
+                             }));
+     };
+-    ui_->services = std::make_unique<TsubasaServices>(profile, controller);
+-    TsubasaServices* services = ui_->services.get();
++    window_ui->services = std::make_unique<TsubasaServices>(profile, controller);
++    TsubasaServices* services = window_ui->services.get();
+     delegate.renameDownload = ^(uint32_t download, NSString* name) {
+       services->Rename(download, name);
+     };
+@@ -3458,27 +3563,34 @@ void PageHost::StartBrowserStrip() {
+       if (!g_page_host || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->browser_) {
+         return nullptr;
+       }
++      for (const auto& window : g_page_host->private_windows_) {
++        if (window->strip->browser_ && window->strip->browser_->GetProfile() == profile) {
++          return window->strip->browser_.get();
++        }
++      }
+       BrowserWindowInterface* tsubasa_window = g_page_host->browser_strip_->browser_.get();
+       return tsubasa_window->GetProfile() == profile ? tsubasa_window : nullptr;
+     };
+     tsubasa::g_peek_next_hook = [](const GURL& url) { PeekPending().push_back(url); };
+     tsubasa::g_peek_contents_hook = [](content::WebContents* contents) {
+-      if (!g_page_host || !g_page_host->ui_ || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->Owns(contents)) {
++      BrowserStrip* owner = StripOf(contents);
++      if (!owner) {
+         return;
+       }
+       if (@available(macOS 14, *)) {
+-        [g_page_host->ui_->controller peekTab:IdOf(contents)];
++        [static_cast<TsubasaWindowController*>(owner->controller_) peekTab:IdOf(contents)];
+       }
+     };
+     tsubasa::g_devtools_owns_hook = [](content::WebContents* inspected) -> bool {
+-      return g_page_host && g_page_host->browser_strip_ && g_page_host->browser_strip_->Owns(inspected);
++      return StripOf(inspected) != nullptr;
+     };
+     tsubasa::g_devtools_changed_hook = [](content::WebContents* inspected) {
+-      if (!g_page_host || !g_page_host->ui_) {
++      BrowserStrip* owner = StripOf(inspected);
++      if (!owner) {
+         return;
+       }
+       if (@available(macOS 14, *)) {
+-        PushDevTools(g_page_host->ui_->controller, inspected, IdOf(inspected));
++        PushDevTools(owner->controller_, inspected, IdOf(inspected));
+       }
+     };
+     // The grip's Developer menu: 0 DevTools on or off, 1 the console, 2 inspect an element, 3 close
+@@ -3535,29 +3647,44 @@ void PageHost::StartBrowserStrip() {
+     // Peek); a tab a page sent to Apple's sign-in leaves the strip while the sheet is up.
+     tsubasa::SetAppleSignInHooks(
+         [](std::unique_ptr<content::WebContents> held, content::WebContents* opener) {
+-          if (!g_page_host || !g_page_host->browser_strip_) {
++          BrowserStrip* owner = StripOf(opener);
++          if (!owner && g_page_host && held->GetBrowserContext() == g_page_host->profile_.get()) {
++            owner = g_page_host->browser_strip_.get();  // its opener has gone
++          }
++          if (!owner || !owner->browser_) {
+             return;
+           }
+           const GURL url = held->GetVisibleURL();
+           PeekPending().push_back(url);
+-          chrome::AddWebContents(g_page_host->browser_strip_->browser_.get(), opener, std::move(held), url,
++          chrome::AddWebContents(owner->browser_.get(), opener, std::move(held), url,
+                                  WindowOpenDisposition::kNewForegroundTab, blink::mojom::WindowFeatures());
+         },
+         [](content::WebContents* tab) -> std::unique_ptr<content::WebContents> {
+-          if (!g_page_host || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->Owns(tab)) {
++          BrowserStrip* owner = StripOf(tab);
++          if (!owner) {
+             return nullptr;
+           }
+-          TabStripModel* model = g_page_host->browser_strip_->browser_->GetTabStripModel();
++          TabStripModel* model = owner->browser_->GetTabStripModel();
+           const int index = model->GetIndexOfWebContents(tab);
+           return index == TabStripModel::kNoTab ? nullptr : model->DetachWebContentsAtForInsertion(index);
+         },
+         [](content::WebContents* page, int phase) {
+-          const TsubasaTab id = g_page_host && g_page_host->ui_ ? IdOf(page) : 0;
+-          if (!id) {
++          const TsubasaTab id = IdOf(page);
++          BrowserStrip* owner = id ? StripOf(page) : nullptr;
++          // (The page may be out of its strip while the sheet is up.)
++          if (!owner && id && g_page_host) {
++            for (const auto& window : g_page_host->private_windows_) {
++              if (window->strip->browser_ && window->strip->browser_->GetProfile() == page->GetBrowserContext()) {
++                owner = window->strip.get();
++              }
++            }
++            owner = owner ? owner : g_page_host->browser_strip_.get();
++          }
++          if (!owner) {
+             return;
+           }
+           if (@available(macOS 14, *)) {
+-            TsubasaWindowController* tsubasa = g_page_host->ui_->controller;
++            TsubasaWindowController* tsubasa = owner->controller_;
+             if (phase == 0) {
+               [tsubasa appleSignInBeganForTab:id];
+             } else {
+@@ -3574,9 +3701,10 @@ void PageHost::StartBrowserStrip() {
+       // History in ⌘T instead, when it's for Tsubasa's window.
+       if (params->url.SchemeIs(content::kChromeUIScheme) && params->url.host() == chrome::kChromeUIHistoryHost &&
+           g_page_host->browser_strip_ &&
+-          (!params->browser || params->browser == g_page_host->browser_strip_->browser_.get())) {
++          (!params->browser || StripIn(params->browser))) {
+         if (@available(macOS 14, *)) {
+-          [g_page_host->ui_->controller showHistory];
++          BrowserStrip* in = StripIn(params->browser);
++          [static_cast<TsubasaWindowController*>(in ? in->controller_ : g_page_host->ui_->controller) showHistory];
+           return true;
+         }
+       }
+@@ -3585,18 +3713,33 @@ void PageHost::StartBrowserStrip() {
+       if (tsubasa::HoldAppleSignInPopup(params)) {
+         return true;
+       }
++      // A link into a private window ("Open Link in Incognito Window"): Tsubasa's own. In a private
++      // window already: another page there.
++      if (params->disposition == WindowOpenDisposition::kOffTheRecord) {
++        BrowserStrip* from = StripOf(params->source_contents);
++        if (from && from != g_page_host->browser_strip_.get()) {
++          params->disposition = WindowOpenDisposition::kNewForegroundTab;
++          params->browser = from->browser_.get();
++          return false;
++        }
++        g_page_host->OpenPrivateWindow(params->url);
++        return true;
++      }
+       // A page asking for a window: a ⇧-click (kNewWindow) or a popup (window.open with a size,
+       // sign-in windows): a page in Tsubasa instead (another browser window would be a plain
+       // Chromium one). Popups float in Peek; they keep their opener (window.opener, close()).
+       const bool popup = params->disposition == WindowOpenDisposition::kNewPopup;
+-      if ((params->disposition != WindowOpenDisposition::kNewWindow && !popup) || !params->source_contents ||
+-          !g_page_host->browser_strip_ || !g_page_host->browser_strip_->Owns(params->source_contents)) {
++      if ((params->disposition != WindowOpenDisposition::kNewWindow && !popup) || !params->source_contents) {
++        return false;
++      }
++      BrowserStrip* owner = StripOf(params->source_contents);
++      if (!owner) {
+         return false;
+       }
+       if (@available(macOS 14, *)) {
+-        TsubasaWindowController* tsubasa = g_page_host->ui_->controller;
++        TsubasaWindowController* tsubasa = owner->controller_;
+         params->disposition = WindowOpenDisposition::kNewForegroundTab;
+-        params->browser = g_page_host->browser_strip_->browser_.get();
++        params->browser = owner->browser_.get();
+         if (popup || tsubasa.peekShiftClicks) {
+           PeekPending().push_back(params->url);
+         }
+@@ -3618,11 +3761,12 @@ void PageHost::StartBrowserStrip() {
+     };
+     // Chrome's Bookmark This Tab (its menu): as ⌘D, without the bubble on its hidden toolbar.
+     tsubasa::g_bookmark_hook = [](content::WebContents* contents) -> bool {
+-      if (!g_page_host || !g_page_host->ui_ || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->Owns(contents)) {
++      BrowserStrip* owner = StripOf(contents);
++      if (!owner) {
+         return false;
+       }
+       if (@available(macOS 14, *)) {
+-        TsubasaWindowController* controller = g_page_host->ui_->controller;
++        TsubasaWindowController* controller = owner->controller_;
+         if ([controller respondsToSelector:@selector(toggleBookmarkForTab:)]) {
+           [controller toggleBookmarkForTab:IdOf(contents)];
+           return true;
+@@ -3630,6 +3774,24 @@ void PageHost::StartBrowserStrip() {
+       }
+       return false;
+     };
++    delegate.newPrivateWindow = ^{
++      if (g_page_host) {
++        g_page_host->OpenPrivateWindow(GURL());
++      }
++    };
++    // Chrome's New Incognito Window (its menus, ⇧⌘N).
++    tsubasa::g_private_window_hook = []() -> bool {
++      if (!g_page_host || !g_page_host->browser_strip_ || !g_page_host->browser_strip_->browser_) {
++        return false;
++      }
++      g_page_host->OpenPrivateWindow(GURL());
++      return true;
++    };
++    // Debugging: TSUBASA_TEST_PRIVATE=<url> opens it in a private window 5 s in.
++    if (const char* test = is_private ? nullptr : getenv("TSUBASA_TEST_PRIVATE")) {
++      base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++          FROM_HERE, base::BindOnce([](GURL url) { if (g_page_host) g_page_host->OpenPrivateWindow(url); }, GURL(test)), base::Seconds(5));
++    }
+     delegate.print = ^(TsubasaTab tab) {
+       if (content::WebContents* contents = strip->ContentsFor(tab)) {
+         printing::StartPrint(printing::GetWebContentsToPrint(tabs::TabInterface::MaybeGetFromContents(contents)), /*print_preview_disabled=*/true, /*has_selection=*/false);
+@@ -3653,9 +3815,14 @@ void PageHost::StartBrowserStrip() {
+       }
+     };
+     controller.delegate = delegate;
+-    ui_->delegate = delegate;
+-    // Tsubasa's saved spaces, folders, settings and pages (before Chrome's tabs come in).
+-    [controller openStore:base::SysUTF8ToNSString(profile->GetPath().Append("Tsubasa.sqlite").value())];
++    window_ui->delegate = delegate;
++    if (is_private) {
++      // Set up as the main window is; nothing in it is saved.
++      [controller startPrivateFrom:ui_ ? ui_->controller : nil];
++    } else {
++      // Tsubasa's saved spaces, folders, settings and pages (before Chrome's tabs come in).
++      [controller openStore:base::SysUTF8ToNSString(profile->GetPath().Append("Tsubasa.sqlite").value())];
++    }
+     for (int i = 0; i < model->count(); ++i) {
+       content::WebContents* contents = model->GetWebContentsAt(i);
+       if (contents == strip->placeholder_) {
+@@ -3665,7 +3832,7 @@ void PageHost::StartBrowserStrip() {
+       [controller addTab:id view:ViewOf(contents) append:YES active:i == model->active_index()];
+       PushTab(controller, contents, id);
+     }
+-    model->AddObserver(browser_strip_.get());
++    model->AddObserver(&window_strip);
+     // Chrome's own tab strip is still under Tsubasa's view and sees the pointer;
+     // its hover cards are turned off with a flag (look.sh). Don't stop its
+     // Views root from processing events: Chrome's window hit-tests through it,
+Index: src/chrome/browser/ui/browser_commands.cc
+===================================================================
+--- src.orig/chrome/browser/ui/browser_commands.cc
++++ src/chrome/browser/ui/browser_commands.cc
+@@ -1338,6 +1338,9 @@ void NewWindow(BrowserWindowInterface* b
+ }
+ 
+ void NewIncognitoWindow(Profile* profile) {
++  if (tsubasa::g_private_window_hook && tsubasa::g_private_window_hook()) {
++    return;
++  }
+   NewEmptyWindow(profile->GetPrimaryOTRProfile(/*create_if_needed=*/true));
+ }
+ 

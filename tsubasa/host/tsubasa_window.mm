@@ -245,6 +245,8 @@ BOOL TsubasaCanNameDownloads(void) {
   NSMutableArray<NSNumber*>* _mediaOrder;  // oldest first
   NSMutableDictionary<NSNumber*, NSObject*>* _mediaLeaving;  // pages whose player goes after a moment
   NSMutableDictionary<NSNumber*, NSView*>* _devtools;           // DevTools frontends, by tab
+  NSMutableDictionary<NSNumber*, NSView*>* _sides;              // extensions' side panels, by tab
+  CGFloat _sideWidth;  // as _devWidth
   NSMutableDictionary<NSNumber*, NSDictionary*>* _developer;    // developer settings, by tab
   NSMutableDictionary<NSNumber*, NSDictionary*>* _shield;       // the shield on each page, by tab
   NSMutableSet<NSNumber*>* _pipAuto;     // pages Tsubasa floated (or tried to) when they left the screen
@@ -275,6 +277,11 @@ BOOL TsubasaCanNameDownloads(void) {
   CADisplayLink* _link;
   CFTimeInterval _lastTick;
   BOOL _needsLists;
+  TsubasaTab _switchTo;  // the page Chrome switches to once this frame is out (0: none)
+  BOOL _switchWake, _switchQueued;
+  CFTimeInterval _saidClosed;  // when the last "⇧⌘T brings it back" showed
+  NSUInteger _wheelEpoch;
+  void (^_testFrame)(CFTimeInterval at);  // tests: each frame
   TsubasaLook _look;
   std::vector<TsubasaPageInfo> _pages;
   std::vector<TsubasaFoldInfo> _folds;
@@ -282,6 +289,9 @@ BOOL TsubasaCanNameDownloads(void) {
   // Favicons kept across launches, by site (a page asleep since the last run shows its own icon,
   // not a letter, before it loads): a small PNG each in the profile.
   NSString* _favDir;
+  BOOL _private;  // a private window: nothing of its pages is kept
+  __weak TsubasaWindowController* _mainController;  // for it: the window whose settings it follows
+  NSMutableDictionary<NSNumber*, NSArray*>* _favOf;  // tab → the site its icon came with, and the icon
   NSMutableDictionary<NSString*, id>* _favKept;  // site → NSImage, or NSNull (none kept)
   NSMutableSet<NSString*>* _favSaved;            // sites written this run
   TsubasaTab _focused;
@@ -311,6 +321,7 @@ BOOL TsubasaCanNameDownloads(void) {
   std::vector<double> _benchTimes;   // display link timestamps
   std::vector<double> _benchWork;    // seconds of work in that frame
   std::vector<double> _benchRefresh; // the link's frame duration
+  std::vector<double> _benchCpu;     // the main thread's own processor time so far
   // Per-part time while recording (seconds, summed): commands, lists by part, placing.
   double _tCmd, _tStrip, _tBar, _tOther, _tPlace;
   size_t _nReload;
@@ -358,6 +369,7 @@ static void TsubasaSilenceChromeTooltips(NSWindow* host) {
   _initStart = CACurrentMediaTime();
   _favicons = [NSMutableDictionary dictionary];
   _favKept = [NSMutableDictionary dictionary];
+  _favOf = [NSMutableDictionary dictionary];
   _favSaved = [NSMutableSet set];
   _snapshots = [NSMutableDictionary dictionary];
   _sleepPictures = [NSMutableDictionary dictionary];
@@ -367,6 +379,8 @@ static void TsubasaSilenceChromeTooltips(NSWindow* host) {
   _extensions = @[];
   _media = [NSMutableDictionary dictionary];
   _devtools = [NSMutableDictionary dictionary];
+  _sides = [NSMutableDictionary dictionary];
+  _sideWidth = -1;
   _devWidth = -1;
   _inspecting = [NSMutableSet set];
   _developer = [NSMutableDictionary dictionary];
@@ -1168,6 +1182,12 @@ static NSString* TsubasaFavSite(NSString* url) {
 }
 
 - (void)showSettings:(int)tab {
+  if (_private) {
+    // Settings are the main window's; this one follows them as it opens.
+    [_mainController.window makeKeyAndOrderFront:nil];
+    [_mainController showSettings:tab];
+    return;
+  }
   [_bar closePopover];
   [_settings show:tab];
 }
@@ -1196,7 +1216,15 @@ static NSString* TsubasaFavSite(NSString* url) {
 
 // Makes the tab the browser's active one with the keyboard. `wake` NO: an asleep page stays asleep
 // (the keyboard only comes back to it: a popover closed, the app came back to the front).
+- (void)switchNow {
+  const TsubasaTab tab = _switchTo;
+  _switchQueued = NO;
+  _switchTo = 0;
+  if (tab) [self activate:tab wake:_switchWake];
+}
+
 - (void)activate:(TsubasaTab)tab wake:(BOOL)wake {
+  if (_switchTo && _switchTo != tab) _switchTo = 0;  // asked for since
   id<TsubasaWindowDelegate> d = self.delegate;
   if ([d respondsToSelector:@selector(tsubasaActivateTab:wake:)]) {
     [d tsubasaActivateTab:tab wake:wake];
@@ -1234,7 +1262,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   const BOOL lost = r == nil || r == _window || r == content ||
                     ([r isKindOfClass:NSView.class] && content != _root && ![(NSView*)r isDescendantOf:_root] &&
                      [(NSView*)r isDescendantOf:content]);
-  if (!lost || _panel.shown || _files.shown || _bar.renaming) return;
+  if (!lost || _panel.shown || _files.shown || _bar.renaming || TsubasaRewindShown()) return;
   NSView* page = TsubasaKeyViewIn([_strip columnOf:_focused]);
   if (!page) return;
   if (getenv("TSUBASA_DEBUG_KEYS")) {
@@ -1396,6 +1424,77 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   [self wake];
 }
 
+// --- Extensions' side panels ---
+
+- (void)setTab:(TsubasaTab)tab side:(NSView*)view extension:(NSString*)extensionId name:(NSString*)name {
+  if (!_core || !view) return;
+  NSView* had = _sides[@(tab)];
+  if (view == had) return;
+  _sides[@(tab)] = view;
+  NSImage* icon = nil;
+  for (NSDictionary* e in _extensions) {
+    if ([e[@"id"] isEqual:extensionId]) icon = e[@"icon"];
+  }
+  [_strip setSide:view name:name icon:icon forTab:tab];
+  if (!had) tsubasa_core_tab_side(_core, tab, static_cast<float>(_sideWidth));
+  // From Peek or the mini window, the page goes into the strip, where the drawer has room.
+  if (tab == _overlays.peekTab || tab == _overlays.miniTab) tsubasa_core_tab_float(_core, tab, 0);
+  _needsLists = YES;
+  [self wake];
+}
+
+- (void)closeSide:(NSView*)view {
+  if (!_core || !view) return;
+  NSNumber* tab = [_sides allKeysForObject:view].firstObject;
+  if (!tab) return;
+  [_sides removeObjectForKey:tab];
+  [_strip setSide:nil name:nil icon:nil forTab:tab.unsignedLongLongValue];
+  tsubasa_core_tab_side(_core, tab.unsignedLongLongValue, 0);
+  _needsLists = YES;
+  [self wake];
+}
+
+- (void)sideWidthChosen:(CGFloat)width {
+  _sideWidth = width > 0 ? width : -1;
+}
+
+- (void)closeSideOfTab:(TsubasaTab)tab {
+  NSView* view = _sides[@(tab)];
+  id<TsubasaWindowDelegate> d = self.delegate;
+  if (view && [d respondsToSelector:@selector(tsubasaCloseSide:)]) [d tsubasaCloseSide:view];
+}
+
+// --- Moving a page by its grip ---
+
+- (void)beginMovingTab:(TsubasaTab)tab from:(NSPoint)windowPoint {
+  TsubasaCloseSiteCard();
+  [_strip beginMove:tab from:[_root convertPoint:windowPoint fromView:nil]];
+}
+
+- (void)moveTabTo:(NSPoint)windowPoint {
+  [_strip moveTo:[_root convertPoint:windowPoint fromView:nil]];
+}
+
+- (void)moveTab:(TsubasaTab)tab by:(int)step {
+  std::vector<TsubasaPageInfo> pages(1024);
+  pages.resize(tsubasa_core_pages(_core, 0, pages.data(), 1024));
+  std::erase_if(pages, [](const TsubasaPageInfo& p) { return (p.flags & (kTsubasaPagePeek | kTsubasaPageMini | kTsubasaPageClosing)) != 0; });
+  for (size_t i = 0; i < pages.size(); ++i) {
+    if (pages[i].id != tab) continue;
+    if (step < 0 && i > 0) tsubasa_core_page_place(_core, tab, pages[i - 1].id);
+    if (step > 0 && i + 1 < pages.size()) tsubasa_core_page_place(_core, tab, i + 2 < pages.size() ? pages[i + 2].id : 0);
+    break;
+  }
+  _needsLists = YES;
+  [self wake];
+}
+
+- (void)endMovingTab:(BOOL)drop {
+  [_strip endMove:drop];
+  _needsLists = YES;
+  [self wake];
+}
+
 - (void)setTab:(TsubasaTab)tab developer:(NSDictionary*)state {
   if (!state) return;
   _developer[@(tab)] = [state copy];
@@ -1425,6 +1524,49 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
 
 - (BOOL)tabTranslated:(TsubasaTab)tab {
   return [_translated containsObject:@(tab)];
+}
+
+- (void)toggleReaderForTab:(TsubasaTab)tab {
+  __weak TsubasaWindowController* weak = self;
+  TsubasaToggleReader(self.delegate, tab, ^(TsubasaReaderResult result) {
+    TsubasaWindowController* me = weak;
+    if (!me || result != TsubasaReaderNothing) return;
+    [me->_strip toastIn:tab text:@"No article on this page" symbol:@"doc.plaintext"];
+    [me wake];
+  });
+}
+
+- (void)readerOnForTab:(TsubasaTab)tab done:(void (^)(BOOL on))done {
+  TsubasaReaderIsOpen(self.delegate, tab, done);
+}
+
+- (void)setReaderLook:(NSDictionary<NSString*, id>*)look forTab:(TsubasaTab)tab {
+  TsubasaSetReaderLook(look, self.delegate, tab);
+}
+
+- (int)bookmarkStateForTab:(TsubasaTab)tab {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  return [d respondsToSelector:@selector(tsubasaBookmarkStateForTab:)] ? [d tsubasaBookmarkStateForTab:tab] : -1;
+}
+
+- (void)toggleBookmarkForTab:(TsubasaTab)tab {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  const int now = [d respondsToSelector:@selector(tsubasaToggleBookmarkForTab:)] ? [d tsubasaToggleBookmarkForTab:tab] : -1;
+  if (now < 0) {
+    NSBeep();
+    return;
+  }
+  [_strip toastIn:tab text:now ? @"Bookmarked" : @"Bookmark removed" symbol:now ? @"bookmark.fill" : @"bookmark.slash"];
+  [self wake];
+}
+
+- (void)printTab:(TsubasaTab)tab {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  if ([d respondsToSelector:@selector(tsubasaPrintTab:)]) {
+    [d tsubasaPrintTab:tab];
+  } else {
+    NSBeep();
+  }
 }
 
 - (NSDictionary*)agentState {
@@ -1513,6 +1655,11 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
 
 // ⌘T's Ask an agent: the chat, in ⌘T's place. From ⌘L the page in front is already in its field.
 - (void)openAgentChat:(BOOL)withPage {
+  // A private window's pages stay out of agents' chats, which are kept.
+  if (_private) {
+    [self privateBeep];
+    return;
+  }
   TsubasaTab page = 0;
   if (withPage) {
     std::vector<TsubasaPageInfo> pages(256);
@@ -1539,6 +1686,29 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   [self wake];
 }
 
+- (void)setNews:(int)count forTab:(TsubasaTab)tab {
+  [_strip setNews:count forTab:tab];
+}
+
+- (void)pictureOfTab:(TsubasaTab)tab size:(NSSize)size done:(void (^)(NSImage*))done {
+  [self captureTab:tab size:size done:done];
+}
+
+// Rewind, over everything (not in a private window: nothing in it is kept).
+- (void)rewind {
+  if (_private) {
+    [self privateBeep];
+    return;
+  }
+  [_bar closePopover];
+  // Once the panel or menu it came from has gone.
+  __weak TsubasaWindowController* weak = self;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    TsubasaWindowController* me = weak;
+    if (me) TsubasaRewindToggle(me, me->_root);
+  });
+}
+
 - (void)boostToast:(NSString*)text symbol:(NSString*)symbol tab:(TsubasaTab)tab {
   [_strip toastIn:tab text:text symbol:symbol];
 }
@@ -1546,6 +1716,11 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
 // "Boost this page…" (typed for the person to finish) and Repair (asked at once): the agent chat
 // with the page in it.
 - (void)boostWithAgent:(TsubasaTab)tab text:(NSString*)text send:(BOOL)send {
+  // A private window's pages stay out of agents' chats, which are kept.
+  if (_private) {
+    [self privateBeep];
+    return;
+  }
   __weak TsubasaWindowController* weak = self;
   dispatch_async(dispatch_get_main_queue(), ^{
     TsubasaWindowController* me = weak;
@@ -1560,6 +1735,11 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
 }
 
 - (void)watchTab:(TsubasaTab)tab {
+  // A private window's pages stay out of agents' chats, which are kept.
+  if (_private) {
+    [self privateBeep];
+    return;
+  }
   __weak TsubasaWindowController* weak = self;
   dispatch_async(dispatch_get_main_queue(), ^{
     TsubasaWindowController* me = weak;
@@ -1868,6 +2048,38 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   if ([d respondsToSelector:@selector(tsubasaSetSearchEngine:)]) [d tsubasaSetSearchEngine:index];
 }
 
+- (NSNumber*)preloadsPages {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  return [d respondsToSelector:@selector(tsubasaPreloadsPages)] ? [d tsubasaPreloadsPages] : nil;
+}
+
+- (void)setPreloadsPages:(BOOL)on {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  if ([d respondsToSelector:@selector(tsubasaSetPreloadsPages:)]) [d tsubasaSetPreloadsPages:on];
+}
+
+// Pages out of sight for as long as Settings says go to sleep, if the browser says nothing in them
+// would be lost. `hours` < 0: as set. Returns how many.
+- (NSUInteger)sleepUnseenPagesAfter:(double)hours {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  if (![d respondsToSelector:@selector(tsubasaTabsToSleep:hiddenFor:)]) return 0;
+  if (hours < 0) {
+    TsubasaSettings s;
+    tsubasa_core_settings(_core, &s);
+    if (!s.sleep_hours) return 0;
+    hours = s.sleep_hours;
+  }
+  std::vector<TsubasaId> ids(1024);
+  const uint32_t n = tsubasa_core_may_sleep(_core, ids.data(), static_cast<uint32_t>(ids.size()));
+  if (!n) return 0;
+  NSMutableArray<NSNumber*>* tabs = [NSMutableArray arrayWithCapacity:n];
+  for (uint32_t i = 0; i < n; ++i) [tabs addObject:@(ids[i])];
+  NSArray<NSNumber*>* ready = [d tsubasaTabsToSleep:tabs hiddenFor:hours * 3600];
+  for (NSNumber* tab in ready) tsubasa_core_sleep(_core, tab.unsignedLongLongValue);
+  if (ready.count) [self wake];
+  return ready.count;
+}
+
 - (NSRect)peekOrigin {
   if (!_lastDownAt || CACurrentMediaTime() - _lastDownAt > 4) return NSZeroRect;
   return NSMakeRect(_lastDown.x - 60, _lastDown.y - 14, 120, 28);
@@ -1884,6 +2096,298 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   return settings.peek_shift != 0;
 }
 
+- (void)startPrivateFrom:(TsubasaWindowController*)main {
+  _private = YES;
+  _mainController = main;
+  // The last password used on a site is remembered: not from here.
+  _logins = nil;
+  tsubasa_core_private(_core, main ? main.core : nullptr);
+  _needsLists = YES;
+  [self wake];
+  // Opened without a page: ⌘T's up, ready to type.
+  __weak TsubasaWindowController* weak = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    TsubasaWindowController* me = weak;
+    if (!me || !me->_link || me->_focused || me->_panel.shown) return;
+    tsubasa_core_panel_open(me->_core, 0);
+    [me wake];
+  });
+  [self runTestActs:getenv("TSUBASA_TEST_PRIVATE_ACTS")];
+}
+
+- (void)endPrivate {
+  self.delegate = nil;
+  TsubasaCloseSiteCard();
+  // The display link holds this controller.
+  [_link invalidate];
+  _link = nil;
+  [_root removeFromSuperview];
+  [_favicons removeAllObjects];
+  [_favKept removeAllObjects];
+  [_snapshots removeAllObjects];
+  [_sleepPictures removeAllObjects];
+}
+
+// Debugging: TSUBASA_TEST_ACTS (TSUBASA_TEST_PRIVATE_ACTS: in a private window) = "8:bookmark,9:marks":
+// what to do to the focused page, and how many seconds in. snap=<path.png> pictures the window.
+- (void)runTestActs:(const char*)acts {
+  if (!acts) return;
+  __weak TsubasaWindowController* weak = self;
+  for (NSString* act in [@(acts) componentsSeparatedByString:@","]) {
+    NSRange colon = [act rangeOfString:@":"];
+    if (colon.location == NSNotFound) continue;
+    const double at = [act substringToIndex:colon.location].doubleValue;
+    NSString* what = [act substringFromIndex:NSMaxRange(colon)];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(at * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      TsubasaWindowController* me = weak;
+      if (!me) return;
+      const TsubasaTab tab = me->_focused;
+      NSString* said = @"";
+      if ([what isEqualToString:@"bookmark"]) {
+        [me toggleBookmarkForTab:tab];
+        said = @([me bookmarkStateForTab:tab]).stringValue;
+      } else if ([what isEqualToString:@"marks"]) {
+        if ([me.delegate respondsToSelector:@selector(tsubasaBookmarksMatching:)]) {
+          for (NSDictionary* mark in [me.delegate tsubasaBookmarksMatching:@""]) {
+            said = [said stringByAppendingFormat:@"[%@ | %@ | %@]", mark[@"folder"], mark[@"title"], mark[@"url"]];
+          }
+        }
+      } else if ([what isEqualToString:@"reader"]) {
+        [me toggleReaderForTab:tab];
+      } else if ([what isEqualToString:@"readeron"]) {
+        [me readerOnForTab:tab done:^(BOOL on) { fprintf(stderr, "tsubasa: act readeron: %d\n", on); }];
+      } else if ([what isEqualToString:@"print"]) {
+        // Unseen: macOS puts its panel on the person's screen.
+        NSTimer* hide = [NSTimer timerWithTimeInterval:0.002 repeats:YES block:^(NSTimer*) {
+          if (NSWindow* panel = NSApp.modalWindow) panel.alphaValue = 0;
+        }];
+        [NSRunLoop.mainRunLoop addTimer:hide forMode:NSRunLoopCommonModes];
+        [me printTab:tab];
+      } else if ([what isEqualToString:@"modal"]) {
+        NSWindow* panel = NSApp.modalWindow;
+        said = panel ? [NSString stringWithFormat:@"%@ \"%@\"", panel.class, panel.title] : @"none";
+      } else if ([what isEqualToString:@"endmodal"]) {
+        if (NSApp.modalWindow) [NSApp stopModalWithCode:NSModalResponseCancel];
+      } else if ([what hasPrefix:@"key="]) {
+        // ⌘ and a letter, sent to the window.
+        NSString* letter = [what substringFromIndex:4];
+        [NSApp sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand
+                                         timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:me->_window.windowNumber context:nil
+                                        characters:letter charactersIgnoringModifiers:letter isARepeat:NO keyCode:[letter isEqualToString:@"d"] ? 2 : 35]];
+      } else if ([what isEqualToString:@"shut"] || [what isEqualToString:@"undo"]) {
+        // ⌘W on the page in front; ⇧⌘T.
+        NSString* letter = [what isEqualToString:@"shut"] ? @"w" : @"t";
+        const NSEventModifierFlags flags = NSEventModifierFlagCommand | ([what isEqualToString:@"undo"] ? NSEventModifierFlagShift : 0);
+        [me handleKey:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
+                                      timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:me->_window.windowNumber context:nil
+                                     characters:letter charactersIgnoringModifiers:letter isARepeat:NO keyCode:[letter isEqualToString:@"w"] ? 13 : 17]];
+      } else if ([what hasPrefix:@"set="]) {
+        // A setting, as tsubasa_core_set's `which value`.
+        NSArray<NSString*>* v = [[what substringFromIndex:4] componentsSeparatedByString:@" "];
+        if (v.count == 2) tsubasa_core_set(me->_core, static_cast<uint32_t>(v[0].intValue), static_cast<uint32_t>(v[1].intValue));
+        [me wake];
+      } else if ([what isEqualToString:@"strip"]) {
+        // Each page's address, width and pin, in order, the one in front in brackets.
+        std::vector<TsubasaPageInfo> pages(256);
+        pages.resize(tsubasa_core_pages(me->_core, 0, pages.data(), 256));
+        NSMutableArray* all = [NSMutableArray array];
+        for (const TsubasaPageInfo& p : pages) {
+          NSString* one = [NSString stringWithFormat:@"%s%s w%d", [NSURL URLWithString:@(p.url ?: "")].path.UTF8String ?: "?",
+                                                     p.flags & kTsubasaPagePinned ? "*" : "", static_cast<int>(p.width)];
+          [all addObject:p.flags & kTsubasaPageFocused ? [NSString stringWithFormat:@"[%@]", one] : one];
+        }
+        said = [all componentsJoinedByString:@" "];
+      } else if ([what hasPrefix:@"menu="]) {
+        // A menu bar item by its title's start, as clicked.
+        said = @"no such item";
+        for (NSMenuItem* top in NSApp.mainMenu.itemArray) {
+          for (NSMenuItem* item in top.submenu.itemArray) {
+            if (![item.title hasPrefix:[what substringFromIndex:5]]) continue;
+            [top.submenu update];
+            if (!item.enabled) {
+              // Only the window in front has these on.
+              said = [NSString stringWithFormat:@"%@ is off (active %d, key %@, main %@)", item.title, NSApp.isActive, NSApp.keyWindow.class, NSApp.mainWindow.class];
+              goto done;
+            }
+            said = [NSString stringWithFormat:@"%@ (%@, %s)", item.title, item.keyEquivalent, item.enabled ? "on" : "off"];
+            [NSApp sendAction:item.action to:item.target from:item];
+            goto done;
+          }
+        }
+      done:;
+      } else if ([what hasPrefix:@"ext="]) {
+        // An extension's button, by its name.
+        said = @"no such extension";
+        for (NSDictionary* e in me->_extensions) {
+          if (![e[@"name"] isEqual:[what substringFromIndex:4]]) continue;
+          [me.delegate tsubasaExtension:e[@"id"] action:0];
+          said = @"pressed";
+        }
+      } else if ([what isEqualToString:@"side"]) {
+        // The side panels showing: their page, and their frame in the window.
+        for (NSNumber* t in me->_sides) {
+          NSView* v = me->_sides[t];
+          const NSRect f = v.window ? [v convertRect:v.bounds toView:nil] : NSZeroRect;
+          said = [said stringByAppendingFormat:@"[page %@ of %u: %@, page at %@]", t, [me tsubasaTestPageCount], NSStringFromRect(f), NSStringFromRect([me windowFrameOfTab:t.unsignedLongLongValue])];
+        }
+      } else if ([what isEqualToString:@"rewind"]) {
+        said = TsubasaRewindTest();
+        [me rewind];
+      } else if ([what hasPrefix:@"go="]) {
+        // To the page whose address has this in it.
+        std::vector<TsubasaPageInfo> pages(256);
+        pages.resize(tsubasa_core_pages(me->_core, 0, pages.data(), 256));
+        for (const TsubasaPageInfo& p : pages) {
+          if (![@(p.url ?: "") containsString:[what substringFromIndex:3]]) continue;
+          tsubasa_core_focus(me->_core, p.id);
+          said = @(p.url);
+          break;
+        }
+        [me wake];
+      } else if ([what hasPrefix:@"settings="]) {
+        [me showSettings:[what substringFromIndex:9].intValue];
+      } else if ([what hasPrefix:@"snapkey="]) {
+        // The window in front of the others (Settings), as a picture.
+        for (NSWindow* w in NSApp.orderedWindows) {
+          if (w == me->_window || !w.visible || w.frame.size.width < 400) continue;
+          said = @([me snapshot:w to:[what substringFromIndex:8]]).stringValue;
+          break;
+        }
+      } else if ([what hasPrefix:@"cut="]) {
+        TsubasaCutOut(tab, [what substringFromIndex:4]);
+      } else if ([what hasPrefix:@"carry="]) {
+        // The focused page carried by its grip so many points in half a second and let go: how it
+        // lands (its left edge, points from where it ends up; its scale; the longest frame).
+        const TsubasaTab held = me->_focused;
+        NSView* column = [me->_strip columnOf:held];
+        const NSRect f = [me windowFrameOfTab:held];
+        const NSPoint grab = NSMakePoint(NSMidX(f), NSMaxY(f) - 15);
+        const CGFloat dx = [what substringFromIndex:6].doubleValue;
+        auto mouse = ^(NSEventType t, CGFloat x) {
+          [me->_window sendEvent:[NSEvent mouseEventWithType:t location:NSMakePoint(grab.x + x, grab.y - 10) modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                                windowNumber:me->_window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:t == NSEventTypeLeftMouseUp ? 0 : 1]];
+        };
+        mouse(NSEventTypeLeftMouseDown, 0);
+        for (int i = 1; i <= 50; ++i) {
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, i * 10 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ mouse(NSEventTypeLeftMouseDragged, dx * i / 50); });
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 900 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+          const CFTimeInterval start = CACurrentMediaTime();
+          NSMutableArray<NSArray<NSNumber*>*>* frames = [NSMutableArray array];
+          me->_testFrame = ^(CFTimeInterval at) {
+            CALayer* l = column.layer;
+            [frames addObject:@[ @((at - start) * 1000), @(NSMinX(l.frame)), @(l.transform.m11) ]];
+          };
+          mouse(NSEventTypeLeftMouseUp, dx);
+          const double up = (CACurrentMediaTime() - start) * 1000;
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            me->_testFrame = nil;
+            const double end = NSMinX(column.layer.frame);
+            int late = 0;
+            double worst = 0, worstAt = 0, last = up, there = 0, away = 0, jump = 0;
+            NSMutableString* path = [NSMutableString string];
+            for (NSUInteger i = 0; i < frames.count; ++i) {
+              const double t = frames[i][0].doubleValue, off = frames[i][1].doubleValue - end, s = frames[i][2].doubleValue;
+              if (i && t < 900 && t - last > worst) worst = t - last, worstAt = t;
+              if (i && t < 900 && t - last > 14) ++late;
+              last = t;
+              if (std::abs(off) > 3 || std::abs(s - 1) > 0.004) there = t;
+              if (i) {
+                const double d = std::abs(off) - std::abs(frames[i - 1][1].doubleValue - end);
+                if (d > 0) away += d;
+                if (t > 250) jump = std::max(jump, std::abs(frames[i][1].doubleValue - frames[i - 1][1].doubleValue));
+              }
+              if (i % 6 == 0 && t < 800) [path appendFormat:@" %.0fms:%.0f/%.2f", t, off, s];
+            }
+            fprintf(stderr, "tsubasa: act carried: letting go took %.1f ms; there after %.0f ms; %.0f pt the wrong way; late jump %.0f pt; first frame %.0f ms; longest frame %.1f ms (at %.0f; %d late);%s\n", up, there, away, jump,
+                    frames.count ? frames[0][0].doubleValue : -1, worst, worstAt, late, path.UTF8String);
+          });
+        });
+      } else if ([what hasPrefix:@"drag="]) {
+        // "x y x y": the mouse, from there to there, in the window's points from its top left.
+        NSArray<NSString*>* n = [[what substringFromIndex:5] componentsSeparatedByString:@" "];
+        if (n.count == 4) {
+          auto at = ^(double x, double y) { return [me->_root convertPoint:NSMakePoint(x, y) toView:nil]; };
+          const double x0 = n[0].doubleValue, y0 = n[1].doubleValue, x1 = n[2].doubleValue, y1 = n[3].doubleValue;
+          auto send = ^(NSEventType t, NSPoint p) {
+            [NSApp sendEvent:[NSEvent mouseEventWithType:t location:p modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                            windowNumber:me->_window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]];
+          };
+          send(NSEventTypeLeftMouseDown, at(x0, y0));
+          for (int i = 1; i <= 8; ++i) send(NSEventTypeLeftMouseDragged, at(x0 + (x1 - x0) * i / 8, y0 + (y1 - y0) * i / 8));
+          send(NSEventTypeLeftMouseUp, at(x1, y1));
+        }
+      } else if ([what hasPrefix:@"js="]) {
+        // An expression (no commas), and what it gives.
+        [me.delegate tsubasaRunScript:[what substringFromIndex:3] inTab:tab done:^(id v) { NSLog(@"tsubasa: js %@", v); }];
+      } else if ([what hasPrefix:@"isolate="]) {
+        TsubasaSpaceInfo spaces[64];
+        const uint32_t n = tsubasa_core_spaces(me->_core, spaces, 64);
+        for (uint32_t i = 0; i < n; ++i) {
+          if (spaces[i].current) tsubasa_core_space_isolate(me->_core, i, [what hasSuffix:@"1"]);
+        }
+        [me wake];
+      } else if ([what hasPrefix:@"wheel="]) {
+        // A mouse wheel with ⌥ held: the strip's, wherever the pointer is.
+        CGEventRef e = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitPixel, 1, [what substringFromIndex:6].intValue);
+        CGEventSetFlags(e, kCGEventFlagMaskAlternate);
+        [me routeScroll:[NSEvent eventWithCGEvent:e]];
+        CFRelease(e);
+      } else if ([what isEqualToString:@"board"]) {
+        said = @(tsubasa_core_show_board(me->_core)).stringValue;
+        [me wake];
+      } else if ([what hasPrefix:@"cuttings"]) {
+        said = TsubasaCuttingsTest([what hasPrefix:@"cuttings="] ? [what substringFromIndex:9] : @"");
+      } else if ([what isEqualToString:@"rewound"]) {
+        said = TsubasaRewindTest();
+      } else if ([what isEqualToString:@"news"]) {
+        TsubasaMemoryNext(tab);
+      } else if ([what isEqualToString:@"card"]) {
+        TsubasaShowSiteCard(me, tab, [me->_strip gripOf:tab]);
+      } else if ([what hasPrefix:@"cardpress="]) {
+        said = TsubasaSiteCardTest([what substringFromIndex:10]);
+      } else if ([what hasPrefix:@"type="] || [what hasPrefix:@"code="]) {
+        // Characters, or a key by its code, sent to the window.
+        const BOOL code = [what hasPrefix:@"code="];
+        NSString* t = [what substringFromIndex:5];
+        for (NSUInteger i = 0; i < (code ? 1 : t.length); ++i) {
+          NSString* ch = code ? @"" : [t substringWithRange:NSMakeRange(i, 1)];
+          [NSApp sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+                                                 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:me->_window.windowNumber context:nil
+                                                characters:ch charactersIgnoringModifiers:ch isARepeat:NO keyCode:code ? (unsigned short)t.intValue : 0]];
+        }
+      } else if ([what isEqualToString:@"title"]) {
+        said = me->_window.title;
+      } else if ([what isEqualToString:@"peek"]) {
+        [me peekTab:tab];
+      } else if ([what isEqualToString:@"sideclose"]) {
+        for (NSNumber* t in [me->_sides copy]) [me closeSideOfTab:t.unsignedLongLongValue];
+      } else if ([what isEqualToString:@"next"]) {
+        // The next page takes the focus.
+        NSArray<NSString*>* order = [[me tsubasaTestOrder] componentsSeparatedByString:@" "];
+        const NSUInteger i = [order indexOfObject:[NSString stringWithFormat:@"%llu", tab]];
+        if (i != NSNotFound) tsubasa_core_focus(me->_core, order[(i + 1) % order.count].longLongValue);
+        [me wake];
+      } else if ([what isEqualToString:@"panel"]) {
+        said = me->_panel.shown ? @"open" : @"closed";
+      } else if ([what isEqualToString:@"close"]) {
+        [me->_window performClose:nil];
+      } else if ([what hasPrefix:@"snap="]) {
+        said = @([me snapshotTo:[what substringFromIndex:5]]).stringValue;
+      }
+      fprintf(stderr, "tsubasa: act %s%s: %s (tab %llu, %lu windows)\n", me->_private ? "private " : "", what.UTF8String, said.UTF8String,
+              (unsigned long long)tab, (unsigned long)[NSApp.windows filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"visible == YES"]].count);
+    });
+  }
+}
+
+// Something a private window leaves to the main one.
+- (void)privateBeep {
+  NSBeep();
+  if (_focused) [_strip toastIn:_focused text:@"Not in a private window" symbol:@"hand.raised.fill"];
+  [self wake];
+}
+
 - (void)openStore:(NSString*)path {
   if (tsubasa_core_open_store(_core, path.fileSystemRepresentation)) {
     _needsLists = YES;
@@ -1896,6 +2400,25 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   TsubasaStartShield([path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Shield"]);
   // Once per launch, with the real browser (not tests or benches, which have no store).
   TsubasaStartUpdates();
+  TsubasaStartCrashReports();
+  TsubasaStartMemory(path.stringByDeletingLastPathComponent, self, self.delegate);
+  TsubasaStartCuttings(path.stringByDeletingLastPathComponent, self, self.delegate, _root, _strip.wallpaperView);
+  {
+    // Unseen pages go to sleep: a look every 5 minutes. TSUBASA_TEST_AUTOSLEEP=<s> looks every 2 s,
+    // for pages out of sight that long, and says how many.
+    static NSTimer* timer;
+    [timer invalidate];
+    __weak TsubasaWindowController* weak = self;
+    const char* test = getenv("TSUBASA_TEST_AUTOSLEEP");
+    const double hours = test ? atof(test) / 3600 : -1;
+    timer = [NSTimer scheduledTimerWithTimeInterval:test ? 2 : 300
+                                            repeats:YES
+                                              block:^(NSTimer*) {
+                                                const NSUInteger n = [weak sleepUnseenPagesAfter:hours];
+                                                if (hours >= 0 && n) fprintf(stderr, "tsubasa: autosleep %lu\n", (unsigned long)n);
+                                              }];
+    timer.tolerance = test ? 0 : 60;
+  }
   TsubasaApplyAppIcon();
   // Agents: the socket goes in the browser's user data folder (the store is in its profile, one in).
   {
@@ -2000,6 +2523,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
       fprintf(stderr, "tsubasa-window: snapshot %s: %d\n", shot.UTF8String, [weak snapshotTo:shot]);
     });
   }
+  [self runTestActs:getenv("TSUBASA_TEST_ACTS")];
   // Debugging: TSUBASA_TEST_TRANSLATE=1 translates the first page 6 s in and logs its text 5 s later.
   if (getenv("TSUBASA_TEST_TRANSLATE")) {
     __weak TsubasaWindowController* weak = self;
@@ -2022,6 +2546,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
 
 - (void)saveNow {
   if (_core && !_storeFrozen) tsubasa_core_save(_core);
+  TsubasaCuttingsSave();
 }
 
 - (void)freezeStore:(BOOL)frozen {
@@ -2113,9 +2638,11 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   [_fitGaveUp removeObjectForKey:@(tab)];
   TsubasaLoginAssistTabClosed(_logins, tab);
   [_devtools removeObjectForKey:@(tab)];
+  [_sides removeObjectForKey:@(tab)];
   [_developer removeObjectForKey:@(tab)];
   [_strip removeTab:tab];
   [_favicons removeObjectForKey:@(tab)];
+  [_favOf removeObjectForKey:@(tab)];
   [_snapshots removeObjectForKey:@(tab)];
   [_sleepPictures removeObjectForKey:@(tab)];
   [_asleep removeObject:@(tab)];
@@ -2213,7 +2740,15 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
 - (void)setFavicon:(NSImage*)image forTab:(TsubasaTab)tab {
   if (image) {
     _favicons[@(tab)] = image;
-    [self keepFavicon:image site:TsubasaFavSite([self addressOfTab:tab])];
+    // Going from one site to another, the first one's icon is still there when the address has
+    // changed: the same picture on another site isn't that site's.
+    NSString* site = TsubasaFavSite([self addressOfTab:tab]);
+    NSData* bytes = image.TIFFRepresentation;
+    NSArray* was = _favOf[@(tab)];
+    if (site && bytes && !(was && ![was[0] isEqual:site] && [was[1] isEqual:bytes])) {
+      _favOf[@(tab)] = @[ site, bytes ];
+      [self keepFavicon:image site:site];
+    }
   } else {
     [_favicons removeObjectForKey:@(tab)];
   }
@@ -2226,6 +2761,9 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   if (!_favDir || !site || [_favSaved containsObject:site]) return;
   [_favSaved addObject:site];
   _favKept[site] = image;
+  for (NSString* url in _siteIcons.allKeys) {
+    if ([TsubasaFavSite(url) isEqual:site]) [_siteIcons removeObjectForKey:url];
+  }
   NSString* path = [_favDir stringByAppendingPathComponent:[site stringByAppendingString:@".png"]];
   NSString* dir = _favDir;
   NSImage* source = image;
@@ -2477,6 +3015,55 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
   }
 }
 
+// --- What was closed can come back ---
+// The page that comes in front says so in its grip: the first few times, until ⇧⌘T has been used;
+// after that only for what's more to lose, several pages at once or a pinned one. A click on it
+// brings them back too.
+
+- (int)reopenCount:(NSString*)key add:(int)add {
+  // A test's runs don't count for the person (the same preferences).
+  static NSMutableDictionary<NSString*, NSNumber*>* tests = getenv("TSUBASA_TEST_OFFSCREEN") ? [NSMutableDictionary dictionary] : nil;
+  NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
+  const int n = (tests ? tests[key].intValue : static_cast<int>([d integerForKey:key])) + add;
+  if (add && tests) tests[key] = @(n);
+  if (add && !tests) [d setInteger:n forKey:key];
+  return n;
+}
+
+- (void)reopenUsed {
+  [self reopenCount:@"TsubasaReopenUsed" add:1];
+}
+
+- (void)sayClosed:(uint32_t)n pinned:(BOOL)pinned {
+  const BOOL learnt = [self reopenCount:@"TsubasaReopenUsed" add:0] >= 2 || [self reopenCount:@"TsubasaReopenSaid" add:0] >= 5;
+  if (learnt && n < 2 && !pinned) return;
+  NSString* text = n > 1 ? [NSString stringWithFormat:@"%u pages closed · ⇧⌘T brings them back", n]
+                   : pinned ? @"Pinned page closed · ⇧⌘T brings it back" : @"Closed · ⇧⌘T brings it back";
+  __weak TsubasaWindowController* weak = self;
+  // Once the page in front has begun to move in.
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    TsubasaWindowController* me = weak;
+    if (!me || !me->_focused) return;
+    if (![me->_strip toastIn:me->_focused text:text symbol:@"arrow.uturn.backward" seconds:3 action:^{ [weak reopenClosed]; }]) return;
+    // Several closed in a row are one time.
+    const CFTimeInterval now = CACurrentMediaTime();
+    if (now - me->_saidClosed > 10) [me reopenCount:@"TsubasaReopenSaid" add:1];
+    me->_saidClosed = now;
+  });
+}
+
+- (void)reopenClosed {
+  if (!_core) return;
+  tsubasa_core_undo_close(_core);
+  [self wake];
+}
+
+- (void)showNewPage {
+  if (!_core) return;
+  tsubasa_core_panel_open(_core, 0);
+  [self wake];
+}
+
 - (void)showHistory {
   if (!_core) return;
   tsubasa_core_panel_open(_core, 0);
@@ -2566,8 +3153,9 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
     _benchTimes.push_back(link.timestamp);
     _benchWork.push_back(CACurrentMediaTime() - w0);
     _benchRefresh.push_back(link.targetTimestamp - link.timestamp);
+    _benchCpu.push_back(static_cast<double>(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1e9);
   }
-  if (!(flags & (kTickMoved | kTickChanged)) && !_benchRecording) {
+  if (!(flags & (kTickMoved | kTickChanged)) && !_benchRecording && !_strip.springing) {
     link.paused = YES;
     _lastTick = 0;
   }
@@ -2592,6 +3180,8 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
     _tCmd += b - a;
     _tPlace += CACurrentMediaTime() - c;
   }
+  uint32_t pinned = 0;
+  if (const uint32_t n = tsubasa_core_closed_note(_core, &pinned)) [self sayClosed:n pinned:pinned != 0];
   [self setPanelOpen:(flags & kTickPanel) != 0];
   [self scheduleSave];
   return flags;
@@ -2601,6 +3191,7 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
   TsubasaCommand c;
   while (tsubasa_core_command(_core, &c)) {
     id<TsubasaWindowDelegate> d = self.delegate;
+    if (c.kind != kTsubasaCmdActivate) [self switchNow];  // in the order they were asked for
     switch (c.kind) {
       case kTsubasaCmdActivate: {
         // Focus moved to the page: it wakes now, or (Settings › Asleep pages wake: When clicked)
@@ -2609,10 +3200,24 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
         tsubasa_core_settings(_core, &st);
         const BOOL wake = st.wake_on_focus || c.id == _wakeClick;
         if (c.id == _wakeClick) _wakeClick = 0;
-        [self activate:c.id wake:wake];
+        // Once this frame is out: with many tabs Chrome takes a frame's time to switch, and the
+        // strip has already begun to move. Passing over several pages at once switches once.
+        _switchTo = c.id;
+        _switchWake = wake;
+        if (!_switchQueued) {
+          _switchQueued = YES;
+          __weak TsubasaWindowController* weak = self;
+          dispatch_async(dispatch_get_main_queue(), ^{ [weak switchNow]; });
+        }
         break;
       }
-      case kTsubasaCmdClose: [d tsubasaCloseTab:c.id]; break;
+      case kTsubasaCmdClose:
+        if ([d respondsToSelector:@selector(tsubasaCloseTabForUndo:)]) {
+          [d tsubasaCloseTabForUndo:c.id];
+        } else {
+          [d tsubasaCloseTab:c.id];
+        }
+        break;
       case kTsubasaCmdBack: [d tsubasaNavigateTab:c.id action:0]; break;
       case kTsubasaCmdForward: [d tsubasaNavigateTab:c.id action:1]; break;
       case kTsubasaCmdReload: [d tsubasaNavigateTab:c.id action:2]; break;
@@ -2639,6 +3244,26 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
       case kTsubasaCmdReopen:
         if ([d respondsToSelector:@selector(tsubasaReopenTab:partition:)]) [d tsubasaReopenTab:c.id partition:c.partition];
         break;
+      case kTsubasaCmdUndoClose: {
+        NSString* url = @(c.text ?: "");
+        BOOL back = NO;
+        if ([d respondsToSelector:@selector(tsubasaUndoCloseURL:partition:front:)]) {
+          back = [d tsubasaUndoCloseURL:url partition:c.partition front:c.id != 0];
+        } else if (url.length && [d respondsToSelector:@selector(tsubasaRestoreURL:partition:)]) {
+          [d tsubasaRestoreURL:url partition:c.partition];
+          back = YES;
+        } else if (url.length && [d respondsToSelector:@selector(tsubasaRestoreURL:)]) {
+          [d tsubasaRestoreURL:url];
+          back = YES;
+        }
+        tsubasa_core_undo_done(_core);
+        if (!back) {
+          if (_focused) [_strip toastIn:_focused text:@"Nothing to bring back" symbol:@"arrow.uturn.backward"];
+        } else if (c.id) {
+          [self reopenUsed];
+        }
+        break;
+      }
       case kTsubasaCmdSleep: [self sleepTab:c.id]; break;
       case kTsubasaCmdShow: [self show:static_cast<int>(c.id)]; break;
       case kTsubasaCmdSuggest:
@@ -2657,9 +3282,27 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
       case kTsubasaCmdDeleteHistory:
         if ([d respondsToSelector:@selector(tsubasaDeleteHistoryURL:)]) [d tsubasaDeleteHistoryURL:@(c.text ?: "")];
         break;
+      case kTsubasaCmdBookmarks: [self listBookmarks:@(c.text ?: "")]; break;
+      case kTsubasaCmdRemoveBookmark:
+        if ([d respondsToSelector:@selector(tsubasaRemoveBookmarkURL:)]) [d tsubasaRemoveBookmarkURL:@(c.text ?: "")];
+        break;
       default: break;
     }
   }
+}
+
+// The Bookmarks scope: the browser has them in memory, so they're there at once.
+- (void)listBookmarks:(NSString*)query {
+  id<TsubasaWindowDelegate> d = self.delegate;
+  NSArray<NSDictionary<NSString*, NSString*>*>* items =
+      [d respondsToSelector:@selector(tsubasaBookmarksMatching:)] ? [d tsubasaBookmarksMatching:query] : @[];
+  std::vector<TsubasaSuggestion> list;
+  list.reserve(items.count);
+  for (NSDictionary<NSString*, NSString*>* b in items) {
+    list.push_back({[b[@"title"] ?: @"" UTF8String], [b[@"url"] ?: @"" UTF8String], 0u, 0u, 0, [b[@"folder"] ?: @"" UTF8String]});
+  }
+  tsubasa_core_panel_bookmarks(_core, query.UTF8String, list.data(), static_cast<uint32_t>(list.size()));
+  [self wake];
 }
 
 // kTsubasaCmdShow: what the view layer shows.
@@ -2682,6 +3325,27 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
       return;
     }
     case 14: TsubasaOpenPasswordsApp(); return;
+    case 23: _focused ? [self toggleBookmarkForTab:_focused] : NSBeep(); return;
+    case 24: _focused ? [self toggleReaderForTab:_focused] : NSBeep(); return;
+    case 25: _focused ? [self printTab:_focused] : NSBeep(); return;
+    case 27: [self rewind]; return;
+    case 29: {
+      NSString* url = _focused ? [self addressOfTab:_focused] : nil;
+      if (_private) return [self privateBeep];
+      TsubasaCanCut(self, url) ? TsubasaCutOut(_focused, nil) : NSBeep();
+      return;
+    }
+    case 30: {
+      // No board here yet: how one comes about.
+      if (_focused && TsubasaCuttingsOn() && !_private) [self boostToast:@"No cuttings here yet: ⌥⌘X cuts one out" symbol:@"scissors" tab:_focused]; else NSBeep();
+      return;
+    }
+    case 28: _focused ? TsubasaMemoryNext(_focused) : NSBeep(); return;
+    case 26: {
+      id<TsubasaWindowDelegate> d = self.delegate;
+      if ([d respondsToSelector:@selector(tsubasaNewPrivateWindow)]) [d tsubasaNewPrivateWindow];
+      return;
+    }
     case 19:
     case 20:
       [self openAgentChat:what == 20];
@@ -2696,6 +3360,10 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
       }
       return;
     case 21: {
+      if (_private) {
+        [self privateBeep];
+        return;
+      }
       __weak TsubasaWindowController* weak = self;
       dispatch_async(dispatch_get_main_queue(), ^{
         TsubasaWindowController* me = weak;
@@ -2843,6 +3511,7 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
   [_strip rebuild:lists];
   const CFTimeInterval t1 = CACurrentMediaTime();
   [_bar rebuild:lists];
+  TsubasaCuttingsRebuild(self);
   const CFTimeInterval t2 = CACurrentMediaTime();
   if (_panel.shown) [_panel reload:lists.look];
   [_settings reload];
@@ -2863,7 +3532,7 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
 - (void)place {
   if (_pages.size() < 64) _pages.resize(64);
   uint32_t n;
-  while ((n = tsubasa_core_pages(_core, 0, _pages.data(), static_cast<uint32_t>(_pages.size()))) == _pages.size()) {
+  while ((n = tsubasa_core_pages(_core, 2, _pages.data(), static_cast<uint32_t>(_pages.size()))) == _pages.size()) {
     _pages.resize(_pages.size() * 2);
   }
   if (_folds.size() < 64) _folds.resize(64);
@@ -2874,7 +3543,9 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
   [CATransaction setDisableActions:YES];
   [_strip place:_pages.data() count:n folds:_folds.data() foldCount:nf ring:hasRing ? &ring : nullptr look:_look];
   [_overlays placeFloats:_pages.data() count:n look:_look];
+  TsubasaCuttingsPlace(self, _strip.overviewShown);
   [CATransaction commit];
+  if (_testFrame) _testFrame(CACurrentMediaTime());
 }
 
 // A web link in a clipboard string (one line, http or https, a host), else nil.
@@ -3357,7 +4028,14 @@ static NSString* TsubasaClipboardText(void) {
   for (size_t i = 1; i < n; ++i) {
     const double gap = _benchTimes[i] - _benchTimes[i - 1];
     worstGap = std::max(worstGap, gap);
-    if (gap > period * 1.5) missed += static_cast<size_t>(std::lround(gap / period)) - 1;
+    if (gap > period * 1.5) {
+      missed += static_cast<size_t>(std::lround(gap / period)) - 1;
+      // Which: when after the last step (one each half second), and how long the frame before worked.
+      if (getenv("TSUBASA_BENCH_GAPS")) {
+        fprintf(stderr, "tsubasa-gap: %.0f ms long, %.0f ms after a step, frame before it worked %.1f ms, main thread ran %.1f ms\n", gap * 1000,
+                std::fmod(_benchTimes[i - 1] - _benchTimes[0], 0.5) * 1000, _benchWork[i - 1] * 1000, (_benchCpu[i] - _benchCpu[i - 1]) * 1000);
+      }
+    }
   }
   std::vector<double> work = _benchWork;
   std::sort(work.begin(), work.end());
@@ -3387,6 +4065,7 @@ static NSString* TsubasaClipboardText(void) {
   _benchTimes.clear();
   _benchWork.clear();
   _benchRefresh.clear();
+  _benchCpu.clear();
 }
 
 - (void)pageOverscrolled:(CGFloat)dx {
@@ -3552,10 +4231,14 @@ static NSString* TsubasaClipboardText(void) {
 }
 
 - (BOOL)snapshotTo:(NSString*)path {
+  return [self snapshot:_window to:path];
+}
+
+- (BOOL)snapshot:(NSWindow*)window to:(NSString*)path {
   auto create = reinterpret_cast<CreateWindowImageFn>(dlsym(RTLD_DEFAULT, "CGWindowListCreateImage"));
   if (!create) return NO;
   // kCGWindowListOptionIncludingWindow; bounds ignore framing, best resolution.
-  CGImageRef image = create(CGRectNull, 1 << 3, static_cast<uint32_t>(_window.windowNumber), 1 | (1 << 3));
+  CGImageRef image = create(CGRectNull, 1 << 3, static_cast<uint32_t>(window.windowNumber), 1 | (1 << 3));
   if (!image) return NO;
   NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
   CGImageRelease(image);
@@ -3582,6 +4265,7 @@ static NSString* TsubasaClipboardText(void) {
             r ? NSStringFromClass(r.class).UTF8String : "(none)", _panel.shown, _files.shown, _overlays.peekShown,
             _strip.overviewShown, _overlays.switcherShown);
   }
+  if (const int rewind = TsubasaRewindKey(event)) return rewind == 1;
   // The file picker has the keyboard: its field gets keys; Tsubasa's and Chrome's shortcuts
   // wait (but the field's editing keys work).
   if (_files.shown) {
@@ -3641,6 +4325,10 @@ static NSString* TsubasaClipboardText(void) {
   }
   // Esc lets go of pages picked in the tab bar.
   if (!panel && key == kKeyEscape && [_bar clearPicked]) return YES;
+  if (key == kKeyEscape && _strip.movingTab) {
+    [self endMovingTab:NO];
+    return YES;
+  }
   if (!panel && key == kKeyEscape && _strip.overviewShown) {
     [_strip setOverview:NO look:_look];
     return YES;
@@ -3704,6 +4392,19 @@ static NSString* TsubasaClipboardText(void) {
   if (!_core) return NO;
   const BOOL momentum = event.momentumPhase != NSEventPhaseNone;
   const NSEventPhase phase = event.phase;
+  // ⌥⌘ and a scroll goes back in time; once there, any scroll does (its results scroll themselves).
+  if (!TsubasaRewindShown() && !_private && !_panel.shown && !_files.shown && !momentum && (event.scrollingDeltaX || event.scrollingDeltaY) &&
+      (event.modifierFlags & (NSEventModifierFlagOption | NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagShift)) ==
+          (NSEventModifierFlagOption | NSEventModifierFlagCommand)) {
+    TsubasaRewindToggle(self, _root);
+    _scrollGestureOver = YES;
+    return YES;
+  }
+  if (TsubasaRewindShown()) {
+    if ([self hitAt:event.locationInWindow].enclosingScrollView) return NO;
+    TsubasaRewindScroll(event);
+    return YES;
+  }
   const BOOL phaseless = !momentum && phase == NSEventPhaseNone;
   const BOOL starts =
       !momentum && ((phase & NSEventPhaseMayBegin) || ((phase & NSEventPhaseBegan) && _scrollGestureOver));
@@ -3731,6 +4432,15 @@ static NSString* TsubasaClipboardText(void) {
   const CGFloat d = std::fabs(dx) >= std::fabs(dy) ? dx : dy;
   tsubasa_core_wheel(_core, static_cast<float>(-d));
   [self wake];
+  // Let go between the board and the first page: on to the nearer.
+  const NSUInteger epoch = ++_wheelEpoch;
+  __weak TsubasaWindowController* weak = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 140 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    TsubasaWindowController* me = weak;
+    if (!me || me->_wheelEpoch != epoch || !(phaseless || me->_scrollGestureOver)) return;
+    tsubasa_core_settle(me->_core);
+    [me wake];
+  });
   return YES;
 }
 

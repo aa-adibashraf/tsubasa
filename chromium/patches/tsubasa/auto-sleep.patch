@@ -1,0 +1,70 @@
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -93,7 +93,10 @@
+ #include "components/permissions/request_type.h"
+ #include "chrome/browser/tsubasa/media_watcher.h"
+ #include "chrome/browser/tsubasa/navigate_hook.h"
++#include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
+ #include "chrome/browser/resource_coordinator/tab_lifecycle_unit_external.h"
++#include "components/performance_manager/public/graph/page_node.h"
++#include "components/performance_manager/public/performance_manager.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
+ #include "components/sessions/content/session_tab_helper.h"
+@@ -209,6 +212,7 @@ API_AVAILABLE(macos(14.0))
+ @property(copy) void (^permission)(TsubasaTab tab, NSString* key, int setting);
+ @property(copy) void (^restore)(NSString* url);
+ @property(copy) void (^sleepTab)(TsubasaTab tab);
++@property(copy) BOOL (^maySleep)(TsubasaTab tab, NSTimeInterval hidden);
+ @property(copy) void (^snapshot)(TsubasaTab tab, NSSize size, void (^done)(NSImage*));
+ @property(copy) void (^download)(uint32_t download, uint32_t action);
+ @property(copy) void (^renameDownload)(uint32_t download, NSString* name);
+@@ -392,6 +396,13 @@ API_AVAILABLE(macos(14.0))
+ - (void)tsubasaSleepTab:(TsubasaTab)tab {
+   if (self.sleepTab) self.sleepTab(tab);
+ }
++- (NSArray<NSNumber*>*)tsubasaTabsToSleep:(NSArray<NSNumber*>*)tabs hiddenFor:(NSTimeInterval)seconds {
++  NSMutableArray<NSNumber*>* out = [NSMutableArray array];
++  for (NSNumber* tab in tabs) {
++    if (self.maySleep && self.maySleep(tab.unsignedLongLongValue, seconds)) [out addObject:tab];
++  }
++  return out;
++}
+ - (void)tsubasaSnapshotTab:(TsubasaTab)tab size:(NSSize)size done:(void (^)(NSImage*))done {
+   if (self.snapshot) {
+     self.snapshot(tab, size, done);
+@@ -3277,6 +3288,18 @@ void PageHost::StartBrowserStrip() {
+                            base::Time::Max(), base::DoNothing());
+       }
+     };
++    delegate.maySleep = ^BOOL(TsubasaTab tab, NSTimeInterval hidden) {
++      namespace pm = performance_manager;
++      content::WebContents* contents = strip->ContentsFor(tab);
++      if (!contents || contents->GetVisibility() == content::Visibility::VISIBLE || !pm::PerformanceManager::IsAvailable()) {
++        return NO;
++      }
++      base::WeakPtr<pm::PageNode> node = pm::PerformanceManager::GetPrimaryPageNodeForWebContents(contents);
++      auto* policy = pm::policies::DiscardEligibilityPolicy::GetFromGraph(pm::PerformanceManager::GetGraph());
++      return node && policy &&
++             policy->CanDiscardWithCustomRecentVisibilityWindow(node.get(), ::mojom::LifecycleUnitDiscardReason::PROACTIVE,
++                                                                base::Seconds(hidden)) == pm::policies::CanDiscardResult::kEligible;
++    };
+     delegate.sleepTab = ^(TsubasaTab tab) {
+       // Not now: at launch Tsubasa puts restored pages to sleep from PostProfileInit, and a
+       // discard then initialises the session navigation driver before Chrome sets its own
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -94,6 +94,9 @@ typedef uint64_t TsubasaTab;
+ - (void)tsubasaRestoreURL:(NSString*)url;
+ // Free a tab's memory (discard it; it reloads when activated).
+ - (void)tsubasaSleepTab:(TsubasaTab)tab;
++// Which of `tabs` can go to sleep unasked: out of sight for `seconds`, and nothing would be lost by
++// Chrome's own rules (no half-filled form, call, recent sound, capture, notifications, …).
++- (NSArray<NSNumber*>*)tsubasaTabsToSleep:(NSArray<NSNumber*>*)tabs hiddenFor:(NSTimeInterval)seconds;
+ // A picture of the tab's page, about `size` points, for the switcher,
+ // Overview and hover previews. Call `done` on the main thread (nil if none).
+ - (void)tsubasaSnapshotTab:(TsubasaTab)tab size:(NSSize)size done:(void (^)(NSImage* _Nullable image))done;

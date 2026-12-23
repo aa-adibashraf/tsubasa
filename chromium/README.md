@@ -23,6 +23,12 @@ any script at another tree, such as a new Chromium version prepared beside the c
 | `pip`, `pip-place`, `asleep-hold`, `no-hover-cards`, `no-download-bubble` | Picture in picture (its window keeps to a corner clear of the tab bar, snaps to the nearest one when let go, and tucks at the screen's edge), asleep pages, and Chrome UI that Tsubasa replaces kept hidden. |
 | `boosts`, `panel-history`, `duplicate-page` | Boosts (your own changes to sites), history for the ⌘T panel, and Duplicate Page (a copy beside the page, with its history). |
 | `passkeys`, `apple-signin` | Passkeys from iCloud Keychain with Touch ID (the page's window found in Tsubasa's own windows), and Sign in with Apple with macOS's own sheet (`apple_signin`: Apple's sign-in runs in a WebKit view, which hands it to macOS; Apple's answer goes back to the page). Both need Apple's web browser passkey entitlement (below). |
+| `printing`, `bookmarks`, `private-windows` | macOS's own print panel; Chrome's bookmarks behind ⌘D and ⌘T › Bookmarks; and private windows: Tsubasa's window over an off-the-record profile, with nothing kept. |
+| `one-window`, `side-panels`, `no-tips` | Only Tsubasa's windows: whatever would open a Chrome window (an extension's `windows.create`, a menu, a tab "moved to a new window") uses Tsubasa's, and Chrome-only menu items are gone. An extension's side panel is a drawer beside its page. No Chrome tips, tutorials or first-run page. |
+| `cuttings` | Loads a page out of sight, with a space's logins, finds one piece of it, pictures that and lets the page go: for the pieces on a space's board. |
+| `hidden-chrome` | Chrome's own tab strip, covered by Tsubasa's window, isn't laid out or painted, and the window's title waits until page switching settles: with many pages, both were done on every switch. |
+| `extension-signin` | Extensions' sign-ins (`identity.launchWebAuthFlow`) with the real redirect address, which ungoogled's domain substitution rewrites. |
+| `test-offscreen` | With `TSUBASA_TEST_OFFSCREEN` set, no window can leave the bench display (below). |
 
 ## Outside the patches
 
@@ -95,6 +101,9 @@ are best run in a terminal window of their own.
   Apple notarize it, and makes `$TSUBASA_WORK/chromium/releases/<tag>/`: `Tsubasa.dmg` for
   downloads, plus Sparkle's zip and `appcast.xml`, signed with the EdDSA key "tsubasa" in the
   login keychain. `release.sh publish <tag>` uploads them as a GitHub release, marked latest.
+- **Small updates.** `prepare` also makes a `.delta` from each of the last three releases
+  (`TSUBASA_DELTAS`), about a tenth of the zip's size, from the zips kept in `releases/`. A copy
+  that's further behind, or doesn't match, downloads the zip. This adds a few minutes to a release.
 - **The changelog.** Add the release's notes to the website's `changelog.html` (the
   tsubasa-site repo) and deploy it: after updating, Tsubasa's bar shows **What's New** for a
   week, and it opens that page.
@@ -116,8 +125,49 @@ are best run in a terminal window of their own.
   the restart while no other Tsubasa runs: Sparkle relaunches the copy without its arguments, so it
   opens with the usual profile and hands off to a running Tsubasa (a stray window there). Afterwards,
   `chromium/lsclean.sh`.
+- **Crashes.** After a crash the bar shows **Crash Report** (`tsubasa/host/tsubasa_crashes.mm`): a
+  short text made from macOS's own report, with no pages, addresses or names in it. It's sent only if
+  the person opens it as a GitHub issue and submits it there. Its offsets are into the framework
+  whose UUID it ends with (`atos -o "Tsubasa Framework" -arch arm64 -offset 0x…`).
 - **Chromium point releases.** `point-release.sh` prepares a new ungoogled-chromium tag, builds and
   packages it, and never installs or publishes it. `launchd/` holds a template for running it
   daily. The procedure is in `tsubasa/docs/chromium-updates.md`.
 - **The old local feed.** `publish-update.sh` and `updates-server.sh` (127.0.0.1:8790) served
   copies made before releases moved to GitHub.
+
+## Memory
+
+Off until the person turns it on (Settings › Memory). `tsubasa/host/tsubasa_memory.mm` decides what's
+kept and when, `tsubasa/host/memory/memory.js` is its side in the page, `tsubasa/host/tsubasa_rewind.mm`
+is Rewind, and the store is the core's `memory.rs`: a file in the profile, everything in it that says
+something about the person encrypted with a key in the keychain. `node tsubasa/host/memory/test.mjs`
+checks the page's side. For a run of the browser, `TSUBASA_MEMORY=1 TSUBASA_MEMORY_KEY=<any text>` turns
+it on without touching the person's setting or keychain.
+
+## Cuttings
+
+Pieces cut out of pages, on a board before the space's first page. A space has a board only once it has
+a cutting, and Settings › Layout › Cuttings turns the whole of it off. `tsubasa/host/tsubasa_cuttings.mm`
+is the board and what's kept (`Tsubasa Cuttings/` in the profile), `tsubasa/host/cuttings/cuttings.js`
+picks a piece and finds it again, and `chrome/browser/tsubasa/cuttings.mm` (`cuttings.patch`) pictures
+it. Pages are loaded for it only while the board is looked at, two at a time. `node
+tsubasa/host/cuttings/test.mjs` checks the page's side; `node tsubasa/host/cuttings/browser-test.mjs APP LIB`
+checks it in a browser (off-screen, with the bench display up).
+
+Agents put pieces there too: `tsubasa cut <ref | selector | words>` from a page they may use, kept only if
+it's found again on a fresh load; `cuttings` lists theirs and `uncut` takes one off (never the person's).
+`node tsubasa/host/cuttings/agent-test.mjs APP LIB CLI` checks it.
+
+## Reopening closed pages
+
+⇧⌘T (or the menu bar's Reopen Closed Tab) brings back what the person closed last, where it was: its place,
+width, name, folder and pin come from the core (`Gone` in `state.rs`, for this run), its history from
+Chromium's list of closed tabs (`undo-close.patch`), its logins from its space. Pages closed together come
+back together, and one still closing just opens again. Agents' pages aren't in either list. The page that
+comes in front says so in its grip the first few times. `node tsubasa/host/reopen-test.mjs APP LIB` checks it.
+
+## Checks off-screen
+
+`tsubasa/scripts/checks.sh OUT_DIR sidetest griptest axtest …` runs the test host's checks five at a
+time on an invisible display and fails if one fails or if any of their windows showed on a real one.
+Run a browser under test with `TSUBASA_TEST_OFFSCREEN=1`, for the same guard.

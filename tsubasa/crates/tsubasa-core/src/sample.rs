@@ -29,6 +29,7 @@ fn page(id: u64, p: P, now: f64) -> Page {
         float: Float::None,
         partition: Some(0),
         devtools: 0.0,
+        side: 0.0,
         unread: 0,
         unread_seen: 0,
         pin_url: String::new(),
@@ -69,6 +70,7 @@ pub fn spaces(now: f64) -> Vec<Space> {
         pages: vec![],
         focus: None,
         isolated: false,
+        board: false,
     };
     let mut pr = page(next(), P("Pages as a Chrome browser’s tabs · Pull request #42", "github.com/tsubasa/tsubasa/pull/42", fav("G", 0x24292f), Width::Half, 142, 1.0), now);
     pr.pinned = true;
@@ -103,6 +105,7 @@ pub fn spaces(now: f64) -> Vec<Space> {
         pages: vec![],
         focus: None,
         isolated: false,
+        board: false,
     };
     let mut vid = page(next(), P("Night train from Kyoto — 3 hours of rain", "youtube.com/watch?v=r41n", fav("▶", 0xe62117), Width::Half, 212, 0.2), now);
     vid.audio = Audio::Playing;
@@ -135,6 +138,7 @@ pub fn spaces(now: f64) -> Vec<Space> {
         pages: vec![],
         focus: None,
         isolated: false,
+        board: false,
     };
     let mut hn = page(next(), P("Hacker News", "news.ycombinator.com", fav("Y", 0xff6600), Width::Third, 48, 1.0), now);
     hn.pinned = true;

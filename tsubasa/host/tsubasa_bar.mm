@@ -148,6 +148,16 @@ typedef void (^TsubasaDockDrag)(id item, int phase, NSPoint at);
 - (BOOL)iconOnly {
   return self.frame.size.width <= round(28 * (_ui > 0 ? _ui : 1)) + 1;
 }
+- (NSArray<NSAccessibilityCustomAction*>*)accessibilityCustomActions {
+  if (!self.onClose) return @[];
+  __weak TsubasaDockItem* weak = self;
+  return @[ [[NSAccessibilityCustomAction alloc] initWithName:@"Close page" handler:^BOOL {
+    TsubasaDockItem* me = weak;
+    if (!me.onClose) return NO;
+    me.onClose();
+    return YES;
+  }] ];
+}
 - (void)setCloseGlyph:(NSColor*)glyph hover:(NSColor*)hover badge:(NSColor*)badge {
   _closeHover = hover;
   _closeBadge = badge;
@@ -248,6 +258,9 @@ typedef void (^TsubasaDockDrag)(id item, int phase, NSPoint at);
   if ((self = [super initWithFrame:frame])) {
     _favicon = [[TsubasaFavicon alloc] initWithFrame:NSMakeRect(6, 6, 16, 16)];
     _title = TsubasaLabel(@"", TsubasaFont(12, NSFontWeightMedium), NSColor.labelColor);
+    // A tab, as VoiceOver says it.
+    self.accessibilityRole = NSAccessibilityRadioButtonRole;
+    self.accessibilitySubrole = NSAccessibilityTabButtonSubrole;
     [self addSubview:_favicon];
     [self addSubview:_title];
     self.cornerRadius = 9;
@@ -456,6 +469,7 @@ typedef void (^TsubasaDockDrag)(id item, int phase, NSPoint at);
     c.action = ^(TsubasaControl*) {
       [weak press:i];
     };
+    c.accessibilityLabel = @[ @"Close window", @"Minimize", @"Full screen" ][static_cast<NSUInteger>(i)];
     c.onHover = ^(TsubasaControl*, BOOL) {
       [weak hoverChanged];
     };
@@ -839,6 +853,7 @@ NSMenu* TsubasaBarItemsMenu(void) {
   }
 
   _spaceButton = [[TsubasaControl alloc] initWithFrame:NSZeroRect];
+  _spaceButton.accessibilityRole = NSAccessibilityPopUpButtonRole;
   _spaceButton.cornerRadius = kItemR;
   __weak TsubasaBar* weak = self;
   _spaceButton.action = ^(TsubasaControl* c) {
@@ -913,6 +928,7 @@ NSMenu* TsubasaBarItemsMenu(void) {
     if (me) [me->_host showAgentPage];
   };
   _memoryButton = [[TsubasaControl alloc] initWithFrame:NSZeroRect];
+  _memoryButton.accessibilityLabel = @"Memory";
   _memoryButton.cornerRadius = kItemR;
   [_memoryButton addSubview:TsubasaSymbolView(@"memorychip", 12 * _ui, NSFontWeightMedium, NSColor.labelColor)];
   [_memoryButton addSubview:TsubasaLabel(@"", TsubasaMono(11 * _ui, NSFontWeightMedium), NSColor.labelColor)];
@@ -943,6 +959,15 @@ NSMenu* TsubasaBarItemsMenu(void) {
     if (!version) {
       TsubasaBar* me = weak;
       if (!me) return;
+      if (TsubasaCrash()) {
+        TsubasaShowCrashReport(c.window, ^(NSString* url) {
+          TsubasaBar* bar = weak;
+          if (!bar) return;
+          tsubasa_core_open(bar->_host.core, url.UTF8String);
+          [bar->_host wake];
+        });
+        return;
+      }
       tsubasa_core_open(me->_host.core, TsubasaChangelogURL().UTF8String);
       [me->_host wake];
       TsubasaDismissWhatsNew();
@@ -985,7 +1010,7 @@ NSMenu* TsubasaBarItemsMenu(void) {
                                                   if (!me) return;
                                                   me->_rightKey = nil;
                                                   me->_extSignature = nil;
-                                                  [me->_host wake];
+                                                  [me->_host relist];  // waking alone draws the bar only when something else changed
                                                 }];
   }
 }
@@ -1171,11 +1196,13 @@ NSMenu* TsubasaBarItemsMenu(void) {
     NSColor* green = [NSColor colorWithSRGBRed:0.3 green:0.9 blue:0.55 alpha:1];
     NSImageView* arrow = _updateButton.subviews[0];
     NSTextField* word = static_cast<NSTextField*>(_updateButton.subviews[1]);
-    const BOOL ready = TsubasaUpdateReady() != nil;
-    arrow.image = TsubasaSymbol(ready ? @"arrow.down.circle.fill" : @"sparkles", 12 * _ui, NSFontWeightMedium);
-    word.stringValue = ready ? @"Update" : @"What's New";
-    _updateButton.toolTip = ready ? @"An update is ready: your pages come back after the restart"
-                                  : @"Tsubasa was updated: see what changed";
+    const BOOL ready = TsubasaUpdateReady() != nil, crashed = !ready && TsubasaCrash() != nil;
+    if (crashed) green = [NSColor colorWithSRGBRed:1 green:0.62 blue:0.25 alpha:1];
+    arrow.image = TsubasaSymbol(ready ? @"arrow.down.circle.fill" : crashed ? @"exclamationmark.triangle.fill" : @"sparkles", 12 * _ui, NSFontWeightMedium);
+    word.stringValue = ready ? @"Update" : crashed ? @"Crash Report" : @"What's New";
+    _updateButton.toolTip = ready     ? @"An update is ready: your pages come back after the restart"
+                            : crashed ? @"Tsubasa quit unexpectedly: see the report, and send it if you like"
+                                      : @"Tsubasa was updated: see what changed";
     arrow.contentTintColor = green;
     word.textColor = ink;
     arrow.frame = NSMakeRect(round(8 * _ui), 0, round(16 * _ui), kItem);
@@ -1190,7 +1217,7 @@ NSMenu* TsubasaBarItemsMenu(void) {
   for (NSDictionary* d in _host.downloads) downloading |= [d[@"state"] intValue] == 0;
   for (TsubasaControl* c in _right) {
     NSString* item = c.info;
-    const BOOL shows = c == _updateButton ? TsubasaUpdateReady() != nil || TsubasaWhatsNew()
+    const BOOL shows = c == _updateButton ? TsubasaUpdateReady() != nil || TsubasaCrash() != nil || TsubasaWhatsNew()
                                           : !item || TsubasaBarShows(item) || (c == _downloadsButton && downloading);
     if (c.hidden == shows) c.hidden = !shows;
   }
@@ -1380,6 +1407,7 @@ NSMenu* TsubasaBarItemsMenu(void) {
     _plusButton.cornerRadius = itemR;
     for (TsubasaControl* c in _extPins) c.cornerRadius = itemR;
     _extSignature = nil;
+    _rightKey = nil;  // the new controls need placing, whatever else stayed the same
     for (TsubasaControl* c in _right) [c removeFromSuperview];
     [_right removeAllObjects];
     _built = NO;
@@ -2377,6 +2405,8 @@ NSMenu* TsubasaBarItemsMenu(void) {
       item.focused = focused;
       item.title.hidden = !titled;
       item.toolTip = title;
+      item.accessibilityLabel = (p.flags & kTsubasaPageAsleep) ? [title stringByAppendingString:@", asleep"] : title;
+      item.accessibilityValue = @(focused);
       [item.favicon setImage:fav letter:Str(p.fav_letter) rgb:p.fav_rgb];
       item.alphaValue = (p.flags & kTsubasaPageAsleep) ? 0.5 : 1;
       // The page in front is marked by the lens under it (aimLens), not a fill of its own.
@@ -2470,7 +2500,18 @@ NSMenu* TsubasaBarItemsMenu(void) {
     return;
   }
   if (_dragTab) [self endStaleDrag];
-  // Items slide to their new places; new ones fade in where they land.
+  // Items slide to their new places; new ones fade in where they land. Those scrolled out of sight,
+  // before and after, are just put there: with a hundred tabs, sliding them all was a frame's work.
+  const CGFloat seen0 = -NSMinX(_dockContent.frame) - 300, seen1 = -NSMinX(_dockContent.frame) + _dockClip.bounds.size.width + 300;
+  auto unseen = [&](NSRect f) { return NSMaxX(f) < seen0 || NSMinX(f) > seen1; };
+  if (_dockClip.bounds.size.width > 0) {
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
+      ctx.duration = 0;
+      for (auto& [item, frame] : moves) {
+        if (!NSEqualRects(item.frame, frame) && !NSIsEmptyRect(item.frame) && unseen(item.frame) && unseen(frame)) item.animator.frame = frame;
+      }
+    }];
+  }
   [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
     ctx.duration = 0.24;
     ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.2 :0.9 :0.25 :1];
@@ -3303,16 +3344,20 @@ static void TsubasaSpringScale(NSView* v, CGFloat scale, CGFloat stiffness, CGFl
   const NSRect frame = look.bar_top ? NSMakeRect(0, 0, W, band) : NSMakeRect(0, H - band, W, band);
   if (!NSEqualRects(_band.frame, frame)) _band.frame = frame;
   _groups.frame = _band.bounds;
+  // In the middle of the band, concentric or not: only the corners follow the window's.
   const CGFloat y = round((band - kGroupH) / 2);
   // The window's buttons first, bare like the system's, then the space button.
   const CGFloat lx = pad + 8;
   // Without them (Settings), the space button starts at the left edge.
   const BOOL lights = look.window_buttons != 0;
   if (_lights.hidden != !lights) _lights.hidden = !lights;
-  _lights.frame = NSMakeRect(lx, round((band - 12) / 2), 52, 12);
+  _lights.frame = NSMakeRect(lx, y + round((kGroupH - 12) / 2), 52, 12);
   _spaceGlass.frame = NSMakeRect(lights ? lx + 52 + 10 : pad, y, _spaceWidth, kGroupH);
   _rightGlass.frame = NSMakeRect(W - pad - _rightWidth, y, _rightWidth, kGroupH);
   if (_rightGlass.hidden != (_rightWidth <= 0)) _rightGlass.hidden = _rightWidth <= 0;
+  const CGFloat outer = look.concentric && look.window_radius > pad ? std::min<CGFloat>(look.window_radius - pad, kGroupH - kGroupR) : 0;
+  TsubasaSetGlassWindowCorners(_rightGlass, look.bar_top ? 8 : 2, outer);
+  TsubasaSetGlassWindowCorners(_spaceGlass, lights ? 0 : look.bar_top ? 4 : 1, outer);
   // The agent's capsule takes what the tabs leave: its words in full, else its name, else the star.
   if (_agentFull) {
     const CGFloat left = NSMaxX(_spaceGlass.frame) + 10 + (_mediaWidth > 0 ? _mediaWidth + 10 : 0);

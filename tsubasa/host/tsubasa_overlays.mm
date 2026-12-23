@@ -337,6 +337,10 @@ static BOOL TsubasaKeyRedispatched(NSEvent* event, NSWindow* mine) {
   return window && window == _mini;
 }
 
+- (TsubasaTab)peekTab {
+  return _peekTab;
+}
+
 - (TsubasaTab)miniTab {
   return _miniTab;
 }

@@ -160,6 +160,8 @@ pub struct Page {
     /// strip makes room for it. 0: closed; otherwise the pane's visible width (points), or
     /// `DEV_DEFAULT` for the default (`dev_width`).
     pub devtools: f32,
+    /// An extension's side panel beside the page: as `devtools` (0 none, `DEV_DEFAULT`, or a width).
+    pub side: f32,
     /// Unread items its title shows ("(3) Inbox"), and how many there were when its space was last
     /// in front: more than that is something new to check (a dot on the spaces button).
     pub unread: u32,
@@ -231,6 +233,16 @@ pub fn dev_width(devtools: f32, avail: f32) -> f32 {
     } else {
         devtools.clamp(DEV_MIN, DEV_MAX.min(avail * 0.8)).round()
     }
+}
+
+/// The room an extension's side panel takes beside its page.
+pub fn side_width(side: f32, avail: f32) -> f32 {
+    if side < 0.0 { 400.0f32.min(avail * 0.8).round() } else { dev_width(side, avail) }
+}
+
+/// A page's drawers: its developer tools, then its side panel.
+pub fn drawer_width(p: &Page, avail: f32) -> f32 {
+    dev_width(p.devtools, avail) + side_width(p.side, avail)
 }
 
 impl Page {
@@ -341,6 +353,8 @@ pub struct Space {
     /// Separate logins: the space's pages have their own cookies, logins and site data (the
     /// browser's storage partition for this space's id), so it can be signed in to other accounts.
     pub isolated: bool,
+    /// It has a board before its first page (cuttings on it; the view layer keeps them).
+    pub board: bool,
 }
 
 impl Space {
@@ -523,6 +537,8 @@ pub struct Settings {
     pub ai_names: bool,
     /// An asleep page wakes as soon as it's focused (off: it shows its picture until clicked).
     pub wake_on_focus: bool,
+    /// Pages out of sight this many hours go to sleep by themselves (0: never).
+    pub sleep_hours: u32,
     /// The shield blocks ads and trackers and warns of dangerous sites (see `shield`).
     pub shield: bool,
     /// Sites the shield is off for (hosts, without www.).
@@ -583,6 +599,7 @@ impl Default for Settings {
             ai_tab_titles: false,
             ai_names: true,
             wake_on_focus: true,
+            sleep_hours: 3,
             // uBlock Origin (built in) blocks ads; the shield's warnings are on either way.
             shield: false,
             shield_off: Vec::new(),
@@ -979,6 +996,7 @@ impl Model {
             pages: Vec::new(),
             focus: None,
             isolated: false,
+            board: false,
         });
         n
     }
@@ -1083,6 +1101,30 @@ impl Model {
             .collect()
     }
 
+    /// Pages that may go to sleep by themselves, once the browser says they've been out of sight long
+    /// enough and nothing in them would be lost: not pinned ones, a space's front page, ones with
+    /// sound or developer tools, floats, or the agents' (an agent may be using them).
+    pub fn may_sleep(&self) -> Vec<PageId> {
+        self.spaces
+            .iter()
+            .filter(|s| s.name != crate::state::AGENT_SPACE)
+            .flat_map(|s| {
+                s.pages.iter().filter(|p| {
+                    p.state == PageState::Awake
+                        && Some(p.id) != s.focus
+                        && !p.pinned
+                        && !p.closing
+                        && p.audio == Audio::Silent
+                        && p.loading.is_none()
+                        && p.float == Float::None
+                        && p.devtools == 0.0
+                        && p.side == 0.0
+                })
+            })
+            .map(|p| p.id)
+            .collect()
+    }
+
     /// The browser's memory in MB: as measured (every process's private footprint, from the
     /// browser), or before the first measurement a guess from the awake pages.
     pub fn memory_mb(&self) -> u32 {
@@ -1166,8 +1208,11 @@ mod corner_tests {
         let round = Settings { corners: Corners::Round, ..Settings::default() };
         let m = Metrics::new(&round);
         assert_eq!((m.radius, m.window_corner(&round)), (13.0, Some(21.0)));
+        // The bar is as tall either way: following the window's corner doesn't push it up.
+        assert_eq!(Metrics::new(&s).band, 45.0);
         // Off: the system's.
         let off = Settings { concentric: false, ..round };
+        assert_eq!(Metrics::new(&off).band, 45.0);
         assert_eq!(Metrics::new(&off).window_corner(&off), None);
     }
 

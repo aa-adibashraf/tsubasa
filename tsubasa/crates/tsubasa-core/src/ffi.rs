@@ -88,6 +88,7 @@ pub struct TsubasaPageInfo {
     pub fav_rgb: TsubasaRgb,
     pub dev: f32,
     pub dev_w: f32,
+    pub side_w: f32,
 }
 
 #[repr(C)]
@@ -336,9 +337,11 @@ pub unsafe extern "C" fn tsubasa_core_pages(p: *mut TsubasaCore, all: u32, out: 
     let alpha = if r.panel.open { 0.82 } else { 1.0 };
     let metrics = r.m.metrics();
     let avail = (w - 2.0 * metrics.pad).max(1.0);
+    // Every frame of an animation asks (2): the words of a page out of sight aren't copied for it.
+    let words = |pg: &crate::model::Page, visible: bool| all != 2 || visible || pg.float != Float::None;
     let mut n = 0;
     for (si, s) in r.m.spaces.iter().enumerate() {
-        if all == 0 && si != r.m.current {
+        if all != 1 && si != r.m.current {
             continue;
         }
         for pg in &s.pages {
@@ -383,13 +386,14 @@ pub unsafe extern "C" fn tsubasa_core_pages(p: *mut TsubasaCore, all: u32, out: 
                 loading: pg.loading.unwrap_or(-1.0),
                 mem_mb: pg.mem_mb,
                 idle_s: (r.now - pg.last_used) as f32,
-                title: c.pages.put(pg.shown_title()),
-                url: c.pages.put(&pg.url),
-                domain: c.pages.put(domain(&pg.url)),
-                fav_letter: c.pages.put(&pg.fav.letter),
+                title: if words(pg, visible) { c.pages.put(pg.shown_title()) } else { c"".as_ptr() },
+                url: if words(pg, visible) { c.pages.put(&pg.url) } else { c"".as_ptr() },
+                domain: if words(pg, visible) { c.pages.put(domain(&pg.url)) } else { c"".as_ptr() },
+                fav_letter: if words(pg, visible) { c.pages.put(&pg.fav.letter) } else { c"".as_ptr() },
                 fav_rgb: rgb(pg.fav.rgb),
                 dev: col.map_or(0.0, |cl| cl.dev),
                 dev_w: if si == r.m.current { rest.col(pg.id).map_or(0.0, |cl| cl.dev) } else { 0.0 },
+                side_w: if si == r.m.current { crate::model::side_width(pg.side, r.m.size.0 - 2.0 * r.m.metrics().pad) } else { 0.0 },
             };
             out[n] = info;
             n += 1;
@@ -491,7 +495,7 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
     let partition = match &cmd {
         Command::Open { into: None, .. } | Command::OpenMini(_) => c.r.partition_for_open(),
         Command::Restore(url) => c.r.partition_for_restore(url),
-        Command::Reopen { partition, .. } => *partition,
+        Command::Reopen { partition, .. } | Command::UndoClose { partition, .. } => *partition,
         _ => 0,
     };
     // A saved page coming back: whether it comes back asleep (the browser then makes it a tab that
@@ -536,6 +540,14 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
                 Show::AgentChats => 21,
                 Show::PictureInPicture => 22,
                 Show::OpenClipboard => 18,
+                Show::Bookmark => 23,
+                Show::Reader => 24,
+                Show::Print => 25,
+                Show::PrivateWindow => 26,
+                Show::Rewind => 27,
+                Show::NextChange => 28,
+                Show::CutOut => 29,
+                Show::NoBoard => 30,
             },
             std::ptr::null(),
         ),
@@ -544,11 +556,38 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
         Command::History { query, before } => (12, (before.max(0.0) * 1000.0) as u64, c.cmd.put(&query)),
         Command::DeleteHistory(url) => (13, 0, c.cmd.put(&url)),
         Command::Reopen { id, .. } => (14, id, std::ptr::null()),
+        Command::Bookmarks(query) => (15, 0, c.cmd.put(&query)),
+        Command::RemoveBookmark(url) => (16, 0, c.cmd.put(&url)),
+        Command::UndoClose { url, front, .. } => (17, u64::from(front), c.cmd.put(&url)),
         Command::FloatNext(_) => unreachable!("take_command applies it"),
     };
     // SAFETY: a valid pointer from the caller.
     unsafe { out.write(TsubasaCommand { kind, id, text, partition, title }) };
     kind
+}
+
+/// ⇧⌘T: what the person closed last comes back.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_undo_close(p: *mut TsubasaCore) {
+    if let Some(c) = core(p) {
+        c.r.undo_close();
+    }
+}
+
+/// After the browser has been asked (kTsubasaCmdUndoClose): 1 if the page didn't come.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_undo_done(p: *mut TsubasaCore) -> u32 { core(p).map_or(0, |c| u32::from(c.r.undo_done())) }
+
+/// How many pages the person has closed since last asked; `pinned` (may be NULL): 1 if one was pinned.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_closed_note(p: *mut TsubasaCore, pinned: *mut u32) -> u32 {
+    let Some(c) = core(p) else { return 0 };
+    let (n, pin) = c.r.take_closed_note();
+    if !pinned.is_null() {
+        // SAFETY: a valid pointer from the caller.
+        unsafe { pinned.write(u32::from(pin)) };
+    }
+    n
 }
 
 #[unsafe(no_mangle)]
@@ -654,6 +693,40 @@ pub extern "C" fn tsubasa_core_wheel(p: *mut TsubasaCore, dx: f32) {
     }
 }
 
+/// The hand let go of the strip: it doesn't stay between a board and the first page.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_settle(p: *mut TsubasaCore) {
+    if let Some(c) = core(p) {
+        c.r.settle();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_set_board(p: *mut TsubasaCore, space: u64, on: u32) {
+    if let Some(c) = core(p) {
+        c.r.set_board(space, on != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_show_board(p: *mut TsubasaCore) -> u32 { core(p).map_or(0, |c| u32::from(c.r.show_board())) }
+
+/// Where the current space's board is in the window now (0: it has none). `at`: the strip is at it.
+///
+/// # Safety
+/// `out` and `at` can be written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_core_board(p: *mut TsubasaCore, out: *mut TsubasaRect, at: *mut u32) -> u32 {
+    let Some(c) = core(p) else { return 0 };
+    let Some(b) = c.r.layout().board else { return 0 };
+    // SAFETY: as documented.
+    unsafe {
+        out.write(TsubasaRect { x: b.x - c.r.anim.scroll_x(), y: b.y + c.r.strip_top(), w: b.w, h: b.h });
+        at.write(u32::from(c.r.at_board()));
+    }
+    1
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_core_sleep(p: *mut TsubasaCore, id: Id) {
     if let Some(c) = core(p) {
@@ -666,6 +739,24 @@ pub extern "C" fn tsubasa_core_sleep_space(p: *mut TsubasaCore, space: u32) -> u
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_core_sleep_idle(p: *mut TsubasaCore) -> u32 { core(p).map_or(0, |c| c.r.sleep_idle().0 as u32) }
+
+/// The pages that may go to sleep by themselves (`Model::may_sleep`), up to `cap`; how many written.
+///
+/// # Safety
+/// `out` holds `cap` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_core_may_sleep(
+    p: *mut TsubasaCore,
+    out: *mut Id,
+    cap: u32,
+) -> u32 {
+    let (Some(c), false) = (core(p), out.is_null()) else { return 0 };
+    let ids = c.r.m.may_sleep();
+    let n = ids.len().min(cap as usize);
+    // SAFETY: as documented.
+    unsafe { std::ptr::copy_nonoverlapping(ids.as_ptr(), out, n) };
+    n as u32
+}
 
 fn key_of(key: u32, text: &str) -> Key {
     match key {
@@ -723,6 +814,7 @@ pub extern "C" fn tsubasa_core_set(p: *mut TsubasaCore, which: u32, value: u32) 
         18 => s.ai_tab_titles = v != 0,
         19 => s.new_tab_width = if v >= 4 { Width::Fit(0) } else { Width::ALL[v] },
         20 => s.concentric = v != 0,
+        21 => s.sleep_hours = value.min(24 * 7),
         _ => {}
     });
 }
@@ -1183,6 +1275,16 @@ pub unsafe extern "C" fn tsubasa_core_panel_history(p: *mut TsubasaCore, query: 
     c.r.history(cstr(query).unwrap_or(""), list, append != 0, more != 0);
 }
 
+/// # Safety
+/// `items` holds `count` suggestions (or is null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_core_panel_bookmarks(p: *mut TsubasaCore, query: *const c_char, items: *const TsubasaSuggestion, count: u32) {
+    let Some(c) = core(p) else { return };
+    // SAFETY: as documented.
+    let list = unsafe { suggestions(items, count) };
+    c.r.bookmarks(cstr(query).unwrap_or(""), list);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_core_panel_more(p: *mut TsubasaCore) -> u32 { core(p).map_or(0, |c| u32::from(c.r.more_history())) }
 
@@ -1295,6 +1397,8 @@ pub struct TsubasaSettings {
     pub agent_pages: u32,
     /// How wide new tabs open: 0 ⅓, 1 ½, 2 ⅔, 3 full, 4 fitted to the site.
     pub new_tab_width: u32,
+    /// Pages out of sight this many hours go to sleep by themselves (0: never).
+    pub sleep_hours: u32,
 }
 
 #[unsafe(no_mangle)]
@@ -1320,6 +1424,7 @@ pub extern "C" fn tsubasa_core_settings(p: *mut TsubasaCore, out: *mut TsubasaSe
         agent_reach: u32::from(s.agent_reach),
         agent_pages: u32::from(s.agent_pages),
         new_tab_width: if matches!(s.new_tab_width, Width::Fit(_)) { 4 } else { s.new_tab_width.code().min(3) },
+        sleep_hours: s.sleep_hours,
     };
     // SAFETY: a valid pointer from the caller.
     unsafe { out.write(v) };
@@ -1346,6 +1451,22 @@ pub extern "C" fn tsubasa_core_tab_devtools(p: *mut TsubasaCore, id: Id, width: 
 pub extern "C" fn tsubasa_core_tab_devtools_drag(p: *mut TsubasaCore, id: Id, width: f32) {
     if let Some(c) = core(p) {
         c.r.drag_devtools(id, width);
+    }
+}
+
+/// An extension's side panel beside a page: 0 closed, -1 the default width, or its width.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_tab_side(p: *mut TsubasaCore, id: Id, width: f32) {
+    if let Some(c) = core(p) {
+        c.r.set_side(id, width);
+    }
+}
+
+/// Dragging the side panel's edge: its width (points) follows at once.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_tab_side_drag(p: *mut TsubasaCore, id: Id, width: f32) {
+    if let Some(c) = core(p) {
+        c.r.drag_side(id, width);
     }
 }
 
@@ -1619,6 +1740,14 @@ pub extern "C" fn tsubasa_core_page_place(p: *mut TsubasaCore, id: Id, before: I
     core(p).map_or(0, |c| u32::from(c.r.place(id, (before != 0).then_some(before))))
 }
 
+/// Puts everything on the strip where it's going, at once (the view layer animates it there).
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_arrive(p: *mut TsubasaCore) {
+    if let Some(c) = core(p) {
+        c.r.arrive();
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tsubasa_core_page_width(p: *mut TsubasaCore, id: Id, width: u32) {
     let Some(c) = core(p) else { return };
@@ -1856,6 +1985,16 @@ pub unsafe extern "C" fn tsubasa_core_set_space_theme(p: *mut TsubasaCore, index
     c.r.changed = true;
 }
 
+/// Makes `p` a private window's core, set up as `from` is (null: as new). Call before adding tabs,
+/// and don't open a store in it.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_private(p: *mut TsubasaCore, from: *mut TsubasaCore) {
+    let settings = core(from).map(|c| c.r.m.settings.clone()).unwrap_or_default();
+    if let Some(c) = core(p) {
+        c.r.make_private(&settings);
+    }
+}
+
 // --- Saving ---
 
 /// Opens Tsubasa's store (an SQLite file) and takes what it saved; call before adding tabs. 1 when
@@ -2046,6 +2185,68 @@ pub extern "C" fn tsubasa_wallpaper_free(job: *mut TsubasaWallpaperJob) {
     if !job.is_null() {
         // SAFETY: the pointer came from tsubasa_wallpaper_job and isn't used again.
         drop(unsafe { Box::from_raw(job) });
+    }
+}
+
+/// What was read (memory.rs), behind a lock: one thread at a time works in it.
+pub struct TsubasaMemory(std::sync::Mutex<crate::memory::Memory>);
+
+/// # Safety
+/// `key` is 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_memory_open(path: *const c_char, key: *const u8) -> *mut TsubasaMemory {
+    let Some(path) = cstr(path) else { return std::ptr::null_mut() };
+    if key.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut k = [0u8; 32];
+    // SAFETY: as documented.
+    unsafe { std::ptr::copy_nonoverlapping(key, k.as_mut_ptr(), 32) };
+    crate::memory::Memory::open(path, &k).map_or(std::ptr::null_mut(), |m| Box::into_raw(Box::new(TsubasaMemory(std::sync::Mutex::new(m)))))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_memory_close(m: *mut TsubasaMemory) {
+    if !m.is_null() {
+        // SAFETY: the pointer came from tsubasa_memory_open and isn't used again.
+        drop(unsafe { Box::from_raw(m) });
+    }
+}
+
+/// # Safety
+/// `picture` has `length` bytes (or is null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_memory_call(m: *mut TsubasaMemory, op: *const c_char, args: *const c_char, picture: *const u8, length: usize) -> *mut c_char {
+    // SAFETY: a pointer from tsubasa_memory_open, not closed yet.
+    let (Some(m), Some(op)) = (unsafe { m.as_ref() }, cstr(op)) else { return std::ptr::null_mut() };
+    let args = cstr(args).and_then(|a| serde_json::from_str(a).ok()).unwrap_or(serde_json::Value::Null);
+    // SAFETY: as documented.
+    let picture = (!picture.is_null() && length > 0).then(|| unsafe { std::slice::from_raw_parts(picture, length) });
+    let Ok(mut m) = m.0.lock() else { return std::ptr::null_mut() };
+    m.call(op, &args, picture).map_or(std::ptr::null_mut(), |v| out_string(v.to_string()))
+}
+
+/// The picture of a visit, or null. Its length goes to `length`; free it with tsubasa_memory_free.
+///
+/// # Safety
+/// `length` can be written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_memory_picture(m: *mut TsubasaMemory, visit: i64, length: *mut usize) -> *mut u8 {
+    // SAFETY: a pointer from tsubasa_memory_open, not closed yet.
+    let Some(bytes) = unsafe { m.as_ref() }.and_then(|m| m.0.lock().ok()?.picture(visit)) else { return std::ptr::null_mut() };
+    let bytes = bytes.into_boxed_slice();
+    // SAFETY: as documented.
+    unsafe { length.write(bytes.len()) };
+    Box::into_raw(bytes).cast()
+}
+
+/// # Safety
+/// `bytes` and `length` came from tsubasa_memory_picture.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tsubasa_memory_free(bytes: *mut u8, length: usize) {
+    if !bytes.is_null() {
+        // SAFETY: as documented: the boxed slice it was made from.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(bytes, length)) });
     }
 }
 

@@ -1,0 +1,226 @@
+Index: src/chrome/browser/app_controller_mac.mm
+===================================================================
+--- src.orig/chrome/browser/app_controller_mac.mm
++++ src/chrome/browser/app_controller_mac.mm
+@@ -2857,6 +2857,9 @@ void TabRestorer::DoRestoreTab(Profile*
+   if (session_id.is_valid()) {
+     service->RestoreEntryById(context, session_id,
+                               ui::mojom::WindowOpenDisposition::kUnknown);
++  } else if (browser && tsubasa::g_reopen_hook &&
++             tsubasa::g_reopen_hook(browser)) {
++    return;
+   } else {
+     service->RestoreMostRecentEntry(context);
+   }
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -87,7 +87,12 @@
+ #include "chrome/browser/tsubasa/agent_input.h"
+ #include "chrome/browser/tsubasa/real_opener.h"
+ #include "chrome/browser/tsubasa/importer.h"
++#include "chrome/browser/sessions/tab_restore_service_factory.h"
++#include "chrome/browser/ui/browser_live_tab_context.h"
+ #include "chrome/browser/ui/browser_tabrestore.h"
++#include "components/sessions/content/content_serialized_navigation_builder.h"
++#include "components/sessions/core/tab_restore_service.h"
++#include "components/sessions/core/tab_restore_types.h"
+ #include "components/sessions/core/serialized_navigation_entry.h"
+ #include "components/sessions/core/serialized_user_agent_override.h"
+ #include "base/auto_reset.h"
+@@ -212,6 +217,7 @@ API_AVAILABLE(macos(14.0))
+ @interface TsubasaTabsDelegate : NSObject <TsubasaWindowDelegate>
+ @property(copy) void (^activate)(TsubasaTab tab, BOOL wake);
+ @property(copy) void (^close)(TsubasaTab tab);
++@property(copy) void (^closeForUndo)(TsubasaTab tab);
+ @property(copy) void (^navigate)(TsubasaTab tab, uint32_t action);
+ @property(copy) void (^open)(NSString* text, TsubasaTab tab);
+ @property(copy) void (^query)(NSString* text, BOOL history);
+@@ -233,6 +239,7 @@ API_AVAILABLE(macos(14.0))
+ @property(copy) void (^restoreIn)(NSString* url, uint64_t partition);
+ @property(copy) void (^restoreAsleep)(NSString* url, NSString* title);
+ @property(copy) void (^reopen)(TsubasaTab tab, uint64_t partition);
++@property(copy) BOOL (^undoClose)(NSString* url, uint64_t partition, BOOL front);
+ @property(copy) void (^clearPartition)(uint64_t partition);
+ @property(copy) void (^extension)(NSString* extensionId, uint32_t action);
+ @property(copy) void (^print)(TsubasaTab tab);
+@@ -321,6 +328,13 @@ API_AVAILABLE(macos(14.0))
+ - (void)tsubasaCloseTab:(TsubasaTab)tab {
+   if (self.close) self.close(tab);
+ }
++- (void)tsubasaCloseTabForUndo:(TsubasaTab)tab {
++  if (self.closeForUndo) {
++    self.closeForUndo(tab);
++  } else {
++    [self tsubasaCloseTab:tab];
++  }
++}
+ - (void)tsubasaNavigateTab:(TsubasaTab)tab action:(uint32_t)action {
+   if (self.navigate) self.navigate(tab, action);
+ }
+@@ -366,6 +380,9 @@ API_AVAILABLE(macos(14.0))
+ - (void)tsubasaReopenTab:(TsubasaTab)tab partition:(uint64_t)partition {
+   if (self.reopen) self.reopen(tab, partition);
+ }
++- (BOOL)tsubasaUndoCloseURL:(NSString*)url partition:(uint64_t)partition front:(BOOL)front {
++  return self.undoClose && self.undoClose(url, partition, front);
++}
+ - (void)tsubasaClearPartition:(uint64_t)partition {
+   if (self.clearPartition) self.clearPartition(partition);
+ }
+@@ -2868,6 +2885,14 @@ void PageHost::AttachToBrowser(Profile*
+                                           TabCloseTypes::CLOSE_USER_GESTURE);
+       }
+     };
++    // The person's: kept in Chrome's list of closed tabs (an agent's isn't).
++    delegate.closeForUndo = ^(TsubasaTab tab) {
++      if (content::WebContents* contents = strip->ContentsFor(tab)) {
++        strip->KeepWindowForLastClose();
++        strip->model_->CloseWebContentsAt(strip->model_->GetIndexOfWebContents(contents),
++                                          TabCloseTypes::CLOSE_USER_GESTURE | TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
++      }
++    };
+     delegate.navigate = ^(TsubasaTab tab, uint32_t action) {
+       content::WebContents* contents = strip->ContentsFor(tab);
+       if (!contents) {
+@@ -3287,6 +3312,54 @@ void PageHost::AttachToBrowser(Profile*
+       // Chrome closes the old page once nothing holds it.
+       base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, std::move(gone));
+     };
++    // ⇧⌘T: a closed tab again, with where it had been (back and forward) from Chrome's list of them.
++    delegate.undoClose = ^BOOL(NSString* text, uint64_t partition, BOOL front) {
++      const GURL url(base::SysNSStringToUTF8(text));
++      sessions::TabRestoreService* service = TabRestoreServiceFactory::GetForProfile(profile);
++      const sessions::tab_restore::Tab* found = nullptr;
++      if (service) {
++        for (const auto& entry : service->entries()) {
++          if (entry->type != sessions::tab_restore::Type::TAB) {
++            continue;
++          }
++          const auto* tab = static_cast<const sessions::tab_restore::Tab*>(entry.get());
++          if (tab->navigations.empty()) {
++            continue;
++          }
++          if (text.length == 0 || tab->navigations[tab->normalized_navigation_index()].virtual_url() == url) {
++            found = tab;
++            break;
++          }
++        }
++      }
++      if (found && !partition) {
++        const auto tabs = service->RestoreEntryById(
++            BrowserLiveTabContext::From(browser_window), found->id,
++            front ? ui::mojom::WindowOpenDisposition::kNewForegroundTab : ui::mojom::WindowOpenDisposition::kNewBackgroundTab);
++        return tabs && !tabs->empty();
++      }
++      if (found) {
++        // A space with its own logins: Chrome would bring it back with everyone's.
++        const std::vector<sessions::SerializedNavigationEntry> navigations = found->navigations;
++        const int at = found->normalized_navigation_index();
++        service->RemoveEntryById(found->id);
++        std::unique_ptr<content::WebContents> contents = NewContentsIn(profile, partition, navigations[at].virtual_url(), !front);
++        std::vector<std::unique_ptr<content::NavigationEntry>> entries =
++            sessions::ContentSerializedNavigationBuilder::ToNavigationEntries(navigations, profile);
++        contents->GetController().Restore(at, content::RestoreType::kRestored, &entries);
++        content::WebContents* raw = contents.get();
++        strip->model_->AppendWebContents(std::move(contents), /*foreground=*/front);
++        raw->GetController().LoadIfNecessary();
++        return YES;
++      }
++      if (!url.is_valid()) {
++        return NO;
++      }
++      g_next_partition = partition;
++      chrome::AddTabAt(browser_window, url, -1, front);
++      g_next_partition.reset();
++      return YES;
++    };
+     // Tsubasa's page scripts (translation): in Chrome's internal isolated world, main frame only.
+     delegate.runScript = ^(NSString* script, TsubasaTab tab, void (^done)(id)) {
+       void (^reply)(id) = [done copy];
+@@ -3847,6 +3920,21 @@ void PageHost::AttachToBrowser(Profile*
+           return true;
+         }
+       }
++      return false;
++    };
++    tsubasa::g_reopen_hook = [](BrowserWindowInterface* browser) -> bool {
++      BrowserStrip* in = StripIn(browser);
++      if (!in) {
++        return false;
++      }
++      if (@available(macOS 14, *)) {
++        TsubasaWindowController* controller = in->controller_;
++        if ([controller respondsToSelector:@selector(reopenClosed)]) {
++          [controller.window makeKeyAndOrderFront:nil];
++          [controller reopenClosed];
++          return true;
++        }
++      }
+       return false;
+     };
+     // Debugging: TSUBASA_TEST_PRIVATE=<url> opens it in a private window 5 s in.
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -32,6 +32,8 @@ typedef uint64_t TsubasaTab;
+ // Make the tab active (Chrome's active tab) and give its page keyboard focus.
+ - (void)tsubasaActivateTab:(TsubasaTab)tab;
+ - (void)tsubasaCloseTab:(TsubasaTab)tab;
++// The same for one the person closed: the browser keeps its history for ⇧⌘T (tsubasaUndoCloseURL:).
++- (void)tsubasaCloseTabForUndo:(TsubasaTab)tab;
+ // 0 back, 1 forward, 2 reload, 3 duplicate (a copy beside it, with its history).
+ - (void)tsubasaNavigateTab:(TsubasaTab)tab action:(uint32_t)action;
+ // Text from the command panel: an address or a search (the browser decides).
+@@ -75,6 +77,9 @@ typedef uint64_t TsubasaTab;
+ // Load the tab's page again with `partition`'s storage: same tab, a fresh page
+ // at its address. Report the storage with -setTab:partition: when it has it.
+ - (void)tsubasaReopenTab:(TsubasaTab)tab partition:(uint64_t)partition;
++// ⇧⌘T: the tab closed at `url` again, with its history (empty: the last one closed), added before
++// this returns. `front`: active, or behind. NO: there's none.
++- (BOOL)tsubasaUndoCloseURL:(NSString*)url partition:(uint64_t)partition front:(BOOL)front;
+ // Delete everything a space's own storage holds (cookies, logins, site data).
+ - (void)tsubasaClearPartition:(uint64_t)partition;
+ // A piece of a page as it is now (Cuttings): `url` loaded out of sight with a space's logins, as wide
+@@ -280,6 +285,8 @@ API_AVAILABLE(macos(14.0))
+ - (void)showHistory;
+ // A new page: ⌘T, as from the keyboard (Chrome's New Tab and New Window menu items).
+ - (void)showNewPage;
++// The page closed last, back where it was: ⇧⌘T, as from the keyboard (Chrome's Reopen Closed Tab).
++- (void)reopenClosed;
+ // Whose storage a tab has (when it's added and after a reopen): 0 the shared
+ // one, or the space id it was opened for.
+ - (void)setTab:(TsubasaTab)tab partition:(uint64_t)partition;
+Index: src/chrome/browser/tsubasa/window_hook.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/window_hook.h
++++ src/chrome/browser/tsubasa/window_hook.h
+@@ -24,6 +24,11 @@ inline bool g_making_own_window = false;
+ using NewPageHook = bool (*)(BrowserWindowInterface* browser);
+ inline NewPageHook g_new_page_hook = nullptr;
+ 
++// Chrome's Reopen Closed Tab: what the person closed last, back where it was (⇧⌘T). Chrome's own
++// list has the pages agents closed too, and doesn't know a page's space. True when done.
++using ReopenHook = bool (*)(BrowserWindowInterface* browser);
++inline ReopenHook g_reopen_hook = nullptr;
++
+ // Tsubasa's window for `profile`, or null when Tsubasa isn't running or has none.
+ inline BrowserWindowInterface* OwnWindow(Profile* profile) {
+   return g_extension_window_hook && profile ? g_extension_window_hook(profile) : nullptr;
+Index: src/chrome/browser/ui/browser_command_controller.cc
+===================================================================
+--- src.orig/chrome/browser/ui/browser_command_controller.cc
++++ src/chrome/browser/ui/browser_command_controller.cc
+@@ -686,6 +686,10 @@ bool BrowserCommandController::ExecuteCo
+       tsubasa::g_new_page_hook(browser_)) {
+     return true;
+   }
++  if (id == IDC_RESTORE_TAB && tsubasa::g_reopen_hook &&
++      tsubasa::g_reopen_hook(browser_)) {
++    return true;
++  }
+ 
+   return command_updater_->ExecuteCommandWithDisposition(
+       id, disposition, std::move(context), time_stamp);

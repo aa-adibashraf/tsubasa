@@ -38,14 +38,38 @@ pub enum Command {
     History { query: String, before: f64 },
     /// Delete every visit to this address from the browser's history.
     DeleteHistory(String),
+    /// The Bookmarks scope: the bookmarks matching the text (empty: all). Answered with `bookmarks`.
+    Bookmarks(String),
+    /// Remove this address's bookmarks.
+    RemoveBookmark(String),
     /// Load the page again with other cookies and logins (`partition`: 0 the shared ones, or a
     /// space's id): its space's storage changed. Same tab, a fresh page at its address.
     Reopen { id: PageId, partition: u64 },
+    /// A page the person closed, back with its history (empty: the browser's own last closed tab).
+    /// `front`: in front, or behind (the others of several).
+    UndoClose { url: String, partition: u64, front: bool },
     /// Not for the browser: the tab the next command opens floats (Peek, the mini window).
     /// `take_command` applies it when that command goes out, so the tabs of commands queued before
     /// it (saved pages coming back at launch) don't take the float.
     FloatNext(Float),
 }
+
+/// A page the person closed: what it was, and where, for ⇧⌘T.
+#[derive(Clone, Debug)]
+pub struct Gone {
+    page: Page,
+    space: u64,
+    /// The pages left of it, nearest first (their uids): it goes back after the first still there.
+    left: Vec<String>,
+    folder: Option<crate::model::Folder>,
+    /// When (`Tsubasa::time`): pages closed together come back together.
+    at: f64,
+    /// It takes the focus when it's back.
+    front: bool,
+}
+
+/// How many closed pages ⇧⌘T remembers.
+const GONE_MOST: usize = 50;
 
 /// A move that waits for the person (the page would reload with other logins).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,6 +117,22 @@ pub enum Show {
     AgentChats,
     /// Picture in picture on or off for the focused page (the view layer keeps which pages).
     PictureInPicture,
+    /// Bookmark the focused page, or take its bookmark away.
+    Bookmark,
+    /// Reader on or off for the focused page.
+    Reader,
+    /// Print the focused page.
+    Print,
+    /// A new private window.
+    PrivateWindow,
+    /// The strip as it was, and searching what was read.
+    Rewind,
+    /// The next thing on the focused page that's new since it was last read.
+    NextChange,
+    /// Cut a piece out of the focused page, for the space's board.
+    CutOut,
+    /// The board was asked for, and the space has none.
+    NoBoard,
 }
 
 /// Seconds since the Unix epoch.
@@ -171,6 +211,16 @@ pub struct Tsubasa {
     /// Pages opened while browsing that haven't had a web address yet: their first one decides
     /// whether a link rule sends them to another space.
     pub fresh: std::collections::HashSet<PageId>,
+    /// Pages the person closed, the last one last (⇧⌘T).
+    gone: Vec<Gone>,
+    /// Asked back while the browser is still closing them: once it has.
+    undo_wait: Vec<Gone>,
+    /// Asked of the browser (`Command::UndoClose`), in that order.
+    undoing: Vec<Gone>,
+    /// The next tab the browser adds is this one.
+    undo_next: Option<Gone>,
+    /// Pages the person just closed, and whether one was pinned (`take_closed_note`).
+    closed_note: (u32, bool),
     /// Pages asked to reopen with other storage, until the browser says they have it.
     pub reopening: std::collections::HashSet<PageId>,
     /// A move across spaces with different logins, waiting for the person's yes.
@@ -213,6 +263,7 @@ pub fn blank_page(id: PageId) -> Page {
         float: Float::None,
         partition: None,
         devtools: 0.0,
+        side: 0.0,
         unread: 0,
         unread_seen: 0,
         pin_url: String::new(),
@@ -261,6 +312,11 @@ impl Tsubasa {
             hold_panel: false,
             fitted: std::collections::HashMap::new(),
             beside: None,
+            gone: Vec::new(),
+            undo_wait: Vec::new(),
+            undoing: Vec::new(),
+            undo_next: None,
+            closed_note: (0, false),
         };
         r.reveal_focus(true);
         r
@@ -305,6 +361,30 @@ impl Tsubasa {
         r
     }
 
+    /// Makes this a private window's: one space, dark, set up as `from` is. Nothing here is saved
+    /// (it has no store), and what stays off keeps nothing about its pages elsewhere either.
+    pub fn make_private(&mut self, from: &Settings) {
+        self.m.settings = from.clone();
+        // Short titles are kept on disk; links and pages stay in this window.
+        self.m.settings.ai_tab_titles = false;
+        self.m.settings.link_rules.clear();
+        self.m.spaces.truncate(1);
+        self.m.current = 0;
+        let s = &mut self.m.spaces[0];
+        s.name = "Private".into();
+        s.isolated = false;
+        s.theme = crate::model::Theme {
+            source: crate::model::Source::Gradient,
+            dots: vec![crate::model::Dot { h: 262.0, s: 0.45 }, crate::model::Dot { h: 235.0, s: 0.35 }],
+            light: 0.16,
+            mode: crate::model::Mode::Dark,
+            darkness: 0.45,
+            ..s.theme.clone()
+        };
+        s.theme.dither.on = false;
+        self.changed = true;
+    }
+
     pub fn strip_top(&self) -> f32 { if self.m.settings.bar == crate::model::BarPos::Top { self.m.metrics().band } else { 0.0 } }
     pub fn strip_h(&self) -> f32 { self.m.size.1 - self.m.metrics().band }
     pub fn layout(&self) -> Layout { layout::layout(self.m.space(), &self.m.metrics(), self.m.size.0, self.strip_h()) }
@@ -321,8 +401,59 @@ impl Tsubasa {
             Some(id) => layout::scroll_to_show(&l, id, self.scroll, self.m.size.0, self.m.metrics().pad),
             None => 0.0,
         };
-        self.scroll = to.clamp(0.0, l.max_scroll(self.m.size.0));
+        self.scroll = l.on_pages(to, self.m.size.0);
         self.anim.retarget(&l, self.m.space().focus, self.scroll, instant);
+        self.changed = true;
+    }
+
+    /// Whether the strip is at the space's board rather than its pages.
+    pub fn at_board(&self) -> bool {
+        let l = self.layout();
+        l.board.is_some() && (l.home == 0.0 || self.anim.scroll_x() < l.home * 0.5)
+    }
+
+    /// Goes to the space's board, if it has one.
+    pub fn show_board(&mut self) -> bool {
+        let l = self.layout();
+        if l.board.is_none() {
+            return false;
+        }
+        self.scroll = 0.0;
+        self.anim.retarget(&l, self.m.space().focus, 0.0, false);
+        self.changed = true;
+        true
+    }
+
+    /// The hand let go of the strip between the board and the first page: it goes to the nearer.
+    pub fn settle(&mut self) {
+        let l = self.layout();
+        if self.scroll > 0.0 && self.scroll < l.home {
+            self.scroll = if self.scroll < l.home * 0.5 { 0.0 } else { l.home };
+            self.anim.retarget(&l, self.m.space().focus, self.scroll, false);
+        }
+    }
+
+    /// Gives a space a board, or takes it away. The pages on the screen stay where they are.
+    pub fn set_board(&mut self, space: crate::model::SpaceId, on: bool) {
+        let Some(i) = self.m.spaces.iter().position(|s| s.id == space) else { return };
+        if self.m.spaces[i].board == on {
+            return;
+        }
+        let was = self.layout().home;
+        self.m.spaces[i].board = on;
+        self.changed = true;
+        if i == self.m.current {
+            let l = self.layout();
+            self.scroll = l.on_pages(self.scroll - was + l.home, self.m.size.0);
+            self.anim.retarget(&l, self.m.space().focus, self.scroll, true);
+        }
+    }
+
+    /// Everything on the strip is where it's going, at once: the view layer brings the pages there
+    /// itself (a page let go of after a move), and mustn't chase springs of ours.
+    pub fn arrive(&mut self) {
+        let l = self.layout();
+        self.anim.retarget(&l, self.m.space().focus, self.scroll, true);
         self.changed = true;
     }
 
@@ -391,6 +522,8 @@ impl Tsubasa {
             let Some(si) = self.m.space_of(id) else { continue };
             let Some(p) = self.m.spaces[si].page_mut(id) else { continue };
             p.closing = false;
+            self.gone.retain(|g| g.page.id != id);
+            self.undo_wait.retain(|g| g.page.id != id);
             let floats = p.float != Float::None;
             self.changed = true;
             if !floats && si == self.m.current {
@@ -446,7 +579,7 @@ impl Tsubasa {
                         to = c.rect.x - pad;
                     }
                 }
-                self.scroll = to.clamp(0.0, l.max_scroll(w));
+                self.scroll = l.on_pages(to, w);
                 self.anim.retarget(&l, self.m.space().focus, self.scroll, false);
             }
         }
@@ -597,6 +730,145 @@ impl Tsubasa {
     /// Starts a close: the page narrows to nothing while its neighbours close the gap, focus moves
     /// to its right (else left) neighbour at once, and after the animation the browser closes it.
     pub fn begin_close(&mut self, id: PageId) {
+        self.remember(id);
+        self.close_quietly(id);
+    }
+
+    /// Keeps what a page is and where, for ⇧⌘T.
+    fn remember(&mut self, id: PageId) {
+        let Some(si) = self.m.space_of(id) else { return };
+        let s = &self.m.spaces[si];
+        let Some(i) = s.index_of(id) else { return };
+        let p = &s.pages[i];
+        if p.closing || p.url.is_empty() {
+            return;
+        }
+        let left = s.pages[..i].iter().rev().filter(|q| q.float == Float::None).map(|q| q.uid.clone()).collect();
+        let folder = p.folder.and_then(|f| s.folder(f)).cloned();
+        self.closed_note = (self.closed_note.0 + 1, self.closed_note.1 || p.pinned);
+        self.gone.push(Gone { page: p.clone(), space: s.id, left, folder, at: self.time, front: s.focus == Some(id) });
+        if self.gone.len() > GONE_MOST {
+            self.gone.remove(0);
+        }
+    }
+
+    /// Pages the person closed since last asked, and whether one was pinned (the reminder that
+    /// ⇧⌘T brings them back).
+    pub fn take_closed_note(&mut self) -> (u32, bool) { std::mem::take(&mut self.closed_note) }
+
+    /// ⇧⌘T: what the person closed last, where it was (pages closed together, together). One still
+    /// narrowing away just opens again; the rest the browser brings back, with their history.
+    pub fn undo_close(&mut self) {
+        if self.panel.open {
+            self.close_panel();
+        }
+        self.closed_note = (0, false);
+        self.changed = true;
+        let Some(at) = self.gone.last().map(|g| g.at) else {
+            self.commands.push(Command::UndoClose { url: String::new(), partition: 0, front: true });
+            return;
+        };
+        let from = self.gone.iter().position(|g| g.at == at).unwrap_or(0);
+        let mut batch = self.gone.split_off(from);
+        // One takes the focus: the first that had it (closing it gave it to the next), else the last.
+        let front = batch.iter().position(|g| g.front).unwrap_or(batch.len() - 1);
+        for (i, g) in batch.iter_mut().enumerate() {
+            g.front = i == front;
+        }
+        for g in batch {
+            let id = g.page.id;
+            // Closed: out of the Archive again (Clear, and the grip's Close, put it there).
+            if let Some(i) = self.m.archive.iter().rposition(|a| a.url == g.page.url) {
+                self.m.archive.remove(i);
+                self.dirty = true;
+            }
+            if self.closing.iter().any(|c| c.0 == id) {
+                self.closing.retain(|c| c.0 != id);
+                if let Some(p) = self.m.spaces.iter_mut().find_map(|s| s.page_mut(id)) {
+                    p.closing = false;
+                }
+                if g.front {
+                    self.go(id);
+                }
+            } else if self.m.space_of(id).is_some() {
+                self.undo_wait.push(g);
+            } else {
+                self.ask_back(g);
+            }
+        }
+        self.reveal_focus(false);
+    }
+
+    fn ask_back(&mut self, g: Gone) {
+        let space = self.m.spaces.iter().position(|s| s.id == g.space).unwrap_or(self.m.current);
+        self.commands.push(Command::UndoClose { url: g.page.url.clone(), partition: self.m.partition_of(space), front: g.front });
+        self.undoing.push(g);
+    }
+
+    /// The browser has done what `Command::UndoClose` asked: true if no tab came of it (the next
+    /// one isn't it then).
+    pub fn undo_done(&mut self) -> bool { self.undo_next.take().is_some() }
+
+    /// A closed page's new tab: the page it was, where it was.
+    fn put_back(&mut self, new: Page, g: Gone) {
+        let now = self.tick_clock();
+        let (id, uid) = (new.id, new.uid);
+        // It's a new page to sync (the old one is deleted there): those closed beside it know it by that.
+        for o in self.gone.iter_mut().chain(&mut self.undoing).chain(&mut self.undo_wait) {
+            for u in o.left.iter_mut().filter(|u| **u == g.page.uid) {
+                *u = uid.clone();
+            }
+        }
+        let floated = g.page.float != Float::None;
+        let mut p = Page {
+            id,
+            uid,
+            closing: false,
+            float: Float::None,
+            state: PageState::Awake,
+            audio: Audio::Silent,
+            loading: None,
+            partition: None,
+            devtools: 0.0,
+            side: 0.0,
+            last_used: now,
+            ..g.page
+        };
+        let home = self.m.spaces.iter().position(|s| s.id == g.space);
+        let to = home.unwrap_or(self.m.current);
+        let s = &mut self.m.spaces[to];
+        if home.is_none() {
+            p.folder = None;
+        }
+        if let Some(f) = p.folder {
+            if s.folder(f).is_none() {
+                match g.folder {
+                    Some(fo) => s.folders.push(fo),
+                    None => p.folder = None,
+                }
+            }
+            if g.front && let Some(fo) = s.folders.iter_mut().find(|fo| fo.id == f) {
+                fo.collapsed = false;
+            }
+        }
+        let at = if floated || home.is_none() {
+            s.focus.and_then(|f| s.index_of(f)).map_or(s.pages.len(), |i| i + 1)
+        } else {
+            g.left.iter().find_map(|u| s.pages.iter().position(|q| q.uid == *u)).map_or(0, |i| i + 1)
+        };
+        s.pages.insert(at, p);
+        s.normalise();
+        self.dirty = true;
+        self.changed = true;
+        if g.front {
+            self.go(id);
+        }
+        self.reveal_focus(false);
+    }
+
+    /// A close that isn't the person's here (another device's): as `begin_close`, but not one ⇧⌘T
+    /// brings back.
+    pub fn close_quietly(&mut self, id: PageId) {
         // A float (the mini window, Peek) of another space: nothing to animate there, the browser
         // closes it now (closing the mini window after going to another space left its page there).
         if self.m.space().index_of(id).is_none() {
@@ -634,6 +906,10 @@ impl Tsubasa {
 
     /// A new tab: right of the focused page, or at the end while the browser restores its tabs.
     pub fn add_tab(&mut self, mut p: Page, append: bool, active: bool) {
+        if let Some(g) = self.undo_next.take() {
+            self.put_back(p, g);
+            return;
+        }
         let now = self.tick_clock();
         p.last_used = now;
         // An agent's page: into its space at the end, without touching the space in front.
@@ -803,6 +1079,29 @@ impl Tsubasa {
         }
     }
 
+    /// An extension's side panel opened (`DEV_DEFAULT` or a width), resized, or closed (0) for a page: the
+    /// strip makes room for its pane, and shows it if it's the focused page.
+    pub fn set_side(&mut self, id: PageId, width: f32) {
+        let Some(si) = self.m.space_of(id) else { return };
+        let Some(p) = self.m.spaces[si].page_mut(id) else { return };
+        if p.side == width {
+            return;
+        }
+        let opening = p.side == 0.0 && width != 0.0;
+        p.side = width;
+        self.changed = true;
+        if si != self.m.current {
+            return;
+        }
+        if opening && self.m.space().focus == Some(id) {
+            self.reveal_focus(false);
+        } else {
+            let l = self.layout();
+            self.scroll = self.scroll.clamp(0.0, l.max_scroll(self.m.size.0));
+            self.anim.retarget(&l, self.m.space().focus, self.scroll, false);
+        }
+    }
+
     /// Dragging a page's right edge: it becomes `points` wide (no narrower than MIN_CUSTOM_WIDTH, no
     /// wider than the strip), kept as a share of the strip so it follows the window's size; dragged
     /// narrower than COMFORT_WIDTH, it keeps those points instead (a phone-width page stays one on
@@ -920,6 +1219,23 @@ impl Tsubasa {
         }
     }
 
+    /// Dragging the side panel's far edge: its width follows the pointer at once (no
+    /// spring), and the pages after it with it.
+    pub fn drag_side(&mut self, id: PageId, width: f32) {
+        let Some(si) = self.m.space_of(id) else { return };
+        let Some(p) = self.m.spaces[si].page_mut(id) else { return };
+        if p.side == 0.0 {
+            return;
+        }
+        p.side = width.clamp(crate::model::DEV_MIN, crate::model::DEV_MAX);
+        self.changed = true;
+        if si == self.m.current {
+            let l = self.layout();
+            self.scroll = self.scroll.clamp(0.0, l.max_scroll(self.m.size.0));
+            self.anim.retarget(&l, self.m.space().focus, self.scroll, true);
+        }
+    }
+
     /// Opens `url` in the mini window (a link from another app).
     /// A mini window already open stays, as a page of its space (not focused).
     pub fn open_mini(&mut self, url: &str) {
@@ -943,7 +1259,12 @@ impl Tsubasa {
             }
             match self.commands.remove(0) {
                 Command::FloatNext(f) => self.pending_float = Some(f),
-                c => return Some(c),
+                c => {
+                    if matches!(&c, Command::UndoClose { url, .. } if !url.is_empty()) && !self.undoing.is_empty() {
+                        self.undo_next = Some(self.undoing.remove(0));
+                    }
+                    return Some(c);
+                }
             }
         }
     }
@@ -1213,6 +1534,11 @@ impl Tsubasa {
             self.m.close(id);
             self.m.current = cur;
         }
+        // Asked back while it was closing.
+        while let Some(i) = self.undo_wait.iter().position(|g| g.page.id == id) {
+            let g = self.undo_wait.remove(i);
+            self.ask_back(g);
+        }
         self.reveal_focus(false);
     }
 
@@ -1294,14 +1620,17 @@ impl Tsubasa {
     pub fn ask_suggestions(&mut self) {
         let q = self.panel.query.trim().to_string();
         let history = self.panel.addr.is_none() && self.panel.scope() == panel::Scope::History;
+        let bookmarks = self.panel.addr.is_none() && self.panel.scope() == panel::Scope::Bookmarks;
         if self.panel.addr.is_some_and(|a| self.m.spaces.iter().any(|s| s.page(a).is_some_and(|pg| pg.url == q))) {
             return;
         }
-        if q.is_empty() && !history {
+        if q.is_empty() && !history && !bookmarks {
             return;
         }
-        self.commands.retain(|c| !matches!(c, Command::Suggest { .. } | Command::History { .. }));
-        if history {
+        self.commands.retain(|c| !matches!(c, Command::Suggest { .. } | Command::History { .. } | Command::Bookmarks(_)));
+        if bookmarks {
+            self.commands.push(Command::Bookmarks(q));
+        } else if history {
             // The History scope lists the history itself, by day, and loads more as it scrolls.
             self.panel.history_more = false;
             self.panel.history_loading = true;
@@ -1329,6 +1658,16 @@ impl Tsubasa {
         self.changed = true;
     }
 
+    /// The browser's bookmarks for the Bookmarks scope (each one's `day` is its folder).
+    pub fn bookmarks(&mut self, query: &str, items: Vec<panel::Suggestion>) {
+        if query != self.panel.query.trim() || self.panel.scope() != panel::Scope::Bookmarks {
+            return;
+        }
+        self.panel.suggest_for = Some(query.to_string());
+        self.panel.suggestions = items;
+        self.changed = true;
+    }
+
     /// Asks for older history when the History scope's list nears its end (from the view layer as
     /// it scrolls, and as the selection moves down). False if there's nothing to load.
     pub fn more_history(&mut self) -> bool {
@@ -1344,6 +1683,7 @@ impl Tsubasa {
     }
 
     /// Deletes a page from the browser's history (a history row's ⌘⌫): every visit to its address.
+    /// In the Bookmarks scope: its bookmark.
     pub fn delete_history(&mut self, i: usize) {
         let Some(sg) = self.panel.suggestions.get(i).filter(|s| !s.search) else { return };
         let url = sg.url.clone();
@@ -1353,7 +1693,7 @@ impl Tsubasa {
         if n < n_before && self.panel.sel >= n {
             self.panel.sel = n.saturating_sub(1);
         }
-        self.commands.push(Command::DeleteHistory(url));
+        self.commands.push(if self.panel.scope() == panel::Scope::Bookmarks { Command::RemoveBookmark(url) } else { Command::DeleteHistory(url) });
         self.changed = true;
     }
 
@@ -1594,10 +1934,15 @@ impl Tsubasa {
         if let Some(b) = keymap::panel_binding(key, m) {
             return self.preview_key(b.action, key);
         }
-        // ⌘Y with the panel open: its History.
-        if keymap::tsubasa_binding(key, m).is_some_and(|b| b.action == Action::Cmd(Cmd::History)) {
-            if self.panel.addr.is_none() && self.panel.scope() != panel::Scope::History {
-                self.panel.scope = Some(panel::Scope::History);
+        // ⌘Y with the panel open: its History; ⌥⌘B: its Bookmarks.
+        let to = keymap::tsubasa_binding(key, m).and_then(|b| match b.action {
+            Action::Cmd(Cmd::History) => Some(panel::Scope::History),
+            Action::Cmd(Cmd::Bookmarks) => Some(panel::Scope::Bookmarks),
+            _ => None,
+        });
+        if let Some(to) = to {
+            if self.panel.addr.is_none() && self.panel.scope() != to {
+                self.panel.scope = Some(to);
                 self.panel.sel = 0;
                 self.ask_suggestions();
                 self.changed = true;
@@ -1704,12 +2049,24 @@ impl Tsubasa {
     /// rest go on to the page and Chrome's menus.
     pub fn key(&mut self, key: &Key, m: Mods) -> bool {
         if self.panel.open {
+            // ⇧⌘T there too: closing a space's last page opens the panel.
+            if keymap::tsubasa_binding(key, m).is_some_and(|b| b.action == Action::Cmd(Cmd::ReopenPage)) {
+                self.undo_close();
+                return true;
+            }
             return self.panel_key(key, m);
         }
         let Some(b) = keymap::tsubasa_binding(key, m) else { return false };
         let now = self.tick_clock();
         match b.action {
             Action::Address => self.open_panel(true),
+            // Before the first page is the space's board, and after it the page it was left for.
+            Action::PreviousPage if !self.at_board() && self.layout().home > 0.0 && self.m.space().pages.iter().find(|p| p.float == Float::None).map(|p| p.id) == self.m.space().focus => {
+                self.show_board();
+                return true;
+            }
+            Action::PreviousPage if self.at_board() => return true,
+            Action::NextPage if self.at_board() => {}
             Action::PreviousPage | Action::NextPage => {
                 self.m.step_focus(if b.action == Action::NextPage { 1 } else { -1 }, now);
                 self.activate_focus();
@@ -1762,6 +2119,7 @@ impl Tsubasa {
         match c {
             Cmd::NewPage => self.commands.push(Command::Open { text: String::new(), into: None }),
             Cmd::ClosePage => focus.into_iter().for_each(|id| self.begin_close(id)),
+            Cmd::ReopenPage => self.undo_close(),
             Cmd::SleepPage => focus.into_iter().for_each(|id| self.sleep(id)),
             Cmd::Wider => {
                 self.m.resize_focused(1);
@@ -1822,9 +2180,29 @@ impl Tsubasa {
                 None => return false,
             },
             Cmd::RecentPages => self.commands.push(Command::Show(Show::Switcher(1))),
-            Cmd::Archive | Cmd::History => {
+            Cmd::Board => {
+                if !self.show_board() {
+                    self.commands.push(Command::Show(Show::NoBoard));
+                }
+                return true;
+            }
+            Cmd::Rewind => self.commands.push(Command::Show(Show::Rewind)),
+            Cmd::PrivateWindow => self.commands.push(Command::Show(Show::PrivateWindow)),
+            Cmd::Bookmark | Cmd::Reader | Cmd::Print | Cmd::NextChange | Cmd::CutOut => {
+                if focus.is_none() {
+                    return false;
+                }
+                self.commands.push(Command::Show(match c {
+                    Cmd::Bookmark => Show::Bookmark,
+                    Cmd::Reader => Show::Reader,
+                    Cmd::NextChange => Show::NextChange,
+                    Cmd::CutOut => Show::CutOut,
+                    _ => Show::Print,
+                }));
+            }
+            Cmd::Archive | Cmd::History | Cmd::Bookmarks => {
                 self.open_panel(false);
-                self.panel.scope = Some(panel::Scope::History);
+                self.panel.scope = Some(if c == Cmd::Bookmarks { panel::Scope::Bookmarks } else { panel::Scope::History });
                 self.ask_suggestions();
                 return true;
             }
@@ -1843,6 +2221,64 @@ impl Tsubasa {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_board_is_before_the_first_page_and_only_gone_to() {
+        let mut r = Tsubasa::browser((1440.0, 900.0), 2.0);
+        for id in 1..=3 {
+            r.add_tab(blank_page(id), true, id == 1);
+        }
+        r.m.focus(1, 0.0);
+        r.reveal_focus(true);
+        let x = |r: &Tsubasa, id| r.anim.current(&r.layout()).col(id).unwrap().rect.x - r.anim.scroll_x();
+        let before = (x(&r, 1), x(&r, 2));
+        let space = r.m.space().id;
+        r.set_board(space, true);
+        assert_eq!((x(&r, 1), x(&r, 2)), before, "making it moves nothing");
+        assert!(!r.at_board());
+        // Left of the first page is the board, and right of it the page again.
+        let left = |r: &mut Tsubasa| r.key(&Key::Left, Mods { cmd: true, alt: true, ..Default::default() });
+        let right = |r: &mut Tsubasa| r.key(&Key::Right, Mods { cmd: true, alt: true, ..Default::default() });
+        assert!(left(&mut r));
+        assert_eq!(r.scroll, 0.0);
+        for _ in 0..400 {
+            r.tick(1.0 / 60.0);
+        }
+        assert!(r.at_board() && r.m.space().focus == Some(1));
+        assert!(right(&mut r));
+        for _ in 0..400 {
+            r.tick(1.0 / 60.0);
+        }
+        assert!(!r.at_board() && r.m.space().focus == Some(1));
+        assert!((x(&r, 1) - before.0).abs() < 1.0);
+        // By hand: it settles on one or the other.
+        let home = r.layout().home;
+        r.wheel(-home * 0.3);
+        r.settle();
+        assert_eq!(r.scroll, home);
+        r.anim.scroll_by_hand(home);
+        r.wheel(-home * 0.7);
+        r.settle();
+        assert_eq!(r.scroll, 0.0);
+        // Another page, and back in the space: at its pages.
+        r.m.focus(2, 0.0);
+        r.reveal_focus(true);
+        assert!(!r.at_board());
+        r.set_board(space, false);
+        assert!(r.layout().board.is_none() && (x(&r, 2) - before.1).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_board_fills_a_space_without_pages() {
+        let mut r = Tsubasa::browser((1440.0, 900.0), 2.0);
+        let space = r.m.space().id;
+        r.set_board(space, true);
+        assert!(r.at_board() && r.layout().home == 0.0);
+        r.add_tab(blank_page(1), true, true);
+        r.m.focus(1, 0.0);
+        r.reveal_focus(true);
+        assert!(!r.at_board());
+    }
 
     #[test]
     fn switching_space_activates_its_focused_page() {
@@ -2017,6 +2453,28 @@ mod tests {
     }
 
     #[test]
+    fn only_pages_nothing_is_lost_in_may_sleep_by_themselves() {
+        let mut r = tsubasa_with_tabs(8);
+        r.focus(1);
+        for id in 2..=7 {
+            let p = r.m.space_mut().page_mut(id).unwrap();
+            match id {
+                2 => p.pinned = true,
+                3 => p.audio = Audio::Playing,
+                4 => p.devtools = 400.0,
+                5 => p.loading = Some(0.5),
+                6 => p.state = PageState::Asleep,
+                _ => p.float = Float::Mini,
+            }
+        }
+        r.m.space_mut().page_mut(8).unwrap().loading = None;
+        assert_eq!(r.m.may_sleep(), vec![8]);
+        // The agents' pages are theirs to put to sleep.
+        r.m.space_mut().name = AGENT_SPACE.into();
+        assert!(r.m.may_sleep().is_empty());
+    }
+
+    #[test]
     fn sleeping_a_space_sleeps_all_but_the_page_in_front() {
         let mut r = tsubasa_with_tabs(3);
         r.focus(2);
@@ -2029,6 +2487,150 @@ mod tests {
         assert_eq!(r.sleep_space(0), 0);
         assert!(r.commands.is_empty());
         assert_eq!(r.sleep_space(7), 0);
+    }
+
+    /// Closes and lets the browser do it.
+    fn close_all_the_way(r: &mut Tsubasa, ids: &[PageId]) {
+        for id in ids {
+            r.begin_close(*id);
+        }
+        for _ in 0..30 {
+            r.tick(1.0 / 60.0);
+        }
+        for id in ids {
+            assert!(r.commands.contains(&Command::Close(*id)));
+            r.remove_tab(*id);
+        }
+        r.commands.clear();
+    }
+
+    /// Plays the browser for each page asked back; their ids from `next` on.
+    fn bring_back(r: &mut Tsubasa, mut next: PageId) -> Vec<(String, bool)> {
+        let mut asked = Vec::new();
+        while let Some(c) = r.take_command() {
+            if let Command::UndoClose { url, front, .. } = c {
+                r.add_tab(blank_page(next), false, front);
+                assert!(!r.undo_done(), "the tab was taken for it");
+                next += 1;
+                asked.push((url, front));
+            }
+        }
+        asked
+    }
+
+    fn with_addresses(n: u64) -> Tsubasa {
+        let mut r = tsubasa_with_tabs(n);
+        for id in 1..=n {
+            r.page_mut(id).unwrap().url = format!("https://site{id}.test/");
+        }
+        r
+    }
+
+    fn ids(r: &Tsubasa) -> Vec<PageId> { r.m.space().pages.iter().map(|p| p.id).collect() }
+
+    #[test]
+    fn a_closed_page_comes_back_where_it_was() {
+        let mut r = with_addresses(5);
+        r.page_mut(3).unwrap().width = Width::Full;
+        r.page_mut(3).unwrap().name = "Mine".into();
+        r.focus(3);
+        close_all_the_way(&mut r, &[3]);
+        assert_eq!(r.take_closed_note(), (1, false));
+        assert_eq!(r.take_closed_note(), (0, false));
+        r.focus(5);
+        r.undo_close();
+        assert_eq!(bring_back(&mut r, 30), [("https://site3.test/".to_string(), true)]);
+        assert_eq!(ids(&r), [1, 2, 30, 4, 5]);
+        let p = r.m.space().page(30).unwrap();
+        assert_eq!((p.width, p.name.as_str()), (Width::Full, "Mine"));
+        assert_eq!(r.m.space().focus, Some(30));
+        // Nothing left of the person's: the browser's own last one, an ordinary new page.
+        r.undo_close();
+        assert_eq!(r.take_command(), Some(Command::UndoClose { url: String::new(), partition: 0, front: true }));
+        assert!(!r.undo_done());
+    }
+
+    #[test]
+    fn closed_one_after_another_they_come_back_last_first() {
+        let mut r = with_addresses(4);
+        close_all_the_way(&mut r, &[2]);
+        close_all_the_way(&mut r, &[3]);
+        close_all_the_way(&mut r, &[1]);
+        for (n, want) in [(10, vec![10, 4]), (11, vec![10, 11, 4]), (12, vec![10, 12, 11, 4])] {
+            r.undo_close();
+            bring_back(&mut r, n);
+            assert_eq!(ids(&r), want);
+        }
+    }
+
+    #[test]
+    fn pages_closed_together_come_back_together() {
+        let mut r = with_addresses(5);
+        r.focus(3);
+        close_all_the_way(&mut r, &[2, 3, 4]);
+        assert_eq!(r.take_closed_note().0, 3);
+        r.undo_close();
+        let asked = bring_back(&mut r, 20);
+        assert_eq!(asked.iter().filter(|a| a.1).count(), 1, "one in front");
+        assert_eq!(ids(&r), [1, 20, 21, 22, 5]);
+    }
+
+    #[test]
+    fn undone_while_it_closes_it_just_opens_again() {
+        let mut r = with_addresses(3);
+        r.focus(2);
+        r.begin_close(2);
+        r.tick(1.0 / 60.0);
+        r.undo_close();
+        for _ in 0..60 {
+            r.tick(1.0 / 60.0);
+        }
+        assert!(!r.commands.iter().any(|c| matches!(c, Command::Close(_) | Command::UndoClose { .. })));
+        assert!(!r.m.space().page(2).unwrap().closing);
+        assert_eq!((ids(&r), r.m.space().focus), (vec![1, 2, 3], Some(2)));
+        // Later than that, but before the browser has closed it: once it has.
+        r.begin_close(2);
+        for _ in 0..25 {
+            r.tick(1.0 / 60.0);
+        }
+        r.undo_close();
+        assert!(!r.commands.iter().any(|c| matches!(c, Command::UndoClose { .. })));
+        r.remove_tab(2);
+        bring_back(&mut r, 9);
+        assert_eq!(ids(&r), [1, 9, 3]);
+    }
+
+    #[test]
+    fn a_pin_and_a_folder_come_back_as_they_were() {
+        let mut r = with_addresses(4);
+        r.m.toggle_pin(1);
+        let f = r.m.new_folder(3, "Work").unwrap();
+        close_all_the_way(&mut r, &[1]);
+        assert!(r.take_closed_note().1, "it was pinned");
+        close_all_the_way(&mut r, &[3]);
+        assert!(r.m.space().folder(f).is_none(), "its only page went");
+        r.undo_close();
+        bring_back(&mut r, 13);
+        assert_eq!(r.m.space().page(13).unwrap().folder, Some(f));
+        assert!(r.m.space().folder(f).is_some());
+        r.undo_close();
+        bring_back(&mut r, 11);
+        assert!(r.m.space().page(11).unwrap().pinned);
+        assert_eq!(ids(&r)[0], 11);
+    }
+
+    #[test]
+    fn a_last_page_closed_comes_back_over_the_panel() {
+        let mut r = with_addresses(1);
+        r.wall = true;
+        close_all_the_way(&mut r, &[1]);
+        r.tick(1.0 / 60.0);
+        assert!(r.panel.open);
+        assert!(r.key(&Key::Text("t".into()), Mods { cmd: true, shift: true, ..Mods::default() }));
+        assert!(!r.panel.open);
+        bring_back(&mut r, 7);
+        r.tick(1.0 / 60.0);
+        assert_eq!((ids(&r), r.panel.open), (vec![7], false));
     }
 
     #[test]
@@ -2399,6 +3001,22 @@ mod tests {
     }
 
     #[test]
+    fn a_side_panel_sits_after_the_developer_tools() {
+        let mut r = tsubasa_with_tabs(2);
+        r.reveal_focus(true);
+        let next = r.layout().col(2).unwrap().rect.x;
+        r.set_side(1, 420.0);
+        assert_eq!(r.layout().col(2).unwrap().rect.x, next + 420.0);
+        r.set_devtools(1, 500.0);
+        assert_eq!(r.layout().col(1).unwrap().dev, 920.0);
+        r.drag_side(1, 100.0);
+        assert_eq!(r.layout().col(1).unwrap().dev, 500.0 + crate::model::DEV_MIN);
+        r.set_devtools(1, 0.0);
+        r.set_side(1, 0.0);
+        assert_eq!(r.layout().col(2).unwrap().rect.x, next);
+    }
+
+    #[test]
     fn the_panel_pins_sleeps_and_closes_the_selected_page() {
         let mut r = tsubasa_with_tabs(3);
         let cmd = Mods { cmd: true, ..Mods::default() };
@@ -2422,6 +3040,48 @@ mod tests {
         assert!(r.m.space().page(3).unwrap().closing);
         // Plain ⌫ stays the field's.
         assert!(!r.key(&Key::Backspace, Mods::default()));
+    }
+
+    #[test]
+    fn a_private_window_takes_the_settings_and_leaves_the_rest() {
+        let mut main = tsubasa_with_tabs(2);
+        main.m.settings.ai_tab_titles = true;
+        main.m.settings.tab_titles = true;
+        main.m.settings.link_rules.push(crate::model::LinkRule { pattern: "a.test".into(), space: main.m.space().id });
+        main.m.new_space("Work");
+        let mut r = tsubasa_with_tabs(0);
+        r.make_private(&main.m.settings);
+        assert_eq!((r.m.spaces.len(), r.m.space().name.as_str(), r.m.space().pages.len()), (1, "Private", 0));
+        assert!(r.m.settings.tab_titles && !r.m.settings.ai_tab_titles && r.m.settings.link_rules.is_empty());
+    }
+
+    #[test]
+    fn bookmarks_list_by_folder_search_and_delete() {
+        let mut r = tsubasa_with_tabs(1);
+        r.commands.clear();
+        let cmd_alt = Mods { cmd: true, alt: true, ..Mods::default() };
+        assert!(r.key(&Key::Text("b".into()), cmd_alt));
+        assert_eq!(r.panel.scope(), panel::Scope::Bookmarks);
+        assert_eq!(r.commands.last(), Some(&Command::Bookmarks(String::new())));
+        let mark = |url: &str, folder: &str| panel::Suggestion { day: folder.into(), ..panel::Suggestion::page(url, url) };
+        r.bookmarks("", vec![mark("https://a.test/", "Work"), mark("https://b.test/", "Work"), mark("https://c.test/", "")]);
+        let g = r.panel_results();
+        assert_eq!(g.iter().map(|g| (g.label.as_str(), g.items.len())).collect::<Vec<_>>(), [("Work", 2), ("Bookmarks", 1)]);
+        // ⌘⌫ takes the bookmark away, not the history.
+        r.commands.clear();
+        assert!(r.key(&Key::Backspace, Mods { cmd: true, ..Mods::default() }));
+        assert_eq!(r.commands, vec![Command::RemoveBookmark("https://a.test/".into())]);
+        // Typing asks again; an answer for something else doesn't land.
+        r.commands.clear();
+        r.set_query("rust");
+        assert_eq!(r.commands, vec![Command::Bookmarks("rust".into())]);
+        r.bookmarks("", vec![mark("https://stale.test/", "")]);
+        assert!(r.panel_results().is_empty());
+        // ⌘D is for the page, with the panel closed.
+        r.close_panel();
+        r.commands.clear();
+        assert!(r.key(&Key::Text("d".into()), Mods { cmd: true, ..Mods::default() }));
+        assert!(r.commands.contains(&Command::Show(Show::Bookmark)));
     }
 
     #[test]

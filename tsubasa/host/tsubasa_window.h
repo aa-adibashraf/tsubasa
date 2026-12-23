@@ -32,6 +32,8 @@ typedef uint64_t TsubasaTab;
 // Make the tab active (Chrome's active tab) and give its page keyboard focus.
 - (void)tsubasaActivateTab:(TsubasaTab)tab;
 - (void)tsubasaCloseTab:(TsubasaTab)tab;
+// The same for one the person closed: the browser keeps its history for ⇧⌘T (tsubasaUndoCloseURL:).
+- (void)tsubasaCloseTabForUndo:(TsubasaTab)tab;
 // 0 back, 1 forward, 2 reload, 3 duplicate (a copy beside it, with its history).
 - (void)tsubasaNavigateTab:(TsubasaTab)tab action:(uint32_t)action;
 // Text from the command panel: an address or a search (the browser decides).
@@ -75,8 +77,30 @@ typedef uint64_t TsubasaTab;
 // Load the tab's page again with `partition`'s storage: same tab, a fresh page
 // at its address. Report the storage with -setTab:partition: when it has it.
 - (void)tsubasaReopenTab:(TsubasaTab)tab partition:(uint64_t)partition;
+// ⇧⌘T: the tab closed at `url` again, with its history (empty: the last one closed), added before
+// this returns. `front`: active, or behind. NO: there's none.
+- (BOOL)tsubasaUndoCloseURL:(NSString*)url partition:(uint64_t)partition front:(BOOL)front;
 // Delete everything a space's own storage holds (cookies, logins, site data).
 - (void)tsubasaClearPartition:(uint64_t)partition;
+// A piece of a page as it is now (Cuttings): `url` loaded out of sight with a space's logins, as wide
+// as `size`, until `find` (a script) answers where the piece is ({x, y, w, h}); its picture, at 2x.
+// `error`: @"" (there's a picture), @"load" (the page couldn't be had), @"lost" (it isn't in it).
+- (void)tsubasaPieceOf:(NSString*)url
+             partition:(uint64_t)partition
+                  size:(NSSize)size
+                  find:(NSString*)find
+                  done:(void (^)(NSString* error, NSImage* _Nullable image))done;
+// Print the tab's page (macOS's print panel).
+- (void)tsubasaPrintTab:(TsubasaTab)tab;
+// Bookmarks. The tab's page: -1 it can't have one, 0 none, 1 bookmarked; adding or removing it (the
+// state after); those matching `query` (empty: all; a folder's next to each other), each @"title",
+// @"url", @"folder"; and removing an address's.
+- (int)tsubasaBookmarkStateForTab:(TsubasaTab)tab;
+- (int)tsubasaToggleBookmarkForTab:(TsubasaTab)tab;
+- (NSArray<NSDictionary<NSString*, NSString*>*>*)tsubasaBookmarksMatching:(NSString*)query;
+- (void)tsubasaRemoveBookmarkURL:(NSString*)url;
+// A new private window: nothing in it is kept once it's closed.
+- (void)tsubasaNewPrivateWindow;
 // Rename a finished download (the file's name only, extension included); the
 // browser pushes the downloads again with the new name.
 - (void)tsubasaRenameDownload:(uint32_t)download to:(NSString*)name;
@@ -94,6 +118,9 @@ typedef uint64_t TsubasaTab;
 - (void)tsubasaRestoreURL:(NSString*)url;
 // Free a tab's memory (discard it; it reloads when activated).
 - (void)tsubasaSleepTab:(TsubasaTab)tab;
+// Which of `tabs` can go to sleep unasked: out of sight for `seconds`, and nothing would be lost by
+// Chrome's own rules (no half-filled form, call, recent sound, capture, notifications, …).
+- (NSArray<NSNumber*>*)tsubasaTabsToSleep:(NSArray<NSNumber*>*)tabs hiddenFor:(NSTimeInterval)seconds;
 // A picture of the tab's page, about `size` points, for the switcher,
 // Overview and hover previews. Call `done` on the main thread (nil if none).
 - (void)tsubasaSnapshotTab:(TsubasaTab)tab size:(NSSize)size done:(void (^)(NSImage* _Nullable image))done;
@@ -127,7 +154,13 @@ typedef uint64_t TsubasaTab;
 // scheme: the system's, light, dark; 40 / 41 motion as is / reduced. Answered with
 // setTab:developer:.
 - (void)tsubasaDeveloper:(TsubasaTab)tab action:(uint32_t)action;
+// The ✕ on an extension's side panel (the view given to setTab:side:extension:name:).
+- (void)tsubasaCloseSide:(NSView*)view;
 - (void)tsubasaSetSearchEngine:(NSUInteger)index;
+// Settings' Preload pages: whether links likely to be opened next are connected to, or loaded,
+// ahead of the click (@YES, @NO), and turning it on or off.
+- (NSNumber*)tsubasaPreloadsPages;
+- (void)tsubasaSetPreloadsPages:(BOOL)on;
 // Other browsers on this Mac to import from: each @"id", @"browser", @"profile", @"kind" (0 the
 // Chrome family, 1 Firefox/Zen, 2 Safari), @"bookmarks" and @"history" (BOOL: there's some to
 // import), @"arcSidebar" (Arc's StorableSidebar.json path, for its spaces; absent otherwise).
@@ -212,8 +245,15 @@ API_AVAILABLE(macos(14.0))
 - (void)tabOpened:(TsubasaTab)tab fromTab:(TsubasaTab)opener;
 // Show a tab in Peek (a ⇧-clicked link, when peekShiftClicks).
 - (void)peekTab:(TsubasaTab)tab;
+// Bookmark a tab's page or take its bookmark away, and say so in its grip (the browser's menu).
+- (void)toggleBookmarkForTab:(TsubasaTab)tab;
 // Whether ⇧-clicked links should open in Peek (Settings › Behaviour).
 @property(readonly) BOOL peekShiftClicks;
+// A private window (over an off-the-record browser): set up as `main` is, with nothing of it kept.
+// Instead of openStore:.
+- (void)startPrivateFrom:(nullable TsubasaWindowController*)main;
+// The private window closed: lets go of everything it showed.
+- (void)endPrivate;
 // Tsubasa's saved state (spaces, folders, settings, the Archive, the strip): an
 // SQLite file. Call before adding tabs; saved pages come back through
 // tsubasaRestoreURL:. Saves itself as things change, and on -saveNow.
@@ -243,6 +283,10 @@ API_AVAILABLE(macos(14.0))
 // Opens the command panel on its History scope (⌘Y does; so should the
 // browser's own way to show history, e.g. a chrome://history navigation).
 - (void)showHistory;
+// A new page: ⌘T, as from the keyboard (Chrome's New Tab and New Window menu items).
+- (void)showNewPage;
+// The page closed last, back where it was: ⇧⌘T, as from the keyboard (Chrome's Reopen Closed Tab).
+- (void)reopenClosed;
 // Whose storage a tab has (when it's added and after a reopen): 0 the shared
 // one, or the space id it was opened for.
 - (void)setTab:(TsubasaTab)tab partition:(uint64_t)partition;
@@ -301,6 +345,11 @@ API_AVAILABLE(macos(14.0))
 // A page's DevTools frontend (its view, shown in a pane sliding out from behind the page), or nil
 // when it closed.
 - (void)setTab:(TsubasaTab)tab devtools:(nullable NSView*)view;
+// An extension's side panel beside a page (chrome.sidePanel): its page's view in a drawer like
+// DevTools', with the extension's icon and `name`. A second one on the same page takes its place.
+- (void)setTab:(TsubasaTab)tab side:(NSView*)view extension:(NSString*)extensionId name:(NSString*)name;
+// That view's panel closed (nothing if another has taken its place).
+- (void)closeSide:(NSView*)view;
 // A page's developer settings as they stand: @"errors" (console errors since it loaded),
 // @"cacheOff", @"reduceMotion" (BOOL), @"network" (0–4), @"scheme" (0–2), as in
 // tsubasaDeveloper:action:.

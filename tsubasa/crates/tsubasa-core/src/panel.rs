@@ -61,16 +61,18 @@ pub enum Scope {
     Pages,
     Commands,
     History,
+    Bookmarks,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 4] = [Scope::All, Scope::Pages, Scope::Commands, Scope::History];
+    pub const ALL: [Scope; 5] = [Scope::All, Scope::Pages, Scope::Commands, Scope::History, Scope::Bookmarks];
     pub fn label(self) -> &'static str {
         match self {
             Scope::All => "All",
             Scope::Pages => "Pages",
             Scope::Commands => "Commands",
             Scope::History => "History",
+            Scope::Bookmarks => "Bookmarks",
         }
     }
 }
@@ -80,6 +82,7 @@ impl Scope {
 pub enum Cmd {
     NewPage,
     ClosePage,
+    ReopenPage,
     SleepPage,
     Wider,
     Narrower,
@@ -110,6 +113,15 @@ pub enum Cmd {
     PageWatches,
     PictureInPicture,
     Clear,
+    Bookmark,
+    Bookmarks,
+    Reader,
+    Print,
+    PrivateWindow,
+    Rewind,
+    NextChange,
+    CutOut,
+    Board,
 }
 
 pub struct CmdInfo {
@@ -121,6 +133,7 @@ pub struct CmdInfo {
 pub const COMMANDS: &[CmdInfo] = &[
     CmdInfo { cmd: Cmd::NewPage, name: "New page", about: "Opens a new page to the right of the focused one." },
     CmdInfo { cmd: Cmd::ClosePage, name: "Close page", about: "Closes the focused page; the strip closes the gap." },
+    CmdInfo { cmd: Cmd::ReopenPage, name: "Reopen closed page", about: "Brings back what you closed last, where it was: again for the one before." },
     CmdInfo { cmd: Cmd::SleepPage, name: "Sleep page", about: "Frees the page’s memory and keeps a snapshot. It wakes when you focus it." },
     CmdInfo { cmd: Cmd::Wider, name: "Make page wider", about: "Steps through ⅓, ½, ⅔ and full width." },
     CmdInfo { cmd: Cmd::Narrower, name: "Make page narrower", about: "Steps through ⅓, ½, ⅔ and full width." },
@@ -142,6 +155,15 @@ pub const COMMANDS: &[CmdInfo] = &[
     CmdInfo { cmd: Cmd::Archive, name: "Archive", about: "Pages swept from the strip. Searchable here; open one to bring it back." },
     CmdInfo { cmd: Cmd::NewSpace, name: "New space", about: "A new space with its own pages, colours and wallpaper." },
     CmdInfo { cmd: Cmd::History, name: "History", about: "Pages you’ve visited, by day. Open one, look in Peek, or delete it from history." },
+    CmdInfo { cmd: Cmd::Rewind, name: "Rewind", about: "Your pages as they were: scroll back through the day, or search what you read. Also hold ⌥⌘ and scroll." },
+    CmdInfo { cmd: Cmd::CutOut, name: "Cut out a piece", about: "Keeps a piece of the page on this space’s board, and shows it as it is now each time you look." },
+    CmdInfo { cmd: Cmd::Board, name: "Cuttings", about: "This space’s board, before its first page: the pieces you cut out of pages." },
+    CmdInfo { cmd: Cmd::NextChange, name: "Next change", about: "On a page that changed since you were last there: goes to the next thing that’s new." },
+    CmdInfo { cmd: Cmd::Bookmark, name: "Bookmark page", about: "Bookmarks the focused page, or takes its bookmark away." },
+    CmdInfo { cmd: Cmd::Bookmarks, name: "Bookmarks", about: "Your bookmarks, by folder. Open one, look in Peek, or remove it." },
+    CmdInfo { cmd: Cmd::Reader, name: "Reader", about: "Shows just the page’s article, in a size and theme you choose (from the button at the page’s top). Again, or esc, for the page." },
+    CmdInfo { cmd: Cmd::Print, name: "Print page", about: "Prints the focused page, or saves it as a PDF." },
+    CmdInfo { cmd: Cmd::PrivateWindow, name: "New private window", about: "A window that keeps no history, cookies or logins once it’s closed." },
     CmdInfo { cmd: Cmd::FillPassword, name: "Fill Password", about: "Your passwords from the Passwords app, at this page’s login field." },
     CmdInfo { cmd: Cmd::Passwords, name: "Passwords", about: "Open Apple’s Passwords app." },
     CmdInfo { cmd: Cmd::CopyCleanLink, name: "Copy clean link", about: "Copies the page’s link without the trackers sites add to it (utm_, fbclid and the like)." },
@@ -295,6 +317,7 @@ pub struct Suggestion {
     pub search: bool,
     /// History (the History scope): the last visit, seconds since the Unix epoch (0: unknown), how
     /// many visits, and the day it falls on as the view layer names it ("Today", "Monday").
+    /// A bookmark (the Bookmarks scope): `day` is its folder.
     pub time: f64,
     pub visits: u32,
     pub day: String,
@@ -391,7 +414,8 @@ impl Panel {
 
     pub fn next_scope(&mut self, back: bool) {
         let i = Scope::ALL.iter().position(|s| *s == self.scope()).unwrap_or(0) as i32;
-        self.scope = Some(Scope::ALL[(i + if back { 3 } else { 1 }).rem_euclid(4) as usize]);
+        let n = Scope::ALL.len() as i32;
+        self.scope = Some(Scope::ALL[(i + if back { n - 1 } else { 1 }).rem_euclid(n) as usize]);
         self.sel = 0;
     }
 }
@@ -681,12 +705,17 @@ pub fn results(m: &Model, p: &Panel) -> Vec<Group> {
         out.push(Group { label: "Commands".into(), items: cmd_items(&cq, usize::MAX) });
         return out;
     }
+    // Bookmarks: the browser's, by folder, as it sent them.
+    if scope == Scope::Bookmarks {
+        out.extend(by_group(p, "Bookmarks"));
+        return out;
+    }
     if q.is_empty() {
         if scope == Scope::History {
             if !m.archive.is_empty() {
                 out.push(Group { label: "Archive".into(), items: (0..m.archive.len()).rev().take(12).map(Item::Archived).collect() });
             }
-            out.extend(by_day(p));
+            out.extend(by_group(p, "Recent history"));
             return out;
         }
         // A link just copied: first, so ⌘T ↵ opens it.
@@ -756,7 +785,7 @@ pub fn results(m: &Model, p: &Panel) -> Vec<Group> {
             out.push(Group { label: "Archive".into(), items: arch.into_iter().take(3).map(|x| Item::Archived(x.1)).collect() });
         }
         if scope == Scope::History {
-            out.extend(by_day(p));
+            out.extend(by_group(p, "Recent history"));
         } else {
             let hist = history(5);
             if !hist.is_empty() {
@@ -833,11 +862,12 @@ fn without_twice(mut out: Vec<Group>, top: Option<Item>) -> Vec<Group> {
     out
 }
 
-/// The History scope's pages, a group for each day (as the browser sent them, newest first).
-fn by_day(p: &Panel) -> Vec<Group> {
+/// The pages the browser sent, a group for each day (History, newest first) or folder (Bookmarks);
+/// `other` names the ones with neither.
+fn by_group(p: &Panel, other: &str) -> Vec<Group> {
     let mut out: Vec<Group> = Vec::new();
     for (i, s) in p.suggestions_now().iter().enumerate().filter(|(_, s)| !s.search) {
-        let label = if s.day.is_empty() { "Recent history" } else { s.day.as_str() };
+        let label = if s.day.is_empty() { other } else { s.day.as_str() };
         match out.last_mut() {
             Some(g) if g.label == label => g.items.push(Item::Suggest(i)),
             _ => out.push(Group { label: label.to_string(), items: vec![Item::Suggest(i)] }),

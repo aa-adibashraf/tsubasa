@@ -17,6 +17,9 @@
 //!   tsubasa mine [why]              the page the person is looking at (if they share it, or allow it)
 //!   tsubasa watch "<what>" '<js over d>' [when] [every]   tell the person when something on the page changes
 //!   tsubasa watches | unwatch <id>  the page watches, and stopping one
+//!   tsubasa cut <ref | selector | words> [--title "<name>"] [--space "<space>"]
+//!                                   put that piece of the page on a space's board, kept up to date
+//!   tsubasa cuttings | uncut <c1>   what's on the boards, and taking one of yours off
 //!   tsubasa boost list [here] | show <id>   the person's boosts (their own changes to sites)
 //!   tsubasa boost add "<name>" <scope> --intent "<their words>" [--css …] [--zap <sel>]… [--js …]
 //!         --check "<what>" '<js over d>'…   tried on the page, kept if its checks pass
@@ -245,6 +248,8 @@ fill <ref> <text> · type <ref> <text> · press <key> · select <ref> <option> �
 go <url> · back · shot · eval <js> · tabs · close · handoff <words> (the person takes over; waits) · mine [why] (the page the person is looking at, if they allow it) · \
 watch \"<what>\" '<js expression over d, the page's document>' [changes|is <t>|isnt <t>|contains <t>|lacks <t>|below <n>|above <n>|judge] [every 30m] \
 (Tsubasa then checks it itself and notifies the person; no agent needed) · watches · unwatch <id> · \
+cut <ref | css selector | words on the page> [--title \"<name>\"] [--space \"<space>\"] (puts that piece of the page, live, on the board of the space the person is in, or the one named; when they ask for it) · \
+cuttings · uncut <c1> · \
 boost list [here] | show <id> | add \"<name>\" <scope> --intent \"<their words>\" [--css '<css>'] [--zap '<selector>']… [--js '<js>'] \
 --check \"<what>\" '<js expression over d, true while it works>'… [--sensitive] | edit <id> [flags] | try [flags] | check <id> | on|off|remove|undo <id> | \
 actions | act <name> [args…] (boosts: the person's own changes to a site, kept and run by Tsubasa itself; scope: a site, site/path*, kind:recipe|article|product|video|discussion, or *) · upload <ref> <file>… (no picker shows) · dialog accept [text]|dismiss (a page's alert/confirm/prompt) · \

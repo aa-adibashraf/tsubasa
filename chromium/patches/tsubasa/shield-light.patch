@@ -1,0 +1,57 @@
+Index: src/chrome/browser/tsubasa/shield.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/shield.h
++++ src/chrome/browser/tsubasa/shield.h
+@@ -38,6 +38,7 @@ struct ShieldFunctions {
+   uint32_t (*danger)(const char* url);
+   void (*pass)(const char* url);
+   uint32_t (*on_for)(const char* url);
++  uint32_t (*ads)();  // whether it blocks ads at all; null in an older dylib
+ };
+ 
+ // Finds the shield's functions in Tsubasa's dylib (its dlopen handle); false when it's an older
+Index: src/chrome/browser/tsubasa/shield.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/shield.mm
++++ src/chrome/browser/tsubasa/shield.mm
+@@ -311,6 +311,11 @@ class ShieldThrottle : public content::N
+     if (danger == 0) {
+       return PROCEED;
+     }
++    if (navigation_handle()->IsInPrerenderedMainFrame()) {
++      // Loaded ahead of a click: showing it later runs no throttle. Given up here, the click loads
++      // it again and gets the warning.
++      return CANCEL_AND_IGNORE;
++    }
+     VLOG(1) << "tsubasa: shield warned about " << url.host() << (danger == 1 ? " (malware)" : " (phishing)");
+     return ThrottleCheckResult(BLOCK_REQUEST, net::ERR_BLOCKED_BY_CLIENT, WarningPage(url, danger));
+   }
+@@ -329,6 +334,7 @@ bool InstallShield(void* dylib) {
+   f.danger = reinterpret_cast<decltype(f.danger)>(dlsym(dylib, "tsubasa_shield_danger"));
+   f.pass = reinterpret_cast<decltype(f.pass)>(dlsym(dylib, "tsubasa_shield_pass"));
+   f.on_for = reinterpret_cast<decltype(f.on_for)>(dlsym(dylib, "tsubasa_shield_on_for"));
++  f.ads = reinterpret_cast<decltype(f.ads)>(dlsym(dylib, "tsubasa_shield_ads"));
+   if (!f.check || !f.cosmetic || !f.free_string || !f.danger || !f.pass || !f.on_for) {
+     return false;
+   }
+@@ -353,6 +359,11 @@ void MaybeProxyForShield(content::Browse
+       WatchForBoosts(contents);
+     }
+   }
++  // Ads aren't the shield's to block (uBlock Origin does it): requests go straight to the network
++  // service instead of through the browser process. Turned on, it's from the next page load.
++  if (g_shield->ads && !g_shield->ads()) {
++    return;
++  }
+   std::string top;
+   if (isolation_info.top_frame_origin() && !isolation_info.top_frame_origin()->opaque()) {
+     top = isolation_info.top_frame_origin()->GetURL().spec();
+@@ -392,7 +403,7 @@ void MaybeAddShieldThrottle(content::Nav
+   if (registry.GetNavigationHandle().IsInPrimaryMainFrame()) {
+     WatchForBoosts(registry.GetNavigationHandle().GetWebContents());
+   }
+-  if (g_shield && registry.GetNavigationHandle().IsInPrimaryMainFrame()) {
++  if (g_shield && (registry.GetNavigationHandle().IsInPrimaryMainFrame() || registry.GetNavigationHandle().IsInPrerenderedMainFrame())) {
+     registry.AddThrottle(std::make_unique<ShieldThrottle>(registry));
+   }
+ }

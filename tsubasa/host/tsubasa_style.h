@@ -51,6 +51,9 @@ CGFloat TsubasaGlassBleed(void);
 NSView* TsubasaMakeGlass(CGFloat radius, BOOL strong);
 NSView* TsubasaGlassContent(NSView* glass);
 void TsubasaSetGlassRadius(NSView* glass, CGFloat radius);
+// The glass's corners that sit in the window's (1 bottom left, 2 bottom right, 4 top left, 8 top right)
+// take `radius`, to be concentric with it (macOS 27; before it they keep the glass's own).
+void TsubasaSetGlassWindowCorners(NSView* glass, uint32_t corners, CGFloat radius);
 void TsubasaSetGlassTint(NSView* glass, NSColor* _Nullable tint);
 // A container that merges nearby glass (NSGlassEffectContainerView), or a
 // plain pass view before macOS 26. Add glass to TsubasaGlassContent of it.

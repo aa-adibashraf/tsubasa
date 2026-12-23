@@ -345,6 +345,7 @@ NSString* VisitWhen(double seconds) {
   [_content addSubview:_glass];
 
   _field = [[TsubasaPanelField alloc] initWithFrame:NSZeroRect];
+  _field.accessibilityLabel = @"Search or address";
   _field.bezeled = NO;
   _field.bordered = NO;
   _field.drawsBackground = NO;
@@ -367,7 +368,7 @@ NSString* VisitWhen(double seconds) {
   _chip.layer.cornerCurve = kCACornerCurveContinuous;
   [_content addSubview:_chip];
 
-  _scopes = [[TsubasaSegments alloc] initWithLabels:@[ @"All", @"Pages", @"Commands", @"History" ] height:32 width:0];
+  _scopes = [[TsubasaSegments alloc] initWithLabels:@[ @"All", @"Pages", @"Commands", @"History", @"Bookmarks" ] height:32 width:0];
   _scopes.onPick = ^(NSInteger scope) {
     TsubasaPanel* me = weak;
     if (!me) return;
@@ -673,8 +674,8 @@ NSString* VisitWhen(double seconds) {
     if (completed) [_field currentEditor].selectedRange = NSMakeRange(query.length, 0);
   }
   _completion = Str(tsubasa_core_panel_completion(core));
-  _rowInfo.resize(64);
-  _rowInfo.resize(tsubasa_core_panel_rows(core, _rowInfo.data(), 64));
+  _rowInfo.resize(400);
+  _rowInfo.resize(tsubasa_core_panel_rows(core, _rowInfo.data(), 400));
   [_scopes select:_info.scope animated:_shown];
   _scopes.hidden = _info.addr != 0;
   _field.placeholderString = _info.addr ? @"Type an address, or search" : @"Search pages, commands, or type an address";
@@ -1021,6 +1022,14 @@ NSString* VisitWhen(double seconds) {
   }
   if (_info.sel != _lastSel) {
     _lastSel = _info.sel;
+    // The typing stays in the field: VoiceOver says the row the arrows came to.
+    if (_shown && _info.sel < _rows.count && NSWorkspace.sharedWorkspace.voiceOverEnabled) {
+      NSString* said = _rows[_info.sel].accessibilityLabel;
+      if (said.length && _list.window) {
+        NSAccessibilityPostNotificationWithUserInfo(_list.window, NSAccessibilityAnnouncementRequestedNotification,
+                                                    @{NSAccessibilityAnnouncementKey : said, NSAccessibilityPriorityKey : @(NSAccessibilityPriorityHigh)});
+      }
+    }
     [self scrollSelectionVisible];
   }
 }
@@ -1288,7 +1297,7 @@ NSString* VisitWhen(double seconds) {
       });
     }
     if (r.kind == kTsubasaRowHistory) {
-      action(@"trash", @"Delete", Str(_info.preview_keys[2]), NO, ^{
+      action(@"trash", _info.scope == 4 ? @"Remove" : @"Delete", Str(_info.preview_keys[2]), NO, ^{
         TsubasaPanel* me = weak;
         if (!me) return;
         tsubasa_core_panel_delete(me->_host.core, row);

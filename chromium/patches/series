@@ -33,3 +33,17 @@ tsubasa/auth-session.patch
 tsubasa/link-menu.patch
 tsubasa/pip-place.patch
 tsubasa/duplicate-page.patch
+tsubasa/shield-light.patch
+tsubasa/preloading.patch
+tsubasa/auto-sleep.patch
+tsubasa/printing.patch
+tsubasa/bookmarks.patch
+tsubasa/private-windows.patch
+tsubasa/test-offscreen.patch
+tsubasa/no-tips.patch
+tsubasa/one-window.patch
+tsubasa/side-panels.patch
+tsubasa/extension-signin.patch
+tsubasa/hidden-chrome.patch
+tsubasa/cuttings.patch
+tsubasa/undo-close.patch

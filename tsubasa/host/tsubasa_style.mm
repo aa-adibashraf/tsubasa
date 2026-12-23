@@ -54,9 +54,15 @@ void TsubasaSetAppearance(NSView* view, const TsubasaLook& look) {
 }
 
 NSString* TsubasaLookKey(const TsubasaLook& look) {
-  return [NSString stringWithFormat:@"%u|%.3f|%.3f,%.3f,%.3f|%.3f,%.3f,%.3f|%u|%u|%u|%u,%.1f", look.dark, look.ui, look.fg.r, look.fg.g,
+  // Every page's tab and grip asks for the same look's, each time the lists change.
+  static TsubasaLook last;
+  static NSString* key;
+  if (key && !memcmp(&last, &look, sizeof look)) return key;
+  last = look;
+  key = [NSString stringWithFormat:@"%u|%.3f|%.3f,%.3f,%.3f|%.3f,%.3f,%.3f|%u|%u|%u|%u,%.1f", look.dark, look.ui, look.fg.r, look.fg.g,
                                     look.fg.b, look.accent.r, look.accent.g, look.accent.b, look.bar_top, look.window_buttons,
                                     look.tab_titles * 2 + look.ai_tab_titles, look.concentric, look.radius];
+  return key;
 }
 
 NSAppearance* TsubasaAppearance(const TsubasaLook& look) {
@@ -95,10 +101,41 @@ NSColor* TsubasaGlassTint(void) {
   return [NSColor colorWithWhite:0.03 alpha:0.5];
 }
 
+// Glass whose corners can differ (macOS 27's corner configurations): the ones in the window's
+// corners follow the window's.
+API_AVAILABLE(macos(26.0))
+@interface TsubasaGlassView : NSGlassEffectView
+@property(nonatomic) CGFloat windowRadius;        // 0: every corner is cornerRadius
+@property(nonatomic) uint32_t windowCorners;      // 1 bottom left, 2 bottom right, 4 top left, 8 top right
+@end
+@implementation TsubasaGlassView
+- (NSViewCornerConfiguration*)cornerConfiguration API_AVAILABLE(macos(27.0)) {
+  if (self.windowRadius <= 0 || !self.windowCorners) return [super cornerConfiguration];
+  auto at = ^(uint32_t corner) {
+    return [NSViewCornerRadius fixedRadius:self.windowCorners & corner ? self.windowRadius : self.cornerRadius];
+  };
+  // AppKit's top is where y is greatest: in a flipped view (the bar) that's the bottom.
+  const BOOL down = self.superview.isFlipped;
+  return [NSViewCornerConfiguration configurationWithTopLeftRadius:at(down ? 1 : 4) topRightRadius:at(down ? 2 : 8)
+                                                  bottomLeftRadius:at(down ? 4 : 1) bottomRightRadius:at(down ? 8 : 2)];
+}
+@end
+
+void TsubasaSetGlassWindowCorners(NSView* glass, uint32_t corners, CGFloat radius) {
+  if (@available(macOS 27.0, *)) {
+    if (![glass isKindOfClass:TsubasaGlassView.class]) return;
+    TsubasaGlassView* g = static_cast<TsubasaGlassView*>(glass);
+    if (g.windowCorners == corners && g.windowRadius == radius) return;
+    g.windowCorners = corners;
+    g.windowRadius = radius;
+    [g invalidateCornerConfiguration];
+  }
+}
+
 NSView* TsubasaMakeGlass(CGFloat radius, BOOL strong) {
   TsubasaPassView* content = [[TsubasaPassView alloc] initWithFrame:NSZeroRect];
   if (@available(macOS 26, *)) {
-    NSGlassEffectView* g = [[NSGlassEffectView alloc] initWithFrame:NSZeroRect];
+    NSGlassEffectView* g = [[TsubasaGlassView alloc] initWithFrame:NSZeroRect];
     g.cornerRadius = radius;
     g.contentView = content;
     if (strong) {
@@ -209,6 +246,33 @@ CATransform3D TsubasaScaleAboutCentre(CGSize size, CGFloat scale, CGFloat dy) {
 }
 @end
 
+// The words showing in a view: its labels, not a favicon's letter, a shortcut's keycaps or the words
+// of a control inside it.
+static void TsubasaWordsIn(NSView* view, NSMutableArray<NSString*>* out) {
+  for (NSView* v in view.subviews) {
+    if (v.hidden || [v isKindOfClass:TsubasaControl.class] || [v isKindOfClass:TsubasaFavicon.class] ||
+        [v.identifier isEqualToString:@"keycaps"]) {
+      continue;
+    }
+    if ([v isKindOfClass:NSTextField.class]) {
+      NSString* s = [((NSTextField*)v).stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+      if (s.length) [out addObject:s];
+    } else {
+      TsubasaWordsIn(v, out);
+    }
+  }
+}
+static void TsubasaControlsIn(NSView* view, NSMutableArray<TsubasaControl*>* out) {
+  for (NSView* v in view.subviews) {
+    if (v.hidden) continue;
+    if ([v isKindOfClass:TsubasaControl.class]) {
+      if (((TsubasaControl*)v).action) [out addObject:(TsubasaControl*)v];
+    } else {
+      TsubasaControlsIn(v, out);
+    }
+  }
+}
+
 @implementation TsubasaControl {
   BOOL _pressed;
 }
@@ -218,6 +282,7 @@ CATransform3D TsubasaScaleAboutCentre(CGSize size, CGFloat scale, CGFloat dy) {
     self.wantsLayer = YES;
     self.layer.cornerCurve = kCACornerCurveContinuous;
     _pressScale = 0.94;
+    self.accessibilityRole = NSAccessibilityButtonRole;
     _enabled = YES;
     _cornerRadius = 8;
     self.layer.cornerRadius = 8;
@@ -281,6 +346,62 @@ CATransform3D TsubasaScaleAboutCentre(CGSize size, CGFloat scale, CGFloat dy) {
   if (self.onHover) self.onHover(self, hovered);
 }
 
+// --- VoiceOver ---
+//
+// A control is a button, called by the label its owner gave it, else by the words in it, else by its
+// tooltip (without the shortcut at its end). The controls inside it are its actions.
+
+- (BOOL)isAccessibilityElement {
+  return self.action != nil;
+}
+- (BOOL)isAccessibilityEnabled {
+  return _enabled;
+}
+- (NSString*)accessibilityLabel {
+  NSString* given = [super accessibilityLabel];
+  if (given.length) return given;
+  NSMutableArray<NSString*>* words = [NSMutableArray array];
+  TsubasaWordsIn(self, words);
+  if (words.count) return [words componentsJoinedByString:@", "];
+  NSString* tip = [self.toolTip componentsSeparatedByString:@"\n"].firstObject;
+  const NSRange keys = [tip rangeOfString:@" (" options:NSBackwardsSearch];
+  return keys.location != NSNotFound && [tip hasSuffix:@")"] ? [tip substringToIndex:keys.location] : tip;
+}
+- (NSString*)accessibilityHelp {
+  return [self.toolTip isEqualToString:self.accessibilityLabel] ? nil : self.toolTip;
+}
+- (NSArray*)accessibilityChildren {
+  // Only what can be typed in (a name being changed).
+  NSMutableArray* fields = [NSMutableArray array];
+  for (NSView* v in self.subviews) {
+    if (!v.hidden && [v isKindOfClass:NSTextField.class] && ((NSTextField*)v).editable) [fields addObject:v];
+  }
+  return NSAccessibilityUnignoredChildren(fields);
+}
+- (BOOL)accessibilityPerformPress {
+  if (!_enabled || !self.action) return NO;
+  self.action(self);
+  return YES;
+}
+- (BOOL)accessibilityPerformShowMenu {
+  NSMenu* menu = self.menuProvider ? self.menuProvider() : nil;
+  if (!menu) return NO;
+  [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSMaxY(self.bounds)) inView:self];
+  return YES;
+}
+- (NSArray<NSAccessibilityCustomAction*>*)accessibilityCustomActions {
+  NSMutableArray<TsubasaControl*>* inner = [NSMutableArray array];
+  TsubasaControlsIn(self, inner);
+  NSMutableArray* actions = [NSMutableArray array];
+  for (TsubasaControl* c in inner) {
+    NSString* name = c.accessibilityLabel;
+    if (!name.length) continue;
+    __weak TsubasaControl* weak = c;
+    [actions addObject:[[NSAccessibilityCustomAction alloc] initWithName:name handler:^BOOL { return [weak accessibilityPerformPress]; }]];
+  }
+  return actions;
+}
+
 - (void)setPressed:(BOOL)pressed {
   if (pressed == _pressed) return;
   _pressed = pressed;
@@ -335,6 +456,13 @@ CATransform3D TsubasaScaleAboutCentre(CGSize size, CGFloat scale, CGFloat dy) {
   NSImageView* _image;
   NSTextField* _letter;
 }
+// A picture of what its row or tab already says.
+- (BOOL)isAccessibilityElement {
+  return NO;
+}
+- (NSArray*)accessibilityChildren {
+  return @[];
+}
 
 - (instancetype)initWithFrame:(NSRect)frame {
   if ((self = [super initWithFrame:frame])) {
@@ -384,6 +512,7 @@ CATransform3D TsubasaScaleAboutCentre(CGSize size, CGFloat scale, CGFloat dy) {
 
 NSView* TsubasaKeycaps(NSString* keys, const TsubasaLook& look, CGFloat height) {
   TsubasaPassView* row = [[TsubasaPassView alloc] initWithFrame:NSZeroRect];
+  row.identifier = @"keycaps";
   CGFloat x = 0;
   for (NSString* k in [keys componentsSeparatedByString:@" "]) {
     if (!k.length) continue;
@@ -464,6 +593,8 @@ BOOL TsubasaForgetForeignResponder(NSWindow* window) {
     TsubasaControl* c = [[TsubasaControl alloc] initWithFrame:NSMakeRect(x, inset, w, ih)];
     c.cornerRadius = ih / 2;
     c.pressScale = 0.96;
+    c.accessibilityRole = NSAccessibilityRadioButtonRole;
+    c.accessibilityValue = @NO;
     NSTextField* l = labels[i];
     const CGFloat lh = l.intrinsicContentSize.height;
     l.frame = NSMakeRect(0, (ih - lh) / 2, w, lh);
@@ -481,6 +612,8 @@ BOOL TsubasaForgetForeignResponder(NSWindow* window) {
   }
   _items = items;
   _labels = labels;
+  self.accessibilityElement = YES;
+  self.accessibilityRole = NSAccessibilityRadioGroupRole;
   self.frameSize = NSMakeSize(x + inset, h);
   _track.frame = self.bounds;
   _track.layer.cornerRadius = h / 2;
@@ -518,6 +651,7 @@ BOOL TsubasaForgetForeignResponder(NSWindow* window) {
   _selected = index;
   const NSRect to = _items[static_cast<NSUInteger>(index)].frame;
   for (NSUInteger i = 0; i < _labels.count; ++i) {
+    _items[i].accessibilityValue = @(static_cast<NSInteger>(i) == index);
     _labels[i].textColor = static_cast<NSInteger>(i) == index ? NSColor.labelColor : NSColor.secondaryLabelColor;
   }
   if (!animated || NSIsEmptyRect(_lens.frame)) {
