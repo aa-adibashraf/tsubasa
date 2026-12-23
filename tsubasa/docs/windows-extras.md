@@ -13,6 +13,7 @@ some of them (`src/bin/test_host`).
 | Kind | Asks | Answered or pushed |
 |---|---|---|
 | `script` | `{id, script}`: runs in the page, in Tsubasa's own world | `{id, result}` |
+| `translator` | `{id, script}`: the same in the translator's page (`chromium/extensions/translate`), which opens out of sight with the first one and goes some minutes after the last | `{id, result}`; null when there's no translator |
 | `page-script` | (no question: the host calls `tsubasa_win_page_script` as a page commits) | |
 | `protocol` | `{id, method, params}`: DevTools protocol on the page | `{id, result}` or `{id, error}`; `protocol-event` `{method, params}` |
 | `agent-tab` | `{working}`: runs as if seen while an agent is on it | |

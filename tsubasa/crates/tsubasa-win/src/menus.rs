@@ -145,6 +145,9 @@ impl State {
         if web && self.can("script") {
             m.push(Item::new("Reader", move |st| st.toggle_reader(id)).keyed("Ctrl+Alt+R").enabled(!asleep));
         }
+        if web && self.can_translate() {
+            m.push(Item::new(self.translate_words(id), move |st| st.toggle_translation(id)).enabled(!asleep));
+        }
         if web && self.can("print") {
             m.push(Item::new("Print\u{2026}", move |st| st.ask_host("print", id, json!({}))).keyed("Ctrl+P").enabled(!asleep));
         }

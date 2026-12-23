@@ -45,6 +45,7 @@ pub mod setup;
 pub mod shield;
 pub mod sys;
 pub mod titles;
+pub mod translate;
 pub mod ui;
 pub mod watches;
 pub mod win;

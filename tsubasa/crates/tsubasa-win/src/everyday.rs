@@ -41,6 +41,9 @@ pub struct Everyday {
     pub marked_at: HashMap<u64, String>,
     /// Pages with Reader on.
     pub reading: HashSet<u64>,
+    /// Pages shown translated, or on their way there (translate.rs): which go at it.
+    pub translated: HashMap<u64, u64>,
+    pub turns: u64,
     /// Whether pages are got ready ahead of a click (None: the browser hasn't said).
     pub preloads: Option<bool>,
     /// This is a private window: nothing of its pages is kept.
@@ -90,6 +93,16 @@ impl State {
     // --- Words in a grip ---
 
     pub fn note(&mut self, tab: u64, glyph: char, text: &str) { self.note_for(tab, glyph, text, 1.8, None) }
+
+    /// One that stays until the next (there is one, or half a minute's enough).
+    pub fn note_long(&mut self, tab: u64, glyph: char, text: &str) { self.note_for(tab, glyph, text, 30.0, None) }
+
+    /// A long note about something that stopped.
+    pub fn note_done(&mut self, tab: u64, glyph: char) {
+        if self.ev.note.as_ref().is_some_and(|n| n.tab == tab && n.glyph == glyph) {
+            self.ev.note = None;
+        }
+    }
 
     fn note_for(&mut self, tab: u64, glyph: char, text: &str, secs: f32, act: Option<Act>) {
         self.unease(crate::ui::key("note"));

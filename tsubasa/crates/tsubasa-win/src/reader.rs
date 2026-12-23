@@ -18,14 +18,16 @@ const SHEET: &str = "page.replaceSync('";
 /// The height of its look in the site card.
 pub const LOOK_H: f32 = 76.0;
 
-/// One of the Mac file's scripts, by the name it has there.
-fn script(name: &str) -> Option<&'static str> {
-    let at = MAC.split_once(&format!("NSString* const {name} = @"))?.1;
+/// One of a Mac file's scripts, by the name it has there.
+pub fn script_in(mac: &'static str, name: &str) -> Option<&'static str> {
+    let at = mac.split_once(&format!("NSString* const {name} = @"))?.1;
     match at.strip_prefix("R\"JS(") {
         Some(js) => js.split_once(")JS\"").map(|s| s.0),
         None => at.strip_prefix('"')?.split_once("\";").map(|s| s.0),
     }
 }
+
+fn script(name: &str) -> Option<&'static str> { script_in(MAC, name) }
 
 /// The look as saved, whole and within bounds.
 fn clean(v: &Value) -> Value {

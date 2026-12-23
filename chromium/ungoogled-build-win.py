@@ -14,6 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+REPO = Path(__file__).resolve().parents[1]
 root = Path(sys.argv[1]).resolve()
 sys.argv = [str(root / 'build.py')] + sys.argv[2:]
 sys.path.insert(0, str(root / 'ungoogled-chromium' / 'utils'))
@@ -68,6 +69,21 @@ def _substitute_then_tsubasa(regex_path, files_path, source_tree, cache):
         get_logger().info("Applying Tsubasa's patches after the substitution")
         _patches.apply_patches(_patches.generate_patches_from_series(Path(tp), resolve=True), Path(source_tree),
                                patch_bin_path=Path(source_tree) / 'third_party' / 'git' / 'usr' / 'bin' / 'patch.exe')
+        _brand(Path(source_tree))
+
+
+def _brand(src):
+    """Tsubasa's icons and its name in the interface's text (tsubasa/branding), over the patches."""
+    branding = REPO / 'tsubasa' / 'branding'
+    import shutil
+    for line in (branding / 'resources.txt').read_text(encoding='utf-8').splitlines():
+        if line.strip() and not line.startswith('#'):
+            what, to = line.split()
+            if (src / to).exists():
+                shutil.copyfile(branding / 'out' / what, src / to)
+    get_logger().info("Tsubasa's name in the interface's text")
+    subprocess.run([sys.executable, '-I', str(branding / 'name_substitution.py'), 'sub', str(src),
+                    '--backup', str(src.parent / 'namesubs.tar.gz')], check=True)
 
 
 domain_substitution.apply_substitution = _substitute_then_tsubasa

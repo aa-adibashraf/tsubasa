@@ -123,9 +123,6 @@ if (-not $SkipChromium) {
     exit 0
   }
 
-  # Not yet: Tsubasa's names in the UI strings and its icons (tsubasa/branding, as on macOS) go in
-  # between the patches and the compile; build.py runs both in one go, so a first build keeps
-  # Chromium's strings.
 }
 
 Step "tsubasa_win.dll (release)"
@@ -136,6 +133,11 @@ if ($out) {
   Copy-Item (Join-Path $repo "tsubasa\target\release\tsubasa_win.dll") $out.FullName -Force
   Copy-Item (Join-Path $repo "tsubasa\target\release\tsubasa.exe") $out.FullName -Force
   Write-Host "Tsubasa: $($out.FullName)\chrome.exe (finds tsubasa_win.dll beside it; --tsubasa-plain for plain Chromium)"
+  if (-not $SkipChromium) {
+    Step "the installer"
+    & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "installer-win.ps1") -Src (Join-Path $ug "build\src") -Jobs $(if ($Jobs -gt 0) { $Jobs } else { 6 })
+    if ($LASTEXITCODE -ne 0) { Fail "the installer" }
+  }
 } else {
   Write-Host "chrome.exe not found under $ug\build\src\out: copy tsubasa\target\release\tsubasa_win.dll beside it, or pass --tsubasa-ui=<path>"
 }

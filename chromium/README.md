@@ -35,10 +35,17 @@ any script at another tree, such as a new Chromium version prepared beside the c
 
 `chromium/ungoogled-build-win.ps1` clones ungoogled-chromium-windows (Chromium 158 for now, with
 `patches/chromium-158`'s versions of the patches that differ), appends this `series` to its own,
-runs its `build.py` and puts `tsubasa_win.dll` and `tsubasa.exe` beside `chrome.exe`. Needs Visual
+puts in Tsubasa's name and icons (below), runs its `build.py`, puts `tsubasa_win.dll` and
+`tsubasa.exe` beside `chrome.exe`, and makes the installer. Needs Visual
 Studio 2022's C++ tools and about 120 GB, on a fast disk if there is one (linking `chrome.dll` reads
 all of it). The interface itself is `tsubasa/crates/tsubasa-win` (`tsubasa/scripts/win.ps1`): a
 change to it alone needs only its DLL copied again.
+
+`chromium/installer-win.ps1` makes `TsubasaSetup.exe` from a built tree: Chromium's own installer, with
+Tsubasa's files (`chrome.release`) and an identity of its own (`install_static/chromium_install_modes.h`:
+`TsubasaHTM`, `%LOCALAPPDATA%\Tsubasa`), so it never shares a folder, a profile or a default-browser
+entry with another Chromium. It installs for one person, without an administrator, and shows up in
+Settings > Apps > Default apps; run a newer one to update. It isn't signed.
 
 After editing the Chromium tree, `python chromium/sync-windows-patch.py <src>` writes the edits back
 to `patches/tsubasa/windows-host.patch` (`--save-base <file>` before a Chromium file's first edit).
@@ -58,7 +65,8 @@ these in place):
 3. **Built-in extensions.** These aren't compiled in. `chrome/browser/tsubasa/builtin_extensions.mm`
    loads them as component extensions from the app's `Contents/Resources/tsubasa-extensions/`, or,
    for a dev build, from `$TSUBASA_EXTENSIONS_DIR` (`ug run` sets it to
-   `$TSUBASA_WORK/chromium/tsubasa-extensions`):
+   `$TSUBASA_WORK/chromium/tsubasa-extensions`). On Windows, `builtin_extensions_win.cc` loads
+   `webstore` and `pip` from `tsubasa-extensions` beside `chrome.dll` (no uBlock: the shield does that):
    - `webstore/` and `pip/`: this repo's `chromium/extensions/`. Link them into the folder.
    - `ublock/`: uBlock Origin (GPL-3.0), a release of imputnet's fork, with the filter lists'
      update addresses pointing at uBlock's own sources. Keep the manifest's `key` when updating it,

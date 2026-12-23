@@ -84,9 +84,21 @@ impl State {
         self.ask_host("script", tab, json!({"id": id, "script": js}));
     }
 
+    /// The same in the browser's translator (translate.rs).
+    pub fn run_in_translator(&mut self, js: &str, done: impl FnOnce(&mut State, Value) + 'static) {
+        if !self.can("translator") {
+            done(self, Value::Null);
+            return;
+        }
+        self.ex.next += 1;
+        let id = self.ex.next;
+        self.ex.waiting.insert(id, Box::new(done));
+        self.ask_host("translator", 0, json!({"id": id, "script": js}));
+    }
+
     pub fn answered(&mut self, what: &str, tab: u64, v: Value) {
         match what {
-            "script" => {
+            "script" | "translator" => {
                 if let Some(f) = v["id"].as_u64().and_then(|id| self.ex.waiting.remove(&id)) {
                     f(self, v.get("result").cloned().unwrap_or(Value::Null));
                 }
@@ -189,6 +201,7 @@ impl State {
         self.ev.marks.remove(&tab);
         self.ev.marked_at.remove(&tab);
         self.ev.reading.remove(&tab);
+        self.ev.translated.remove(&tab);
         self.ex.held.remove(&tab);
         self.ex.blocked.remove(&tab);
         self.ex.developer.remove(&tab);

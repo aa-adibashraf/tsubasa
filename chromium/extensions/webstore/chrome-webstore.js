@@ -11,11 +11,15 @@
   // the banner comes back.
   const SWITCH_NAG_SELECTOR =
       'main section div:has(> div > div > button[jslog^="276336;"])';
+  // "Switch to Chrome?" and the like, from Google's own header: a frame laid over the page.
+  const CALLOUT_SELECTOR = 'header iframe[name="callout"]';
   const CHROME_NAME_REGEX = /\b(?:Google\s)?Chrome\b/;
 
   const removeChromeNags = () => {
     document.querySelector(PROMO_POPUP_SELECTOR)?.remove();
     document.querySelector(SWITCH_NAG_SELECTOR)?.remove();
+    // (Hidden, not removed: the header's script goes on with it.)
+    document.querySelector(CALLOUT_SELECTOR)?.parentElement.style.setProperty('display', 'none', 'important');
   };
 
   const replaceDownloadButtonText = (el) => {

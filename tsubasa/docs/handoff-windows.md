@@ -340,6 +340,14 @@ Not yet: page translation, Tsubasa's own file picker. The core offers their comm
 Left out: Apple Passwords, Touch ID passkeys, Sign in with Apple, Apple Intelligence titles, Sparkle.
 Still different: there's no update check.
 
+### Installing it
+
+`chromium\installer-win.ps1` makes `TsubasaSetup.exe` from a built tree (`chromium/README.md`). Installed,
+`chrome.exe` is in `%LOCALAPPDATA%\Tsubasa\Application` and everything else in the version's folder under it,
+`tsubasa_win.dll` too: it's looked for beside `chrome.dll`. Pages, logins and the store are in
+`%LOCALAPPDATA%\Tsubasa\User Data`; a build run from its own folder uses that too, unless it's given
+`--user-data-dir`. Tests must give it.
+
 The panel's own window (`search.rs`) and the mini window (`mini.rs`) are each a `Pane`: a topmost
 window with a layer and hits of its own. `State::through` puts its size and hits in the browser
 window's place while the same drawing and clicking code runs. The mini window's page keeps its column,

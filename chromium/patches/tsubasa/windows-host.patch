@@ -2,7 +2,7 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
 ===================================================================
 --- src.orig/chrome/browser/tsubasa/BUILD.gn
 +++ src/chrome/browser/tsubasa/BUILD.gn
-@@ -4,8 +4,76 @@
+@@ -4,8 +4,83 @@
  # Tsubasa's own browser-process code: Tsubasa's window over a Chrome browser window
  # (Phase 1), and Phase 0's window-less pages and surface exporter. Tsubasa's UI
  # itself is libtsubasa_mac.dylib (tsubasa/host/), loaded at run time (--tsubasa-ui).
@@ -14,6 +14,8 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
 +if (is_win) {
 +  source_set("tsubasa") {
 +    sources = [
++      "builtin_extensions.h",
++      "builtin_extensions_win.cc",
 +      "cuttings.h",
 +      "cuttings_win.cc",
 +      "cuttings_win.h",
@@ -32,12 +34,15 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
 +      "shield.h",
 +      "shield_win.cc",
 +      "side_panel_hook.h",
++      "translate_win.cc",
++      "translate_win.h",
 +      "tsubasa_win.h",
 +      "window_hook.h",
 +    ]
 +    deps = [
 +      "//base",
 +      "//base:i18n",
++      "//chrome/browser/extensions",
 +      "//chrome/browser/profiles:profile",
 +      "//components/bookmarks/browser",
 +      "//components/favicon/content",
@@ -55,6 +60,8 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
 +      "//components/viz/common",
 +      "//components/zoom",
 +      "//content/public/browser",
++      "//extensions/browser",
++      "//extensions/common",
 +      "//mojo/public/cpp/bindings",
 +      "//net",
 +      "//services/media_session/public/cpp",
@@ -80,7 +87,7 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
  source_set("tsubasa") {
    sources = [
      "agent_input.h",
-@@ -81,3 +149,4 @@
+@@ -81,3 +156,4 @@
      "QuartzCore.framework",
    ]
  }
@@ -118,7 +125,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/page_host_win.cc
-@@ -0,0 +1,2332 @@
+@@ -0,0 +1,2338 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +//
@@ -188,6 +195,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "chrome/browser/search_engines/template_url_service_factory.h"
 +#include "chrome/browser/sessions/tab_restore_service_factory.h"
 +#include "chrome/browser/devtools/devtools_window.h"
++#include "chrome/browser/tsubasa/builtin_extensions.h"
 +#include "chrome/browser/tsubasa/cuttings.h"
 +#include "chrome/browser/tsubasa/cuttings_win.h"
 +#include "chrome/browser/tsubasa/devtools_hook.h"
@@ -199,6 +207,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "chrome/browser/tsubasa/real_opener.h"
 +#include "chrome/browser/tsubasa/shield.h"
 +#include "chrome/browser/tsubasa/side_panel_hook.h"
++#include "chrome/browser/tsubasa/translate_win.h"
 +#include "chrome/browser/tsubasa/tsubasa_win.h"
 +#include "chrome/browser/tsubasa/window_hook.h"
 +#include "chrome/browser/ui/browser_live_tab_context.h"
@@ -500,8 +509,9 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  if (cl.HasSwitch(kUiSwitch)) {
 +    return cl.GetSwitchValuePath(kUiSwitch);
 +  }
++  // Beside chrome.dll: installed, that's the version's folder, under chrome.exe's.
 +  base::FilePath dir;
-+  if (!base::PathService::Get(base::DIR_EXE, &dir)) {
++  if (!base::PathService::Get(base::DIR_MODULE, &dir)) {
 +    return base::FilePath();
 +  }
 +  const base::FilePath dll = dir.Append(FILE_PATH_LITERAL("tsubasa_win.dll"));
@@ -1023,6 +1033,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +    } else {
 +      api_.open_store(win_, profile_->GetPath().AppendASCII("Tsubasa.sqlite").AsUTF8Unsafe().c_str());
 +      EnsureSearchEngine(profile_);
++      LoadBuiltinExtensions(profile_);
 +    }
 +    api_.show(win_, 0);
 +    // Chrome's bubbles (passwords, translate, a bookmark, site info, the extensions menu and
@@ -1886,6 +1897,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +      ::ShowWindow(top, SW_HIDE);
 +    }
 +    DropPieces();
++    DropTranslator();
 +    profile_keep_alive_.reset();
 +    keep_alive_.reset();
 +    chrome::AttemptExit();
@@ -2055,6 +2067,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +      return;
 +    }
 +    DropPieces();
++    DropTranslator();
 +    placeholder_ = nullptr;
 +    model_ = nullptr;
 +    browser_ = nullptr;
@@ -2869,7 +2882,7 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/extras_win.cc
-@@ -0,0 +1,1046 @@
+@@ -0,0 +1,1051 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +
@@ -2920,6 +2933,7 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +#include "chrome/browser/ui/tabs/tab_strip_model.h"
 +#include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
 +#include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
++#include "chrome/browser/tsubasa/translate_win.h"
 +#include "chrome/common/chrome_isolated_world_ids.h"
 +#include "chrome/common/pref_names.h"
 +#include "chrome/common/webui_url_constants.h"
@@ -3032,7 +3046,7 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +    "script,site,zoom,permission,media,downloads,download,extensions,extension,engines,engine,developer,"
 +    "import-sources,import,icon,snapshot,shield,shield-off,hover,duplicate,pip,page-script,protocol,agent-tab,"
 +    "links,open-app,undo-close,close-quiet,bookmark,bookmarks,remove-bookmark,print,private-window,may-sleep,"
-+    "preload,side,piece";
++    "preload,side,piece,translator";
 +
 +// --- An agent's DevTools protocol session on a tab ---
 +
@@ -3555,16 +3569,20 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +  }
 +  content::WebContents* contents = tab ? ui_.contents.Run(tab) : nullptr;
 +
-+  if (what == "script") {
++  if (what == "script" || what == "translator") {
 +    base::Value id = q.Find("id") ? q.Find("id")->Clone() : base::Value();
 +    auto reply = base::BindOnce(
-+        [](base::WeakPtr<ExtrasWin> self, uint64_t tab, base::Value id, base::Value result) {
++        [](base::WeakPtr<ExtrasWin> self, std::string what, uint64_t tab, base::Value id, base::Value result) {
 +          if (self) {
-+            self->Answer("script", tab,
++            self->Answer(what.c_str(), tab,
 +                         base::Value(base::DictValue().Set("id", std::move(id)).Set("result", std::move(result))));
 +          }
 +        },
-+        weak_factory_.GetWeakPtr(), tab, std::move(id));
++        weak_factory_.GetWeakPtr(), std::string(what), tab, std::move(id));
++    if (what == "translator") {
++      RunInTranslator(profile_, StringOf(q, "script"), std::move(reply));
++      return;
++    }
 +    if (!contents || !contents->GetPrimaryMainFrame()->IsRenderFrameLive()) {
 +      std::move(reply).Run(base::Value());
 +      return;
@@ -5576,3 +5594,397 @@ Index: src/chrome/browser/tsubasa/cuttings_win.h
 +}  // namespace tsubasa
 +
 +#endif  // CHROME_BROWSER_TSUBASA_CUTTINGS_WIN_H_
+Index: src/chrome/install_static/chromium_install_modes.h
+===================================================================
+--- src.orig/chrome/install_static/chromium_install_modes.h
++++ src/chrome/install_static/chromium_install_modes.h
+@@ -2,7 +2,8 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-// Brand-specific types and constants for Chromium.
++// Brand-specific types and constants for Tsubasa: names and ids of its own, so it installs
++// beside Chromium (and browsers made from it) without sharing a folder, a profile or a ProgID.
+ 
+ #ifndef CHROME_INSTALL_STATIC_CHROMIUM_INSTALL_MODES_H_
+ #define CHROME_INSTALL_STATIC_CHROMIUM_INSTALL_MODES_H_
+@@ -21,7 +22,7 @@
+ 
+ // The brand-specific product name to be included as a component of the install
+ // and user data directory paths.
+-inline constexpr wchar_t kProductPathName[] = L"Chromium";
++inline constexpr wchar_t kProductPathName[] = L"Tsubasa";
+ 
+ // The brand-specific safe browsing client name.
+ inline constexpr char kSafeBrowsingName[] = "chromium";
+@@ -54,23 +55,23 @@
+         .logo_suffix = L"",  // No logo suffix for the primary install mode.
+         .app_guid =
+             L"",  // Empty app_guid since no integration with Google Update.
+-        .base_app_name = L"Chromium",              // A distinct base_app_name.
+-        .base_app_id = L"Chromium",                // A distinct base_app_id.
+-        .browser_prog_id_prefix = L"ChromiumHTM",  // Browser ProgID prefix.
++        .base_app_name = L"Tsubasa",              // A distinct base_app_name.
++        .base_app_id = L"Tsubasa",                // A distinct base_app_id.
++        .browser_prog_id_prefix = L"TsubasaHTM",  // Browser ProgID prefix.
+         .browser_prog_id_description =
+-            L"Chromium HTML Document",  // Browser ProgID description.
+-        .direct_launch_url_scheme = "chromium",
+-        .pdf_prog_id_prefix = L"ChromiumPDF",  // PDF ProgID prefix.
++            L"Tsubasa HTML Document",  // Browser ProgID description.
++        .direct_launch_url_scheme = "tsubasa",
++        .pdf_prog_id_prefix = L"TsubasaPDF",  // PDF ProgID prefix.
+         .pdf_prog_id_description =
+-            L"Chromium PDF Document",  // PDF ProgID description.
++            L"Tsubasa PDF Document",  // PDF ProgID description.
+         .active_setup_guid =
+-            L"{7D2B3E1D-D096-4594-9D8F-A6667F12E0AC}",  // Active Setup
++            L"{461378EC-CF9F-4A70-B886-8B06A7591DB9}",  // Active Setup
+                                                         // GUID.
+-        .toast_activator_clsid = {0x635EFA6F,
+-                                  0x08D6,
+-                                  0x4EC9,
+-                                  {0xBD, 0x14, 0x8A, 0x0F, 0xDE, 0x97, 0x51,
+-                                   0x59}},  // Toast Activator CLSID.
++        .toast_activator_clsid = {0x0A50B346,
++                                  0x343C,
++                                  0x4CE8,
++                                  {0x9C, 0xE2, 0x54, 0xB4, 0x65, 0x6B, 0x4F,
++                                   0x76}},  // Toast Activator CLSID.
+         .elevator_clsid = {0xD133B120,
+                            0x6DB4,
+                            0x4D6B,
+@@ -98,7 +99,8 @@
+         .default_channel_name =
+             L"",  // Empty default channel name since no update integration.
+         .channel_strategy = ChannelStrategy::UNSUPPORTED,
+-        .supports_system_level = true,  // Supports system-level installs.
++        // For one person only: the services a system-level install registers have Chromium's ids.
++        .supports_system_level = false,
+         .supports_set_as_default_browser =
+             true,  // Supports in-product set as default browser UX.
+         .app_icon_resource_index =
+@@ -109,9 +111,9 @@
+         .pdf_doc_icon_resource_index =
+             icon_resources::kPDFDocIndex,  // PDF doc icon resource index.
+         .sandbox_sid_prefix =
+-            L"S-1-15-2-3251537155-1984446955-2931258699-841473695-"
+-            L"1938553385-"
+-            L"924012148-",  // App container sid prefix for sandbox.
++            L"S-1-15-2-4165172327-4188176674-1817931844-239775805-"
++            L"3787630906-"
++            L"3738612921-",  // App container sid prefix for sandbox.
+     },
+ });
+ 
+Index: src/chrome/installer/mini_installer/chrome.release
+===================================================================
+--- src.orig/chrome/installer/mini_installer/chrome.release
++++ src/chrome/installer/mini_installer/chrome.release
+@@ -34,6 +34,8 @@
+ notification_helper.exe: %(VersionDir)s\
+ optimization_guide_internal.dll: %(VersionDir)s\
+ resources.pak: %(VersionDir)s\
++tsubasa.exe: %(VersionDir)s\
++tsubasa_win.dll: %(VersionDir)s\
+ vk_swiftshader.dll: %(VersionDir)s\
+ vk_swiftshader_icd.json: %(VersionDir)s\
+ vulkan-1.dll: %(VersionDir)s\
+@@ -43,6 +45,9 @@
+ #
+ Extensions\*.*: %(VersionDir)s\Extensions\
+ locales\*.pak: %(VersionDir)s\Locales
++tsubasa-extensions\pip\*.*: %(VersionDir)s\tsubasa-extensions\pip\
++tsubasa-extensions\translate\*.*: %(VersionDir)s\tsubasa-extensions\translate\
++tsubasa-extensions\webstore\*.*: %(VersionDir)s\tsubasa-extensions\webstore\
+ 
+ #
+ # VisualElements sub-dir.
+Index: src/chrome/installer/mini_installer/mini_installer_constants.cc
+===================================================================
+--- src.orig/chrome/installer/mini_installer/mini_installer_constants.cc
++++ src/chrome/installer/mini_installer/mini_installer_constants.cc
+@@ -68,12 +68,12 @@
+ #else
+ // The path to the key containing each app's Clients registry key.
+ // No trailing slash on this one because the app's GUID is not appended.
+-const wchar_t kClientsKeyBase[] = L"Software\\Chromium";
++const wchar_t kClientsKeyBase[] = L"Software\\Tsubasa";
+ // The path to the key containing each app's Client State registry key.
+ // No trailing slash on this one because the app's GUID is not appended.
+-const wchar_t kClientStateKeyBase[] = L"Software\\Chromium";
++const wchar_t kClientStateKeyBase[] = L"Software\\Tsubasa";
+ // The path to the key in which kCleanupRegistryValue is found.
+-const wchar_t kCleanupRegistryKey[] = L"Software\\Chromium";
++const wchar_t kCleanupRegistryKey[] = L"Software\\Tsubasa";
+ #endif
+ 
+ }  // namespace mini_installer
+Index: src/chrome/installer/setup/setup_util.cc
+===================================================================
+--- src.orig/chrome/installer/setup/setup_util.cc
++++ src/chrome/installer/setup/setup_util.cc
+@@ -74,8 +74,7 @@
+   std::wstring path(install_static::GetClientsKeyPath(
+       L"{4DC8B4CA-1BDA-483e-B5FA-D3C12E15B62D}"));
+ #else
+-  // Assume that non-Google is Chromium branding.
+-  std::wstring path(L"Software\\Chromium Binaries");
++  std::wstring path(L"Software\\Tsubasa Binaries");
+ #endif
+   installer::DeleteRegistryKey(installer_state.root_key(), path,
+                                KEY_WOW64_32KEY);
+Index: src/chrome/installer/setup/uninstall.cc
+===================================================================
+--- src.orig/chrome/installer/setup/uninstall.cc
++++ src/chrome/installer/setup/uninstall.cc
+@@ -782,7 +782,7 @@
+ #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+   const wchar_t kChromeExtProgId[] = L"ChromeExt";
+ #else
+-  const wchar_t kChromeExtProgId[] = L"ChromiumExt";
++  const wchar_t kChromeExtProgId[] = L"TsubasaExt";
+ #endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING
+ 
+   HKEY roots[] = {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER};
+Index: src/chrome/browser/tsubasa/builtin_extensions_win.cc
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/builtin_extensions_win.cc
+@@ -0,0 +1,90 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++// builtin_extensions.mm for Windows: the Web Store's fixups, the picture in picture button and
++// the page translator (translate_win.cc), from tsubasa-extensions beside chrome.dll. (No uBlock here: the shield blocks ads by itself.)
++
++#include <stdlib.h>
++
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/logging.h"
++#include "base/memory/weak_ptr.h"
++#include "base/one_shot_event.h"
++#include "base/path_service.h"
++#include "base/task/thread_pool.h"
++#include "base/values.h"
++#include "chrome/browser/extensions/component_loader.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/tsubasa/builtin_extensions.h"
++#include "extensions/browser/extension_system.h"
++
++namespace tsubasa {
++namespace {
++
++struct Manifest {
++  base::FilePath root;
++  std::optional<base::DictValue> manifest;
++};
++
++// Off the UI thread.
++std::vector<Manifest> ReadManifests() {
++  std::vector<Manifest> out;
++  base::FilePath dir;
++  if (!base::PathService::Get(base::DIR_MODULE, &dir)) {
++    return out;
++  }
++  for (const wchar_t* name : {L"webstore", L"pip", L"translate"}) {
++    const base::FilePath root = dir.Append(L"tsubasa-extensions").Append(name);
++    std::string json;
++    if (!base::ReadFileToString(root.Append(L"manifest.json"), &json)) {
++      LOG(WARNING) << "tsubasa: no built-in extension at " << root;
++      continue;
++    }
++    std::optional<base::DictValue> manifest = base::JSONReader::ReadDict(json, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
++    if (!manifest) {
++      LOG(WARNING) << "tsubasa: unreadable manifest in " << root;
++      continue;
++    }
++    out.push_back({root, std::move(manifest)});
++  }
++  return out;
++}
++
++void Add(base::WeakPtr<Profile> weak, std::vector<Manifest> manifests) {
++  Profile* profile = weak.get();
++  extensions::ComponentLoader* loader = profile ? extensions::ComponentLoader::Get(profile) : nullptr;
++  if (!loader) {
++    return;
++  }
++  for (Manifest& m : manifests) {
++    if (loader->Add(std::move(*m.manifest), m.root).empty()) {
++      LOG(WARNING) << "tsubasa: built-in extension refused: " << m.root;
++    }
++  }
++}
++
++void Read(base::WeakPtr<Profile> weak) {
++  base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++                                               base::BindOnce(&ReadManifests), base::BindOnce(&Add, weak));
++}
++
++}  // namespace
++
++void LoadBuiltinExtensions(Profile* profile) {
++  if (getenv("TSUBASA_NO_BUILTIN_EXTENSIONS")) {
++    return;  // debugging: without them
++  }
++  if (extensions::ExtensionSystem* system = extensions::ExtensionSystem::Get(profile)) {
++    system->ready().Post(FROM_HERE, base::BindOnce(&Read, profile->GetWeakPtr()));
++  }
++}
++
++}  // namespace tsubasa
+Index: src/chrome/browser/tsubasa/translate_win.cc
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/translate_win.cc
+@@ -0,0 +1,109 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#include "chrome/browser/tsubasa/translate_win.h"
++
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/extensions/chrome_extension_web_contents_observer.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "extensions/browser/extension_registry.h"
++#include "url/gurl.h"
++
++namespace tsubasa {
++namespace {
++
++// tsubasa-extensions/translate's id (its manifest's key).
++constexpr char kExtension[] = "mfobjkflnhbkdhbbilhfcoeaffmimfjg";
++constexpr base::TimeDelta kKeep = base::Minutes(4);
++
++using Done = base::OnceCallback<void(base::Value)>;
++
++class Translator : public content::WebContentsObserver {
++ public:
++  explicit Translator(Profile* profile)
++      : contents_(content::WebContents::Create(content::WebContents::CreateParams(profile))) {
++    Observe(contents_.get());
++    extensions::ChromeExtensionWebContentsObserver::CreateForWebContents(contents_.get());
++    contents_->GetController().LoadURL(GURL(std::string("chrome-extension://") + kExtension + "/translate.html"),
++                                       content::Referrer(), ui::PAGE_TRANSITION_AUTO_TOPLEVEL, std::string());
++  }
++  ~Translator() override {
++    Observe(nullptr);
++    for (auto& [script, done] : waiting_) {
++      std::move(done).Run(base::Value());
++    }
++  }
++
++  void Run(std::string script, Done done) {
++    unused_.Start(FROM_HERE, kKeep, base::BindOnce([] { DropTranslator(); }));
++    if (!loaded_) {
++      waiting_.emplace_back(std::move(script), std::move(done));
++      return;
++    }
++    content::RenderFrameHost* frame = contents_->GetPrimaryMainFrame();
++    if (!frame || !frame->IsRenderFrameLive()) {
++      std::move(done).Run(base::Value());
++      return;
++    }
++    frame->ExecuteJavaScriptInIsolatedWorld(base::UTF8ToUTF16(script), std::move(done), ISOLATED_WORLD_ID_CHROME_INTERNAL);
++  }
++
++ private:
++  // content::WebContentsObserver:
++  void DocumentOnLoadCompletedInPrimaryMainFrame() override {
++    loaded_ = true;
++    for (auto& [script, done] : std::exchange(waiting_, {})) {
++      Run(std::move(script), std::move(done));
++    }
++  }
++  void PrimaryMainFrameRenderProcessGone(base::TerminationStatus) override {
++    // (Out of memory, say. The next script starts another.)
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce(&DropTranslator));
++  }
++
++  std::unique_ptr<content::WebContents> contents_;
++  bool loaded_ = false;
++  std::vector<std::pair<std::string, Done>> waiting_;
++  base::OneShotTimer unused_;
++};
++
++std::unique_ptr<Translator>& Current() {
++  static base::NoDestructor<std::unique_ptr<Translator>> translator;
++  return *translator;
++}
++
++}  // namespace
++
++void RunInTranslator(Profile* profile, std::string script, Done done) {
++  if (!Current()) {
++    // A private window's pages go through the same one: it keeps nothing of theirs.
++    profile = profile ? profile->GetOriginalProfile() : nullptr;
++    if (!profile || !extensions::ExtensionRegistry::Get(profile)->enabled_extensions().Contains(kExtension)) {
++      std::move(done).Run(base::Value());
++      return;
++    }
++    Current() = std::make_unique<Translator>(profile);
++  }
++  Current()->Run(std::move(script), std::move(done));
++}
++
++void DropTranslator() {
++  // (Out of the global first: what's still waiting is answered as it goes.)
++  std::unique_ptr<Translator> gone = std::move(Current());
++}
++
++}  // namespace tsubasa
+Index: src/chrome/browser/tsubasa/translate_win.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/translate_win.h
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#ifndef CHROME_BROWSER_TSUBASA_TRANSLATE_WIN_H_
++#define CHROME_BROWSER_TSUBASA_TRANSLATE_WIN_H_
++
++#include <string>
++
++#include "base/functional/callback.h"
++#include "base/values.h"
++
++class Profile;
++
++namespace tsubasa {
++
++// Runs `script` in the translator: the page of a built-in extension (tsubasa-extensions/translate),
++// kept out of sight, where pages' text is translated on this PC. It's opened by the first script and
++// let go of (its memory with it) a few minutes after the last. `done` gets the script's result, or
++// nothing when there's no translator.
++void RunInTranslator(Profile* profile, std::string script, base::OnceCallback<void(base::Value)> done);
++
++// Lets go of it now: Tsubasa is closing.
++void DropTranslator();
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_TRANSLATE_WIN_H_

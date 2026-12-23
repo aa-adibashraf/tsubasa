@@ -953,6 +953,7 @@ impl Win {
             // -1: done loading (-2: only the title or address changed).
             if (-1.5..0.0).contains(&loading) {
                 st.page_loaded(tab);
+                st.check_translated(tab);
                 st.boosts_loaded(tab, true);
             } else if url.is_some() {
                 // The same page at another address (a site that moves about by script).

@@ -102,6 +102,13 @@ impl State {
         if web && self.can("script") {
             t.push(Tile { glyph: '\u{E8A5}', word: "Reader".into(), lit: self.ev.reading.contains(&id), name: "site/reader", act: Rc::new(move |st| st.toggle_reader(id)) });
         }
+        if web && self.can_translate() {
+            let on = self.ev.translated.contains_key(&id);
+            t.push(Tile { glyph: '\u{F2B7}', word: if on { "Original" } else { "Translate" }.into(), lit: on, name: "site/translate", act: Rc::new(move |st| {
+                st.close_pop();
+                st.toggle_translation(id);
+            }) });
+        }
         t.push(Tile { glyph: '\u{E8A7}', word: "Pop out".into(), lit: false, name: "site/out", act: Rc::new(move |st| {
             st.close_pop();
             st.core.tab_float(id, 2);
