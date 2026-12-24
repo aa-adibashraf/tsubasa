@@ -566,10 +566,10 @@ NSMenuItem* TsubasaMenuItem(NSString* title, NSString* _Nullable symbol, void (^
 void TsubasaStartDownloads(NSString* folder, id<TsubasaViewsHost> host, id<TsubasaWindowDelegate> _Nullable browser);
 BOOL TsubasaDownloadsOn(id<TsubasaViewsHost> host);
 void TsubasaSaveDownloads(void);  // at quit: waits for the disk
-// The browser's own downloads changed: shown with Tsubasa's, and large ones taken over.
 void TsubasaBrowserRenames(uint32_t download, NSString* name);  // it's being asked to call one that
 NSString* _Nullable TsubasaFolderForDownload(NSDictionary<NSString*, NSString*>* file);
 BOOL TsubasaDownloadLink(id<TsubasaViewsHost> host, NSString* url, TsubasaTab tab, BOOL start);
+// The browser's own downloads changed: shown with Tsubasa's, and large ones taken over.
 void TsubasaBrowserDownloads(id<TsubasaViewsHost> host, NSArray<NSDictionary<NSString*, id>*>* downloads);
 NSUInteger TsubasaDownloadsInTheAir(double* _Nullable progress);
 void TsubasaDownloadNotified(long long item);  // its notification was clicked
@@ -592,6 +592,10 @@ CGFloat TsubasaFillDownloadsGlance(id<TsubasaViewsHost> host, NSView* root, void
 // Links on a pasteboard (dropped on the bar's button), or nil.
 NSString* _Nullable TsubasaDroppedLinks(NSPasteboard* board);
 NSString* TsubasaDownloadsTest(NSString* act);
+// Agents (`tsubasa downloads …`): the list, waiting, pausing, resuming and cancelling; and new ones, from
+// `tab`'s page (0: none), `how` with any of @"name", @"sum", @"at" (as TsubasaFlights' add:).
+void TsubasaAgentDownloads(NSArray<NSString*>* args, NSString* agent, void (^ok)(NSString* out), void (^fail)(NSString* error));
+void TsubasaAgentAddDownloads(NSArray<NSString*>* urls, NSDictionary<NSString*, id>* how, TsubasaTab tab, NSString* agent, void (^ok)(NSString* out), void (^fail)(NSString* error));
 // Rewind: the strip as it was, over the window (tsubasa_rewind.mm).
 void TsubasaRewindToggle(id<TsubasaViewsHost> host, NSView* root);
 BOOL TsubasaRewindShown(void);

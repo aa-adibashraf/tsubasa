@@ -32,7 +32,7 @@ typedef NS_ENUM(int, TsubasaFlightState) {
 // found), @"name", @"path" (once it has landed), @"kind", @"mime", @"size" (-1: not known), @"state",
 // @"error" and @"why", @"added", @"landed", @"spent" (seconds in the air), @"order", @"at" (not
 // before), @"wings", @"limit" (its own; 0: none), @"sum" ([algorithm, hex] it should have), @"sumOk",
-// @"space", @"partition", @"was" (its name before Apple Intelligence's), @"mark" (TsubasaMarkOf). While it flies: @"got",
+// @"space", @"partition", @"by" (the agent that asked for it), @"was" (its name before Apple Intelligence's), @"mark" (TsubasaMarkOf). While it flies: @"got",
 // @"speed" and @"left" (seconds; -1: not known), @"note" (what it's waiting on), @"flying"
 // (connections now), and @"feathers" ([[from, to, got, live]…], fractions of the file).
 @property(readonly) NSArray<NSDictionary<NSString*, id>*>* flights;
@@ -46,7 +46,7 @@ typedef NS_ENUM(int, TsubasaFlightState) {
 - (id)watch:(dispatch_block_t)changed;
 
 // Adds flights: @"url", and any of @"name", @"folder", @"page", @"title", @"space", @"partition",
-// @"mirrors", @"at", @"wings", @"limit", @"sum", @"paused" (BOOL), @"now" (BOOL: doesn't wait its
+// @"mirrors", @"at", @"wings", @"limit", @"sum", @"by", @"paused" (BOOL), @"now" (BOOL: doesn't wait its
 // turn). Their ids.
 - (NSArray<NSNumber*>*)add:(NSArray<NSDictionary<NSString*, id>*>*)files;
 // Tries to take a file over from the browser: nothing shows until the server has answered as it should

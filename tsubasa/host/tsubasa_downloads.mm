@@ -167,6 +167,11 @@ NSString* PageScript() {
   return bytes && size ? text = [[NSString alloc] initWithBytes:bytes length:size encoding:NSUTF8StringEncoding] : nil;
 }
 
+// An agent's page: its session is the agent's, not to be closed under it.
+BOOL Agents(TsubasaTab tab) {
+  return tab == [gHost agentInUseTab] || (gHost.core && tsubasa_core_page_in_agent_space(gHost.core, tab));
+}
+
 // A page's cookies for an address. Every one asking a page shares its one session with it: whoever
 // asks last closes it, and one that was cut off (by an agent's or a cutting's leaving) asks again.
 void Cookies(NSString* url, TsubasaTab tab, int tries, void (^done)(NSString* cookies)) {
@@ -189,7 +194,7 @@ void Cookies(NSString* url, TsubasaTab tab, int tries, void (^done)(NSString* co
                            [cookies addObject:name.length ? [NSString stringWithFormat:@"%@=%@", name, value] : value];
                          }
                          done([cookies componentsJoinedByString:@"; "]);
-                         if (![asking containsObject:@(tab)]) [gBrowser tsubasaProtocol:@"_detach" params:nil tab:tab done:^(NSDictionary*, NSString*) {}];
+                         if (![asking containsObject:@(tab)] && !Agents(tab)) [gBrowser tsubasaProtocol:@"_detach" params:nil tab:tab done:^(NSDictionary*, NSString*) {}];
                        }];
 }
 
@@ -211,11 +216,14 @@ void Papers(NSString* url, NSDictionary* flight, void (^done)(NSDictionary*)) {
   id<TsubasaWindowDelegate> browser = gBrowser;
   const uint64_t logins = static_cast<uint64_t>(Whole(flight[@"partition"]));
   TsubasaTab tab = 0;
-  const TsubasaTab agents = [gHost agentInUseTab];
+  int best = 0;
   for (const TsubasaPageInfo& p : Pages()) {
-    // Not one that's asleep (it has nobody to ask) or an agent's (its session is the agent's).
-    if ((p.flags & kTsubasaPageAsleep) || p.id == agents || LoginsOf(p.space) != logins) continue;
-    if (!tab || (p.flags & kTsubasaPageFocused)) tab = p.id;
+    // Not one that's asleep (it has nobody to ask); an agent's only if there's no other.
+    if ((p.flags & (kTsubasaPageAsleep | kTsubasaPageClosing)) || LoginsOf(p.space) != logins) continue;
+    const int fits = Agents(p.id) ? 1 : (p.flags & kTsubasaPageFocused) ? 3 : 2;
+    if (fits <= best) continue;
+    best = fits;
+    tab = p.id;
   }
   if (!tab || ![browser respondsToSelector:@selector(tsubasaProtocol:params:tab:done:)]) return done(headers);
   Cookies(url, tab, 2, ^(NSString* cookies) {
@@ -233,6 +241,7 @@ void Named(NSDictionary* f) {
   tsubasa_core_settings(core, &s);
   if (!s.ai_names || !NSClassFromString(@"TsubasaNamer") || !TsubasaNamer.available) return;
   if (On(f[@"named"]) && !f[@"chrome"]) return;  // the person's own word
+  if (Text(f[@"by"]).length) return;              // an agent has been told where it is
   NSString* original = Text(f[@"name"]);
   UTType* type = original.pathExtension.length ? [UTType typeWithFilenameExtension:original.pathExtension] : nil;
   const long long fid = Whole(f[@"id"]);
@@ -630,6 +639,7 @@ NSString* TsubasaDownloadDetail(NSDictionary<NSString*, id>* f) {
       break;
   }
   if (site.length) [parts addObject:site];
+  if (Text(f[@"by"]).length) [parts addObject:[@"for " stringByAppendingString:f[@"by"]]];
   if (State(f) == TsubasaFlightLanded) {
     if (Text(f[@"was"]).length) [parts addObject:[@"was " stringByAppendingString:f[@"was"]]];
     if (Text(f[@"path"]).length && !There(f)) [parts addObject:@"moved or deleted since"];
@@ -960,4 +970,195 @@ void TsubasaFilesOnPage(TsubasaTab tab, void (^done)(NSArray<NSDictionary<NSStri
     }
     done(files);
   }];
+}
+
+// --- Agents (`tsubasa downloads …`) ---
+
+namespace {
+
+NSMutableDictionary<NSString*, NSArray<NSNumber*>*>* gAsked;  // what each agent added last: `wait` alone is for those
+
+// d12: Tsubasa's own; b7: the browser's.
+NSString* NameOf(long long item) {
+  return Theirs(item) ? [NSString stringWithFormat:@"b%lld", item - kBrowserIds] : [NSString stringWithFormat:@"d%lld", item];
+}
+long long ItemCalled(NSString* name) {
+  if ([name rangeOfString:@"^[db][0-9]{1,9}$" options:NSRegularExpressionSearch].location == NSNotFound) return 0;
+  const long long n = [name substringFromIndex:1].longLongValue, item = [name hasPrefix:@"b"] ? kBrowserIds + n : n;
+  return TsubasaDownloadItem(item) ? item : 0;
+}
+BOOL Coming(NSDictionary* f) {
+  return State(f) == TsubasaFlightFlying || State(f) == TsubasaFlightWaiting;
+}
+// Stopped as dangerous, or held back: whether it's kept is only the person's to say.
+BOOL TheirSay(NSDictionary* f) {
+  return State(f) == TsubasaFlightFailed && [@[ @"held", @"danger" ] containsObject:Text(f[@"why"])];
+}
+BOOL AgentsOwn(NSDictionary* f) {
+  return Text(f[@"by"]).length > 0;
+}
+
+// "d12 43% ubuntu.iso · 2.1 GB of 5 GB · 31 MB/s · 2 min left"
+NSString* Line(NSDictionary* f) {
+  const double size = Number(f[@"size"]), got = Number(f[@"got"]);
+  NSString *how = @"", *more = [TsubasaDownloadDetail(f) stringByReplacingOccurrencesOfString:@"  ·  " withString:@" · "];
+  switch (State(f)) {
+    case TsubasaFlightFlying:
+      how = size > 0 ? [NSString stringWithFormat:@"%.0f%%", floor(got / size * 100)] : @"on its way";
+      if (got <= 0 && !Text(f[@"note"]).length) more = @"just begun";
+      break;
+    case TsubasaFlightWaiting: how = @"waiting"; break;
+    case TsubasaFlightPaused:
+      how = @"paused";
+      more = size > 0 ? [NSString stringWithFormat:@"%@ of %@", TsubasaBytes(got), TsubasaBytes(size)] : @"";
+      break;
+    case TsubasaFlightLanded:
+      how = @"landed";
+      more = [NSString stringWithFormat:@"%@ · %@", TsubasaBytes(size), There(f) ? f[@"path"] : @"moved or deleted since"];
+      break;
+    default:
+      how = TheirSay(f) ? @"held back" : f[@"over"] ? @"stopped" : @"failed";
+      if (TheirSay(f)) more = [more stringByAppendingString:@" (only the person can keep it, in Downloads)"];
+      break;
+  }
+  return [NSString stringWithFormat:@"%@ %@ %@%@%@", NameOf(Whole(f[@"id"])), how, Text(f[@"name"]), more.length ? [@" · " stringByAppendingString:more] : @"", AgentsOwn(f) ? @"" : @" (the person's)"];
+}
+NSString* Lines(NSArray<NSNumber*>* items) {
+  NSMutableArray* lines = [NSMutableArray array];
+  for (NSNumber* n in items) {
+    NSDictionary* f = TsubasaDownloadItem(n.longLongValue);
+    [lines addObject:f ? Line(f) : [NameOf(n.longLongValue) stringByAppendingString:@" is gone (cancelled, or cleared away)"]];
+  }
+  return [lines componentsJoinedByString:@"\n"];
+}
+
+// Looks again until it's `over`, or for `secs` at most.
+void Until(CFTimeInterval end, BOOL (^over)(void), dispatch_block_t then) {
+  if (over() || CACurrentMediaTime() > end) return then();
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ Until(end, over, then); });
+}
+BOOL None(NSArray<NSNumber*>* items, BOOL (^is)(NSDictionary* f)) {
+  for (NSNumber* n in items) {
+    NSDictionary* f = TsubasaDownloadItem(n.longLongValue);
+    if (f && is(f)) return NO;
+  }
+  return YES;
+}
+
+NSString* ListFor(NSString* words) {
+  NSMutableArray *coming = [NSMutableArray array], *rest = [NSMutableArray array];
+  for (NSDictionary* f in TsubasaDownloadItems()) {
+    NSString* all = [@[ Text(f[@"name"]), Text(f[@"was"]), Text(f[@"url"]), Text(f[@"title"]), Text(f[@"page"]) ] componentsJoinedByString:@"\n"];
+    if (words.length && [all rangeOfString:words options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
+    [Coming(f) || State(f) == TsubasaFlightPaused || TheirSay(f) ? coming : rest addObject:Line(f)];
+  }
+  [coming addObjectsFromArray:rest];
+  if (!coming.count) return words.length ? @"no download matches" : @"no downloads yet (tsubasa downloads add <ref | url>)";
+  const NSUInteger most = 30;
+  if (coming.count > most) {
+    NSString* more = [NSString stringWithFormat:@"and %lu older (tsubasa downloads <words> finds one)", static_cast<unsigned long>(coming.count - most)];
+    [coming removeObjectsInRange:NSMakeRange(most, coming.count - most)];
+    [coming addObject:more];
+  }
+  return [coming componentsJoinedByString:@"\n"];
+}
+
+}  // namespace
+
+void TsubasaAgentDownloads(NSArray<NSString*>* args, NSString* agent, void (^ok)(NSString*), void (^fail)(NSString*)) {
+  if (!gFlights) return fail(@"downloads aren't ready yet");
+  NSString* what = args.firstObject ?: @"";
+  if (![@[ @"wait", @"pause", @"resume", @"cancel" ] containsObject:what]) return ok(ListFor([args componentsJoinedByString:@" "]));
+
+  const BOOL wait = [what isEqualToString:@"wait"], pause = [what isEqualToString:@"pause"], cancel = [what isEqualToString:@"cancel"];
+  NSMutableArray<NSNumber*>* items = [NSMutableArray array];
+  BOOL all = NO;
+  double secs = 600;
+  for (NSString* a in [args subarrayWithRange:NSMakeRange(1, args.count - 1)]) {
+    if (!wait && [a isEqualToString:@"all"]) {
+      all = YES;
+    } else if (wait && [a rangeOfString:@"^[0-9]+$" options:NSRegularExpressionSearch].location != NSNotFound) {
+      secs = std::min(1500.0, a.doubleValue);  // (the command gives up on an answer after half an hour)
+    } else if (const long long item = ItemCalled(a)) {
+      if (![items containsObject:@(item)]) [items addObject:@(item)];
+    } else {
+      return fail([a stringByAppendingString:@": no such download (tsubasa downloads)"]);
+    }
+  }
+
+  if (wait) {
+    if (!items.count) [items addObjectsFromArray:gAsked[agent] ?: @[]];
+    if (!items.count) return fail(@"downloads wait <d1>… [seconds]");
+    return Until(CACurrentMediaTime() + secs, ^BOOL { return None(items, ^(NSDictionary* f) { return Coming(f); }); }, ^{
+      BOOL landed = YES;
+      for (NSNumber* n in items) landed &= State(TsubasaDownloadItem(n.longLongValue)) == TsubasaFlightLanded;
+      NSString* lines = Lines(items);
+      if (landed) return ok(lines);
+      fail(None(items, ^(NSDictionary* f) { return Coming(f); }) ? lines : [lines stringByAppendingString:@"\nnot here yet: it goes on by itself (tsubasa downloads wait again, or later)"]);
+    });
+  }
+
+  if (all) {
+    [items removeAllObjects];
+    for (NSDictionary* f in TsubasaDownloadItems()) {
+      const BOOL its = cancel ? AgentsOwn(f) && (Coming(f) || State(f) == TsubasaFlightPaused) : pause ? Coming(f) : State(f) == TsubasaFlightPaused;
+      if (its) [items addObject:f[@"id"]];
+    }
+    if (!items.count) return ok(cancel ? @"nothing of yours is on its way" : pause ? @"nothing is on its way" : @"nothing is paused");
+  }
+  if (!items.count) return fail([NSString stringWithFormat:@"downloads %@ <d1>… | all", what]);
+  NSMutableArray<NSString*>* gone = [NSMutableArray array];
+  for (NSNumber* n in items) {
+    NSDictionary* f = TsubasaDownloadItem(n.longLongValue);
+    NSString* line = Line(f);
+    if (cancel) {
+      if (!AgentsOwn(f)) return fail([line stringByAppendingString:@"\nthat's the person's own: only they cancel it"]);
+      if (State(f) == TsubasaFlightLanded) return fail([line stringByAppendingString:@"\nit has landed already"]);
+      [gone addObject:[NSString stringWithFormat:@"cancelled %@", Text(f[@"name"])]];
+    } else if (pause) {
+      if (!Coming(f) && State(f) != TsubasaFlightPaused) return fail([line stringByAppendingString:@"\nit isn't on its way"]);
+    } else if (TheirSay(f)) {
+      return fail(line);
+    } else if (!Coming(f) && State(f) != TsubasaFlightPaused && (State(f) != TsubasaFlightFailed || (Theirs(n.longLongValue) && (f[@"over"] || !On(f[@"resumes"]))))) {
+      return fail([line stringByAppendingString:State(f) == TsubasaFlightLanded ? @"\nit has landed already" : @"\nit can't go on: tsubasa downloads add <its address>"]);
+    }
+  }
+  TsubasaDownloadsDo(what, items);
+  Until(CACurrentMediaTime() + 2, ^BOOL {
+    return None(items, ^BOOL(NSDictionary* f) { return cancel || (pause ? Coming(f) : State(f) == TsubasaFlightPaused); });
+  }, ^{ ok(cancel ? [gone componentsJoinedByString:@"\n"] : Lines(items)); });
+}
+
+void TsubasaAgentAddDownloads(NSArray<NSString*>* urls, NSDictionary<NSString*, id>* how, TsubasaTab tab, NSString* agent, void (^ok)(NSString*), void (^fail)(NSString*)) {
+  if (!gFlights) return fail(@"downloads aren't ready yet");
+  NSMutableArray<NSNumber*>* items = [NSMutableArray array];
+  NSMutableArray<NSDictionary*>* files = [NSMutableArray array];
+  for (NSString* url in urls) {
+    // Asked for again while it's on its way: the same one.
+    NSNumber* same = nil;
+    for (NSDictionary* f in gFlights.flights) {
+      if ((Coming(f) || State(f) == TsubasaFlightPaused) && [Text(f[@"url"]) isEqualToString:url]) same = f[@"id"];
+    }
+    if (same) {
+      if (![items containsObject:same]) [items addObject:same];
+      continue;
+    }
+    NSMutableDictionary* f = tab ? TsubasaDownloadFrom(url, tab) : [@{@"url" : url, @"space" : @(gHost.core ? tsubasa_core_agent_space(gHost.core) : 0), @"partition" : @0} mutableCopy];
+    [f addEntriesFromDictionary:how];
+    f[@"by"] = agent;
+    [files addObject:f];
+  }
+  NSArray<NSNumber*>* added = files.count ? [gFlights add:files] : @[];
+  if (added.count < files.count) return fail(@"that isn't an address a file can come from (http and https only)");
+  [items addObjectsFromArray:added];
+  if (!gAsked) gAsked = [NSMutableDictionary dictionary];
+  gAsked[agent] = [items copy];
+  // The server's first answer says what it is, and whether it can be had at all.
+  Until(CACurrentMediaTime() + 5, ^BOOL {
+    return None(items, ^BOOL(NSDictionary* f) { return State(f) == TsubasaFlightFlying ? Number(f[@"got"]) <= 0 : State(f) == TsubasaFlightWaiting && Number(f[@"at"]) <= 0; });
+  }, ^{
+    BOOL fell = YES;
+    for (NSNumber* n in items) fell &= State(TsubasaDownloadItem(n.longLongValue)) == TsubasaFlightFailed;
+    fell ? fail(Lines(items)) : ok(Lines(items));
+  });
 }

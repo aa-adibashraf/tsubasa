@@ -189,12 +189,19 @@ place since: only the marked one is gone on with, renamed or moved to the Trash.
 each file is a bird whose feathers are the parts of the file, filling as they come. `downloads/page-files.js`
 finds a page's files for "Get files from this page".
 
+Agents use the engine too: `tsubasa downloads` lists, and `add` (a link's ref, or an address), `wait`, `pause`,
+`resume` and `cancel` do what they say. What an agent asked for says so in the list and keeps its name, as the
+agent was told the path. It can't cancel the person's, keep one that's held back, or get a file over plain http
+without its checksum. (`tsubasa download <ref>` still clicks and waits: that one is Chromium's, and isn't taken
+over.)
+
     CARGO_TARGET_DIR=… node tsubasa/host/downloads/test.mjs        the engine, against a server that misbehaves
     node tsubasa/host/downloads/view-test.mjs TEST_HOST LIB OUT    the view, with real downloads and pictures of it
     node tsubasa/host/downloads/browser-test.mjs APP LIB [OUT]     in a browser: taking over, pausing, keeping, a page's files and menu
+    node tsubasa/host/downloads/agent-test.mjs APP LIB CLI         agents: what they can do with downloads, and can't
 
 The first also runs under the sanitizers (`FLIGHTS_FLAGS="-fsanitize=thread"`, or `address,undefined`); the
-other two need the bench display up.
+others need the bench display up.
 
 ## Reopening closed pages
 

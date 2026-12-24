@@ -826,7 +826,7 @@ NSString* TsubasaTimeLeft(double s) {
   TsubasaRun* r = [[TsubasaRun alloc] init];
   r->fid = ++_last;
   r->d = [NSMutableDictionary dictionary];
-  for (NSString* k in @[ @"url", @"mirrors", @"page", @"title", @"space", @"partition", @"folder", @"at", @"wings", @"limit", @"sum", @"chrome" ]) {
+  for (NSString* k in @[ @"url", @"mirrors", @"page", @"title", @"space", @"partition", @"folder", @"at", @"wings", @"limit", @"sum", @"chrome", @"by" ]) {
     if (f[k] && f[k] != NSNull.null) r->d[k] = f[k];
   }
   r->d[@"url"] = url = [self bare:url for:r];
