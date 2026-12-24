@@ -312,6 +312,23 @@ static void TsubasaControlsIn(NSView* view, NSMutableArray<TsubasaControl*>* out
   return self;
 }
 
+- (void)setOnDrop:(BOOL (^)(NSPasteboard*))drop {
+  _onDrop = [drop copy];
+  if (drop) [self registerForDraggedTypes:@[ NSPasteboardTypeURL, NSPasteboardTypeString ]]; else [self unregisterDraggedTypes];
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info {
+  if (!self.onDrop) return NSDragOperationNone;
+  [self setTsubasaHovered:YES];
+  return (info.draggingSourceOperationMask & NSDragOperationCopy) ? NSDragOperationCopy : NSDragOperationLink;
+}
+- (void)draggingExited:(id<NSDraggingInfo>)info {
+  [self setTsubasaHovered:NO];
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
+  [self setTsubasaHovered:NO];
+  return self.onDrop && self.onDrop(info.draggingPasteboard);
+}
+
 - (void)resetCursorRects {
   if (_enabled && self.action) [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];
 }

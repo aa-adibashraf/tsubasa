@@ -21,6 +21,7 @@ any script at another tree, such as a new Chromium version prepared beside the c
 | `agent`, `agent-frames`, `agent-cdp`, `page-script`, `real-opener` | What the `tsubasa` command needs to drive pages: frames, the DevTools protocol per page, scripts, a page's real opener. |
 | `peek-pages`, `link-preview`, `link-menu`, `extension-windows`, `protocol-prompt`, `popup-keys`, `webview-focus` | Peek, the mini window and pop-ups: a link's menu (Open Link Beside, Open Link in Peek; no new windows), extension pop-up windows and "open this app?" prompts shown in Tsubasa's own window, and keyboard focus kept where it belongs. |
 | `pip`, `pip-place`, `asleep-hold`, `no-hover-cards`, `no-download-bubble` | Picture in picture (its window keeps to a corner clear of the tab bar, snaps to the nearest one when let go, and tucks at the screen's edge), asleep pages, and Chrome UI that Tsubasa replaces kept hidden. |
+| `downloads` | Downloads: what Chromium's own are up to, pausing and keeping them, their folder, and Download Link in a page's menu |
 | `boosts`, `panel-history`, `duplicate-page` | Boosts (your own changes to sites), history for the ⌘T panel, and Duplicate Page (a copy beside the page, with its history). |
 | `passkeys`, `apple-signin` | Passkeys from iCloud Keychain with Touch ID (the page's window found in Tsubasa's own windows), and Sign in with Apple with macOS's own sheet (`apple_signin`: Apple's sign-in runs in a WebKit view, which hands it to macOS; Apple's answer goes back to the page). Both need Apple's web browser passkey entitlement (below). |
 | `printing`, `bookmarks`, `private-windows` | macOS's own print panel; Chrome's bookmarks behind ⌘D and ⌘T › Bookmarks; and private windows: Tsubasa's window over an off-the-record profile, with nothing kept. |
@@ -157,6 +158,50 @@ checks it in a browser (off-screen, with the bench display up).
 Agents put pieces there too: `tsubasa cut <ref | selector | words>` from a page they may use, kept only if
 it's found again on a fresh load; `cuttings` lists theirs and `uncut` takes one off (never the person's).
 `node tsubasa/host/cuttings/agent-test.mjs APP LIB CLI` checks it.
+
+## Downloads
+
+⌥⌘L, or the bar's button. Tsubasa has its own download engine: `tsubasa/host/tsubasa_flights.mm` brings a
+file down in parts over several connections, each written straight to its place in `<name>.tsubasa` beside
+where the file will be, and can pause, go on after a restart, wait its turn or its hour, keep to a speed, use
+mirrors and check a checksum. The names, kinds, link patterns, folder rules and the list itself
+(`Tsubasa Downloads.sqlite` in the profile) are the core's (`tsubasa-core/src/downloads.rs`). A file gets its own
+name only once it's whole, already marked as from the web, so Gatekeeper asks about it as about any other.
+
+`tsubasa_downloads.mm` ties it to the browser. A download started on a page is still Chromium's; one of 16 MB
+or more is taken over a moment later, if its server sends it in parts when asked with the page's own cookies
+and its beginning is the same as what Chromium has so far; only then does Chromium's stop. Anything else
+(made for a form, sent only whole, somewhere the person chose) stays Chromium's, in the same list, where it can
+be paused, renamed and unpacked like the others. Cookies are asked for when they're needed, for that
+address, from a page with the same logins, and aren't kept; nor is a password, which goes only to the server
+it was given for. A private window's downloads are Chromium's alone.
+
+Chromium's side is `downloads.patch`: what it knows of its downloads (`setDownloads:`), what can be done with
+them (`tsubasaDownload:action:`), the folder and the rules set in Tsubasa for its own too
+(`tsubasa/download_hook.h`), and Download Link, Video and Audio in a page's menu. A file Chromium holds back,
+as one other than a picture or the like from a plain http site, waits on the wire until the person keeps it
+or throws it away; it's never taken over.
+
+Each file has a mark (the extended attribute `tsubasa.download.mark`), as another can have its name or its
+place since: only the marked one is gone on with, renamed or moved to the Trash.
+
+`tsubasa_downloads_view.mm` is the view, its cards and the bar's popover; `tsubasa_sky.mm` is the sky, where
+each file is a bird whose feathers are the parts of the file, filling as they come. `downloads/page-files.js`
+finds a page's files for "Get files from this page".
+
+Agents use the engine too: `tsubasa downloads` lists, and `add` (a link's ref, or an address), `wait`, `pause`,
+`resume` and `cancel` do what they say. What an agent asked for says so in the list and keeps its name, as the
+agent was told the path. It can't cancel the person's, keep one that's held back, or get a file over plain http
+without its checksum. (`tsubasa download <ref>` still clicks and waits: that one is Chromium's, and isn't taken
+over.)
+
+    CARGO_TARGET_DIR=… node tsubasa/host/downloads/test.mjs        the engine, against a server that misbehaves
+    node tsubasa/host/downloads/view-test.mjs TEST_HOST LIB OUT    the view, with real downloads and pictures of it
+    node tsubasa/host/downloads/browser-test.mjs APP LIB [OUT]     in a browser: taking over, pausing, keeping, a page's files and menu
+    node tsubasa/host/downloads/agent-test.mjs APP LIB CLI         agents: what they can do with downloads, and can't
+
+The first also runs under the sanitizers (`FLIGHTS_FLAGS="-fsanitize=thread"`, or `address,undefined`); the
+others need the bench display up.
 
 ## Reopening closed pages
 

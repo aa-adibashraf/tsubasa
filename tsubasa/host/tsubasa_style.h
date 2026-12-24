@@ -95,6 +95,8 @@ CATransform3D TsubasaScaleAboutCentre(CGSize size, CGFloat scale, CGFloat dy);
 @property(strong, nullable) id info;  // whatever its owner keys it by
 // A right-click menu, made when asked.
 @property(copy, nullable) NSMenu* _Nullable (^menuProvider)(void);
+// Links or text let go over it: YES if it took them. It lights up while they're held there.
+@property(nonatomic, copy, nullable) BOOL (^onDrop)(NSPasteboard* board);
 @end
 
 // A favicon: the page's image, or its letter on its colour.

@@ -30,6 +30,9 @@
 //!   tsubasa drag <ref> <ref | x,y>  press, move and release (sortable lists, sliders, maps)
 //!   tsubasa wait <ms> | "<text>" | gone "<text>"   until the page says it (or stops saying it)
 //!   tsubasa download <ref | url>    click a download (or go to a file) and wait for the file
+//!   tsubasa downloads [words]       what's coming down and what has landed: `d1 43% name · how far` or `… landed … path`
+//!   tsubasa downloads add <ref | url>… [--name <name>] [--sum <checksum>] [--at <HH:MM>]   in the background, with the page's logins
+//!   tsubasa downloads wait [<d1>… [seconds]] | pause|resume|cancel <d1>… | all   (wait alone: those just added)
 //!   tsubasa size <w>[x<h>] [mobile] | reset   the page at a size to test a layout (size alone: now)
 //!   tsubasa history [words]         pages the person has been to
 //!   tsubasa me [what]               what the person told agents about themselves (phone, address…)
@@ -222,7 +225,7 @@ fn exec(b: &mut Browser, line: &str) -> Result<String, String> {
                 // Each step's change (they're short); the last one's in full, and what's read
                 // (a page's text, a snapshot, a value, the tabs) always.
                 Ok(out) => said.push(if i + 1 < all.len() && out.lines().count() > 12
-                    && !matches!(cmd.as_str(), "text" | "snapshot" | "eval" | "tabs")
+                    && !matches!(cmd.as_str(), "text" | "snapshot" | "eval" | "tabs" | "downloads")
                 {
                     format!("› {s}: {} lines changed", out.lines().count())
                 } else {
@@ -253,7 +256,8 @@ cuttings · uncut <c1> · \
 boost list [here] | show <id> | add \"<name>\" <scope> --intent \"<their words>\" [--css '<css>'] [--zap '<selector>']… [--js '<js>'] \
 --check \"<what>\" '<js expression over d, true while it works>'… [--sensitive] | edit <id> [flags] | try [flags] | check <id> | on|off|remove|undo <id> | \
 actions | act <name> [args…] (boosts: the person's own changes to a site, kept and run by Tsubasa itself; scope: a site, site/path*, kind:recipe|article|product|video|discussion, or *) · upload <ref> <file>… (no picker shows) · dialog accept [text]|dismiss (a page's alert/confirm/prompt) · \
-drag <ref|x,y> <ref|x,y> · size <w>[x<h>] [mobile] | reset (the page's viewport for testing layouts; size alone says it) · wait <ms>|\"<text>\"|gone \"<text>\" · download <ref|url> (waits; gives the file's path) · history [words] · \
+drag <ref|x,y> <ref|x,y> · size <w>[x<h>] [mobile] | reset (the page's viewport for testing layouts; size alone says it) · wait <ms>|\"<text>\"|gone \"<text>\" · download <ref|url> (waits; gives the file's path) · \
+downloads [words] | add <ref|url>… [--name <name>] [--sum <checksum>] [--at <HH:MM>] (large or several files, in the background; answers at once) | wait [<d1>… [seconds]] | pause|resume|cancel <d1>…|all · history [words] · \
 me [what] (what the person told agents about themselves: phone, address, name for forms) · remember \"<what>\" \"<value>\" (keep it for next time; \
 never passwords or card numbers) · forget \"<what>\" · open --peek <url> (show the person a page in Peek; only when they want to see it). \
 Links that open new pages open real pages in the Agents space; the answer names them. `-t t2` picks a page. Snapshot lines are `ref [kind] name [=value] \

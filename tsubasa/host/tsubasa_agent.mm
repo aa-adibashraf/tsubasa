@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "tsubasa_core.h"
+#include "tsubasa_flights.h"
 #include "tsubasa_views.h"
 #include "tsubasa_window.h"
 
@@ -733,6 +734,12 @@ static NSInteger FrameOf(NSString* ref, NSString** inner) {
   }
   if ([cmd isEqualToString:@"cuttings"]) return ok(TsubasaAgentCuttings([self pagesMode] == 2));
   if ([cmd isEqualToString:@"uncut"]) return arg(0).length ? TsubasaAgentUncut(arg(0), ok, fail) : fail(@"uncut <c1> (tsubasa cuttings)");
+  // Downloads: the list and what's in it need no page, nor does an address.
+  if ([cmd isEqualToString:@"downloads"]) {
+    if (![arg(0) isEqualToString:@"add"]) return TsubasaAgentDownloads(args, _agentName ?: @"an agent", ok, fail);
+    const TsubasaTab on = [self tabFor:nil];
+    if (!req[@"tab"] && (!on || ![self nameOf:on] || ![self mayUse:on])) return [self addDownloads:args tab:0 reply:ok fail:fail];
+  }
   if ([cmd isEqualToString:@"unwatch"]) {
     return TsubasaWatchRemove(arg(0)) ? ok(@"stopped watching") : fail(@"no such watch (tsubasa watches)");
   }
@@ -1114,6 +1121,7 @@ static NSInteger FrameOf(NSString* ref, NSString** inner) {
     } copy];
     return poll();
   }
+  if ([cmd isEqualToString:@"downloads"]) return [self addDownloads:args tab:tab reply:ok fail:fail];
   if ([cmd isEqualToString:@"download"]) {
     // Clicks a download link (or goes to a file's address) and waits for the file. The page saves
     // straight into Downloads (no "Save as" for an agent to answer); its events say the name and
@@ -1442,6 +1450,12 @@ static NSInteger FrameOf(NSString* ref, NSString** inner) {
                         }];
 }
 
+// This Mac's own servers.
+static BOOL ThisMac(NSString* host) {
+  return [host isEqualToString:@"localhost"] || [host hasSuffix:@".localhost"] || [host hasPrefix:@"127."] || [host isEqualToString:@"::1"] ||
+         [host isEqualToString:@"[::1"] || [host isEqualToString:@"0.0.0.0"];
+}
+
 // An address as typed, made whole: https://, but http:// for this Mac's own servers (localhost,
 // 127.0.0.1, [::1], *.localhost), which rarely speak https.
 static NSString* WithScheme(NSString* url) {
@@ -1450,9 +1464,77 @@ static NSString* WithScheme(NSString* url) {
   if ([host hasPrefix:@"["]) host = [host componentsSeparatedByString:@"]"].firstObject;
   else host = [host componentsSeparatedByString:@":"].firstObject;
   host = host.lowercaseString;
-  const BOOL local = [host isEqualToString:@"localhost"] || [host hasSuffix:@".localhost"] || [host hasPrefix:@"127."] ||
-                     [host isEqualToString:@"[::1"] || [host isEqualToString:@"0.0.0.0"];
-  return [(local ? @"http://" : @"https://") stringByAppendingString:url];
+  return [(ThisMac(host) ? @"http://" : @"https://") stringByAppendingString:url];
+}
+
+// `downloads add <ref | url>… [--name <name>] [--sum <checksum>] [--at <HH:MM>]`: Tsubasa's own downloads,
+// from links on the page or addresses, with the page's logins.
+- (void)addDownloads:(NSArray*)args tab:(TsubasaTab)tab reply:(void (^)(NSString*))ok fail:(void (^)(NSString*))fail {
+  NSMutableArray<NSString*>* what = [NSMutableArray array];
+  NSMutableDictionary* how = [NSMutableDictionary dictionary];
+  for (NSUInteger i = 1; i < args.count; ++i) {
+    NSString* a = [NSString stringWithFormat:@"%@", args[i]];
+    if (![a hasPrefix:@"--"]) {
+      [what addObject:a];
+      continue;
+    }
+    NSString* value = i + 1 < args.count ? [NSString stringWithFormat:@"%@", args[++i]] : @"";
+    if ([a isEqualToString:@"--name"] && value.length) {
+      how[@"name"] = value;
+    } else if ([a isEqualToString:@"--sum"]) {
+      id sum = TsubasaDownloadsThink(@"checksum", @{@"text" : value, @"name" : @""});
+      if (![sum isKindOfClass:NSArray.class]) return fail(@"--sum <checksum>: an md5, sha1, sha256 or sha512 in hex");
+      how[@"sum"] = sum;
+    } else if ([a isEqualToString:@"--at"]) {
+      int h = -1, m = -1;
+      char more = 0;
+      if (sscanf(value.UTF8String, "%d:%d%c", &h, &m, &more) != 2 || h < 0 || h > 23 || m < 0 || m > 59) return fail(@"--at <HH:MM>");
+      how[@"at"] = @([NSCalendar.currentCalendar nextDateAfterDate:NSDate.date matchingHour:h minute:m second:0 options:NSCalendarMatchNextTime].timeIntervalSince1970);
+    } else {
+      return fail([a stringByAppendingString:@": downloads add takes --name <name>, --sum <checksum> and --at <HH:MM>"]);
+    }
+  }
+  if (!what.count) return fail(@"downloads add <ref | url>… [--name <name>] [--sum <checksum>] [--at <HH:MM>]");
+  if (what.count > 1 && (how[@"name"] || how[@"sum"])) return fail(@"--name and --sum are for one file at a time");
+  if (what.count > 100) return fail(@"a hundred at a time at most");
+  [self filesAt:what from:0 found:[NSMutableArray array] name:nil tab:tab done:^(NSArray<NSString*>* urls, NSString* name, NSString* error) {
+    if (error) return fail(error);
+    for (NSString* url in urls) {
+      NSURL* u = [NSURL URLWithString:url];
+      // Over a plain connection anybody on the way can swap it, and nobody is here to be asked, as the
+      // browser asks the person.
+      if ([u.scheme.lowercaseString isEqualToString:@"http"] && !ThisMac(u.host.lowercaseString ?: @"") && !how[@"sum"]) {
+        return fail([url stringByAppendingString:@": its connection isn't secure, so the file could be changed on the way. Use its https address, or give its checksum (--sum)"]);
+      }
+    }
+    if (name && !how[@"name"] && urls.count == 1) how[@"name"] = name;
+    TsubasaAgentAddDownloads(urls, how, tab, self->_agentName ?: @"an agent", ok, fail);
+  }];
+}
+
+// The addresses of links and pictures on the page, and those given as such, one after another; and the
+// name a link gives its file.
+- (void)filesAt:(NSArray<NSString*>*)what from:(NSUInteger)i found:(NSMutableArray<NSString*>*)found name:(NSString*)name tab:(TsubasaTab)tab done:(void (^)(NSArray<NSString*>* urls, NSString* name, NSString* error))done {
+  if (i == what.count) return done(found, name, nil);
+  NSString *a = what[i], *inner = nil;
+  if ([a rangeOfString:@"^(f[0-9]+)?e[0-9]+$" options:NSRegularExpressionSearch].location == NSNotFound) {
+    [found addObject:WithScheme(a)];
+    return [self filesAt:what from:i + 1 found:found name:name tab:tab done:done];
+  }
+  if (!tab) return done(nil, nil, @"no page yet: tsubasa open <url>");
+  const NSInteger frame = FrameOf(a, &inner);
+  NSString* js = [NSString stringWithFormat:@"(() => { const e = __tsA.el(%@); if (!e) return null; const l = e.closest('a[href], area[href]'); "
+                                             "return [l ? l.href : e.currentSrc || e.src || '', l && new URL(l.href).origin === location.origin ? l.download || '' : '']; })()", JSONString(inner)];
+  __weak TsubasaAgent* weak = self;
+  [self script:Call(js) tab:tab frame:frame done:^(id r) {
+    TsubasaAgent* me = weak;
+    if (!me) return;
+    if (![r isKindOfClass:NSArray.class] || [r count] != 2) return done(nil, nil, [a stringByAppendingString:@" is gone (snapshot again)"]);
+    NSString *url = [r[0] isKindOfClass:NSString.class] ? r[0] : @"", *its = [r[1] isKindOfClass:NSString.class] ? r[1] : @"";
+    if (![url hasPrefix:@"http"]) return done(nil, nil, [NSString stringWithFormat:@"%@ has no address of its own to download: tsubasa download %@ clicks it and waits for the file", a, a]);
+    [found addObject:url];
+    [me filesAt:what from:i + 1 found:found name:its.length ? its : name tab:tab done:done];
+  }];
 }
 
 // A new page in the Agents space, in the background: nothing in front of the person changes.
