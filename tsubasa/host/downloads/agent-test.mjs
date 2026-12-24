@@ -50,7 +50,6 @@ const p = spawn(app, [`--user-data-dir=${dir}/p`, '--use-mock-keychain', '--no-f
 let err = '', died = null, failed = 0
 p.stderr.on('data', (d) => (err += d))
 p.on('exit', (code, signal) => (died = `${code}/${signal}`))
-const start = Date.now()
 const t = (...args) => new Promise((done) => execFile(cli, args, { env: { ...process.env, TSUBASA_AGENT_SOCKET: sock }, timeout: 45000 }, (e, out, bad) => done((e ? 'error: ' : '') + (out + bad).trim())))
 const check = (name, ok, said) => { if (!ok) failed++; console.log(`${ok ? '  ok ' : 'FAIL '} ${name}${ok ? '' : `: ${said}`}`) }
 const sum = (path) => existsSync(path) && createHash('sha256').update(readFileSync(path)).digest('hex')
@@ -59,8 +58,8 @@ for (let i = 0; i < 100 && !existsSync(sock) && !died; i++) await sleep(100)
 
 let r = await t('downloads')
 check('none yet', /^no downloads yet/.test(r), r)
-await sleep(Math.max(0, 6500 - (Date.now() - start)))
-r = await t('downloads')
+// (The person's begins five seconds after the window's there, however long that takes.)
+for (let i = 0; i < 60 && /^no downloads/.test(r); i++) { await sleep(300); r = await t('downloads') }
 const theirs = /^(d\d+) (?:\d+%|on its way) person\.bin .*\(the person's\)$/m.exec(r)?.[1]
 check('the person’s is listed as theirs', theirs, r)
 
