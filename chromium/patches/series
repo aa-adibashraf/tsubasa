@@ -47,3 +47,4 @@ tsubasa/extension-signin.patch
 tsubasa/hidden-chrome.patch
 tsubasa/cuttings.patch
 tsubasa/undo-close.patch
+tsubasa/downloads.patch

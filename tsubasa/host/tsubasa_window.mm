@@ -530,6 +530,7 @@ static void TsubasaSilenceChromeTooltips(NSWindow* host) {
                                                                         queue:nil
                                                                    usingBlock:^(NSNotification*) {
                                                                      [weakSelf saveNow];
+                                                                     TsubasaSaveDownloads();
                                                                    }];
   _root.controller = self;
   _cornerProbe = [[TsubasaCornerProbe alloc] initWithFrame:_root.bounds];
@@ -1262,7 +1263,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   const BOOL lost = r == nil || r == _window || r == content ||
                     ([r isKindOfClass:NSView.class] && content != _root && ![(NSView*)r isDescendantOf:_root] &&
                      [(NSView*)r isDescendantOf:content]);
-  if (!lost || _panel.shown || _files.shown || _bar.renaming || TsubasaRewindShown()) return;
+  if (!lost || _panel.shown || _files.shown || _bar.renaming || TsubasaRewindShown() || TsubasaDownloadsShown()) return;
   NSView* page = TsubasaKeyViewIn([_strip columnOf:_focused]);
   if (!page) return;
   if (getenv("TSUBASA_DEBUG_KEYS")) {
@@ -1287,6 +1288,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   [self nameFinishedDownloads:downloads];
   downloads = shown;
   _downloads = [downloads copy] ?: @[];
+  TsubasaBrowserDownloads(self, _downloads);
   // A download that just started flies from the page into the downloads button (not the ones
   // already there when Tsubasa started).
   const BOOL first = _seenDownloads == nil;
@@ -1306,6 +1308,47 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   }
   _needsLists = YES;
   [self wake];
+}
+
+- (NSString*)folderForDownload:(NSDictionary<NSString*, NSString*>*)file {
+  return TsubasaFolderForDownload(file);
+}
+- (BOOL)downloadURL:(NSString*)url fromTab:(TsubasaTab)tab start:(BOOL)start {
+  return TsubasaDownloadLink(self, url, tab, start);
+}
+
+- (void)downloadTookOff:(NSString*)name {
+  NSView* column = _focused ? [_strip columnOf:_focused] : nil;
+  const NSRect page = column && column.window ? [column convertRect:column.bounds toView:_root] : _root.bounds;
+  if (TsubasaDownloadsShown()) return;  // it's seen taking off there
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [self->_bar flyDownload:name from:NSMakePoint(NSMidX(page), NSMidY(page))];
+  });
+}
+
+- (void)showDownloads:(long long)item {
+  [_bar closePopover];
+  // Once the panel, menu or popover it came from has gone.
+  __weak TsubasaWindowController* weak = self;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    TsubasaWindowController* me = weak;
+    if (me && TsubasaDownloadsOn(me)) TsubasaShowDownloads(me, me->_root, item);
+  });
+}
+
+- (void)addDownloads:(NSString*)text {
+  [_bar closePopover];
+  __weak TsubasaWindowController* weak = self;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    TsubasaWindowController* me = weak;
+    if (me && TsubasaDownloadsOn(me)) TsubasaAddDownloads(me, me->_root, text);
+  });
+}
+
+- (void)showPageFiles:(TsubasaTab)tab {
+  // What a private window gets is the browser's to get, and isn't kept.
+  if (!TsubasaDownloadsOn(self)) return [self privateBeep];
+  TsubasaPageFiles(self, _root, tab);
 }
 
 // A download that finished while Tsubasa watched it (not one already done at launch) gets a short
@@ -1345,6 +1388,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
                           NSString* renamed = ext.length ? [name stringByAppendingPathExtension:ext] : name;
                           if ([renamed caseInsensitiveCompare:original] == NSOrderedSame) return;
                           if (getenv("TSUBASA_TEST_RENAME")) NSLog(@"tsubasa: naming %@ → %@", original, renamed);
+                          if (TsubasaDownloadsOn(me)) TsubasaBrowserRenames(download, renamed);
                           [me.delegate tsubasaRenameDownload:download to:renamed];
                         }];
   }
@@ -2338,6 +2382,24 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
         [me wake];
       } else if ([what hasPrefix:@"cuttings"]) {
         said = TsubasaCuttingsTest([what hasPrefix:@"cuttings="] ? [what substringFromIndex:9] : @"");
+      } else if ([what isEqualToString:@"downloads"]) {
+        TsubasaShowDownloads(me, me->_root, 0);
+        said = TsubasaDownloadsTest(@"");
+      } else if ([what hasPrefix:@"downloads="]) {
+        said = TsubasaDownloadsTest([what substringFromIndex:10]);
+      } else if ([what hasPrefix:@"snappop="]) {
+        // A popover's window, as a picture.
+        for (NSWindow* w in NSApp.windows) {
+          if (!w.visible || ![w.className containsString:@"Popover"]) continue;
+          said = @([me snapshot:w to:[what substringFromIndex:8]]).stringValue;
+          break;
+        }
+      } else if ([what hasPrefix:@"popover="]) {
+        [me->_bar showPopover:[what substringFromIndex:8].intValue];
+      } else if ([what isEqualToString:@"quit"]) {
+        [NSApp terminate:nil];
+      } else if ([what isEqualToString:@"pagefiles"]) {
+        [me showPageFiles:tab];
       } else if ([what isEqualToString:@"rewound"]) {
         said = TsubasaRewindTest();
       } else if ([what isEqualToString:@"news"]) {
@@ -2347,12 +2409,13 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
       } else if ([what hasPrefix:@"cardpress="]) {
         said = TsubasaSiteCardTest([what substringFromIndex:10]);
       } else if ([what hasPrefix:@"type="] || [what hasPrefix:@"code="]) {
-        // Characters, or a key by its code, sent to the window.
+        // Characters, or a key by its code ("36", "125+shift", "36+cmd"), sent to the window.
         const BOOL code = [what hasPrefix:@"code="];
+        const NSEventModifierFlags held = !code ? 0 : ([what hasSuffix:@"+cmd"] ? NSEventModifierFlagCommand : 0) | ([what hasSuffix:@"+shift"] ? NSEventModifierFlagShift : 0) | ([what hasSuffix:@"+option"] ? NSEventModifierFlagOption : 0);
         NSString* t = [what substringFromIndex:5];
         for (NSUInteger i = 0; i < (code ? 1 : t.length); ++i) {
           NSString* ch = code ? @"" : [t substringWithRange:NSMakeRange(i, 1)];
-          [NSApp sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+          [NSApp sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:held
                                                  timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:me->_window.windowNumber context:nil
                                                 characters:ch charactersIgnoringModifiers:ch isARepeat:NO keyCode:code ? (unsigned short)t.intValue : 0]];
         }
@@ -2403,6 +2466,7 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   TsubasaStartCrashReports();
   TsubasaStartMemory(path.stringByDeletingLastPathComponent, self, self.delegate);
   TsubasaStartCuttings(path.stringByDeletingLastPathComponent, self, self.delegate, _root, _strip.wallpaperView);
+  TsubasaStartDownloads(path.stringByDeletingLastPathComponent, self, self.delegate);
   {
     // Unseen pages go to sleep: a look every 5 minutes. TSUBASA_TEST_AUTOSLEEP=<s> looks every 2 s,
     // for pages out of sight that long, and says how many.
@@ -3329,6 +3393,7 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
     case 24: _focused ? [self toggleReaderForTab:_focused] : NSBeep(); return;
     case 25: _focused ? [self printTab:_focused] : NSBeep(); return;
     case 27: [self rewind]; return;
+    case 31: _focused ? [self showPageFiles:_focused] : NSBeep(); return;
     case 29: {
       NSString* url = _focused ? [self addressOfTab:_focused] : nil;
       if (_private) return [self privateBeep];
@@ -3439,6 +3504,12 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
       break;
     case 1: [self showSettings:0]; break;
     case 2:
+      if (TsubasaDownloadsOn(self)) {
+        [self showDownloads:0];
+        break;
+      }
+      [_bar showPopover:what];
+      break;
     case 3:
     case 4:
     case 5: [_bar showPopover:what]; break;
@@ -4266,6 +4337,7 @@ static NSString* TsubasaClipboardText(void) {
             _strip.overviewShown, _overlays.switcherShown);
   }
   if (const int rewind = TsubasaRewindKey(event)) return rewind == 1;
+  if (const int downloads = TsubasaDownloadsKey(event)) return downloads == 1;
   // The file picker has the keyboard: its field gets keys; Tsubasa's and Chrome's shortcuts
   // wait (but the field's editing keys work).
   if (_files.shown) {
@@ -4393,7 +4465,7 @@ static NSString* TsubasaClipboardText(void) {
   const BOOL momentum = event.momentumPhase != NSEventPhaseNone;
   const NSEventPhase phase = event.phase;
   // ⌥⌘ and a scroll goes back in time; once there, any scroll does (its results scroll themselves).
-  if (!TsubasaRewindShown() && !_private && !_panel.shown && !_files.shown && !momentum && (event.scrollingDeltaX || event.scrollingDeltaY) &&
+  if (!TsubasaRewindShown() && !TsubasaDownloadsShown() && !_private && !_panel.shown && !_files.shown && !momentum && (event.scrollingDeltaX || event.scrollingDeltaY) &&
       (event.modifierFlags & (NSEventModifierFlagOption | NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagShift)) ==
           (NSEventModifierFlagOption | NSEventModifierFlagCommand)) {
     TsubasaRewindToggle(self, _root);
@@ -4404,6 +4476,11 @@ static NSString* TsubasaClipboardText(void) {
     if ([self hitAt:event.locationInWindow].enclosingScrollView) return NO;
     TsubasaRewindScroll(event);
     return YES;
+  }
+  // Over the downloads, only their lists scroll.
+  if (TsubasaDownloadsShown()) {
+    NSView* hit = [self hitAt:event.locationInWindow];
+    if (TsubasaDownloadsContains(hit)) return !hit.enclosingScrollView;
   }
   const BOOL phaseless = !momentum && phase == NSEventPhaseNone;
   const BOOL starts =

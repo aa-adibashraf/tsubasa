@@ -127,6 +127,8 @@ pub enum Show {
     PrivateWindow,
     /// The strip as it was, and searching what was read.
     Rewind,
+    /// The files a page links to, to pick from.
+    PageFiles,
     /// The next thing on the focused page that's new since it was last read.
     NextChange,
     /// Cut a piece out of the focused page, for the space's board.
@@ -2188,7 +2190,7 @@ impl Tsubasa {
             }
             Cmd::Rewind => self.commands.push(Command::Show(Show::Rewind)),
             Cmd::PrivateWindow => self.commands.push(Command::Show(Show::PrivateWindow)),
-            Cmd::Bookmark | Cmd::Reader | Cmd::Print | Cmd::NextChange | Cmd::CutOut => {
+            Cmd::Bookmark | Cmd::Reader | Cmd::Print | Cmd::NextChange | Cmd::CutOut | Cmd::PageFiles => {
                 if focus.is_none() {
                     return false;
                 }
@@ -2197,6 +2199,7 @@ impl Tsubasa {
                     Cmd::Reader => Show::Reader,
                     Cmd::NextChange => Show::NextChange,
                     Cmd::CutOut => Show::CutOut,
+                    Cmd::PageFiles => Show::PageFiles,
                     _ => Show::Print,
                 }));
             }

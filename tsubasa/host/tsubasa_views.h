@@ -63,6 +63,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property(readonly) NSArray<NSDictionary<NSString*, id>*>* downloads;
 @property(readonly) NSArray<NSDictionary<NSString*, id>*>* extensions;
 - (void)download:(uint32_t)download action:(uint32_t)action;
+// One of Tsubasa's own set out: it flies from the page into the bar's button.
+- (void)downloadTookOff:(NSString*)name;
+- (void)showDownloads:(long long)item;  // the Downloads view, with one picked (0: none)
+- (void)addDownloads:(nullable NSString*)text;  // its card for new ones
+- (void)showPageFiles:(TsubasaTab)tab;
 - (void)extension:(NSString*)extensionId action:(uint32_t)action;
 // The extension popup's popover closed (a click elsewhere): the browser lets the popup go.
 - (void)extensionPopupClosed;
@@ -556,6 +561,37 @@ NSString* TsubasaAgentCuttings(BOOL all);
 void TsubasaCuttingsSave(void);
 NSString* TsubasaCuttingsTest(NSString* act);
 NSMenuItem* TsubasaMenuItem(NSString* title, NSString* _Nullable symbol, void (^block)(void));
+// Downloads (tsubasa_downloads.mm, tsubasa_downloads_view.mm; the engine: tsubasa_flights.mm). Not in a
+// private window, whose downloads are the browser's own: TsubasaDownloadsOn is NO there.
+void TsubasaStartDownloads(NSString* folder, id<TsubasaViewsHost> host, id<TsubasaWindowDelegate> _Nullable browser);
+BOOL TsubasaDownloadsOn(id<TsubasaViewsHost> host);
+void TsubasaSaveDownloads(void);  // at quit: waits for the disk
+// The browser's own downloads changed: shown with Tsubasa's, and large ones taken over.
+void TsubasaBrowserRenames(uint32_t download, NSString* name);  // it's being asked to call one that
+NSString* _Nullable TsubasaFolderForDownload(NSDictionary<NSString*, NSString*>* file);
+BOOL TsubasaDownloadLink(id<TsubasaViewsHost> host, NSString* url, TsubasaTab tab, BOOL start);
+void TsubasaBrowserDownloads(id<TsubasaViewsHost> host, NSArray<NSDictionary<NSString*, id>*>* downloads);
+NSUInteger TsubasaDownloadsInTheAir(double* _Nullable progress);
+void TsubasaDownloadNotified(long long item);  // its notification was clicked
+void TsubasaNotifyDownload(long long item, NSString* title, NSString* body);  // tsubasa_watches.mm
+// The settings (tsubasa_flights.h), and whether one that's on unless it's turned off is off.
+id _Nullable TsubasaDownloadsSetting(NSString* key);
+void TsubasaSetDownloadsSetting(NSString* key, id _Nullable value);
+BOOL TsubasaIsOff(NSString* setting);
+// Over the window, as Rewind is. `item`: the one to have picked (0: none).
+void TsubasaShowDownloads(id<TsubasaViewsHost> host, NSView* root, long long item);
+void TsubasaHideDownloads(void);
+BOOL TsubasaDownloadsShown(void);
+int TsubasaDownloadsKey(NSEvent* event);  // as TsubasaRewindKey
+BOOL TsubasaDownloadsContains(NSView* _Nullable view);
+// The card for new ones, with what `text` has in it; and the one with a page's files.
+void TsubasaAddDownloads(id<TsubasaViewsHost> host, NSView* root, NSString* _Nullable text);
+void TsubasaPageFiles(id<TsubasaViewsHost> host, NSView* root, TsubasaTab tab);
+// The bar's popover: the ones there now, filled into `root` (its width is set); its height.
+CGFloat TsubasaFillDownloadsGlance(id<TsubasaViewsHost> host, NSView* root, void (^close)(void), void (^again)(void));
+// Links on a pasteboard (dropped on the bar's button), or nil.
+NSString* _Nullable TsubasaDroppedLinks(NSPasteboard* board);
+NSString* TsubasaDownloadsTest(NSString* act);
 // Rewind: the strip as it was, over the window (tsubasa_rewind.mm).
 void TsubasaRewindToggle(id<TsubasaViewsHost> host, NSView* root);
 BOOL TsubasaRewindShown(void);

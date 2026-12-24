@@ -122,6 +122,7 @@ pub enum Cmd {
     NextChange,
     CutOut,
     Board,
+    PageFiles,
 }
 
 pub struct CmdInfo {
@@ -149,7 +150,8 @@ pub const COMMANDS: &[CmdInfo] = &[
     CmdInfo { cmd: Cmd::Overview, name: "Overview", about: "Zooms out to show every page in this space. Click one to go there." },
     CmdInfo { cmd: Cmd::MiniWindow, name: "Open mini window", about: "A small floating window for a quick look. Links from other apps open here." },
     CmdInfo { cmd: Cmd::RecentPages, name: "Recent pages", about: "Hold ⌃ and tap ⇥ to step through pages by when you last used them." },
-    CmdInfo { cmd: Cmd::Downloads, name: "Downloads", about: "Files you’ve downloaded, newest first." },
+    CmdInfo { cmd: Cmd::Downloads, name: "Downloads", about: "What’s coming down, what’s waiting and everything that has landed. Paste links there to get them." },
+    CmdInfo { cmd: Cmd::PageFiles, name: "Get files from this page", about: "Every file, picture, film and song the page links to or shows: pick the ones you want." },
     CmdInfo { cmd: Cmd::Extensions, name: "Extensions", about: "Your extensions; run one on this page or manage them." },
     CmdInfo { cmd: Cmd::Settings, name: "Settings", about: "Colours and wallpaper for this space; layout, launch, Peek and the switcher for all." },
     CmdInfo { cmd: Cmd::Archive, name: "Archive", about: "Pages swept from the strip. Searchable here; open one to bring it back." },

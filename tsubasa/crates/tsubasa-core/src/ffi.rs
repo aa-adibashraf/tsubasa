@@ -548,6 +548,7 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
                 Show::NextChange => 28,
                 Show::CutOut => 29,
                 Show::NoBoard => 30,
+                Show::PageFiles => 31,
             },
             std::ptr::null(),
         ),
@@ -2248,6 +2249,35 @@ pub unsafe extern "C" fn tsubasa_memory_free(bytes: *mut u8, length: usize) {
         // SAFETY: as documented: the boxed slice it was made from.
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(bytes, length)) });
     }
+}
+
+/// The downloads' list (downloads.rs), behind a lock: one thread at a time works in it.
+pub struct TsubasaDownloads(std::sync::Mutex<crate::downloads::Downloads>);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_downloads_open(path: *const c_char) -> *mut TsubasaDownloads {
+    let Some(path) = cstr(path) else { return std::ptr::null_mut() };
+    crate::downloads::Downloads::open(path).map_or(std::ptr::null_mut(), |d| Box::into_raw(Box::new(TsubasaDownloads(std::sync::Mutex::new(d)))))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_downloads_close(d: *mut TsubasaDownloads) {
+    if !d.is_null() {
+        // SAFETY: the pointer came from tsubasa_downloads_open and isn't used again.
+        drop(unsafe { Box::from_raw(d) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_downloads_call(d: *mut TsubasaDownloads, op: *const c_char, args: *const c_char) -> *mut c_char {
+    let Some(op) = cstr(op) else { return std::ptr::null_mut() };
+    let args = cstr(args).and_then(|a| serde_json::from_str(a).ok()).unwrap_or(serde_json::Value::Null);
+    // SAFETY: null, or a pointer from tsubasa_downloads_open, not closed yet.
+    let out = match unsafe { d.as_ref() } {
+        Some(d) => d.0.lock().ok().and_then(|mut d| d.call(op, &args)),
+        None => crate::downloads::think(op, &args),
+    };
+    out.map_or(std::ptr::null_mut(), |v| out_string(v.to_string()))
 }
 
 #[cfg(test)]

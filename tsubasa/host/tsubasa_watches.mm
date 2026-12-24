@@ -302,6 +302,26 @@ NSString* Short(NSString* s) {
                                                                      completionHandler:^(BOOL, NSError*) {}];
 }
 
+// A download that landed or failed while the person was elsewhere (tsubasa_downloads.mm). macOS asks
+// whether Tsubasa may the first time there's something to say.
+- (void)notifyDownload:(long long)download title:(NSString*)title body:(NSString*)body {
+  if (getenv("TSUBASA_TEST_OFFSCREEN")) {
+    fprintf(stderr, "tsubasa: download notify: %s — %s\n", title.UTF8String, body.UTF8String);
+    return;
+  }
+  [self listenForClicks];
+  UNMutableNotificationContent* c = [[UNMutableNotificationContent alloc] init];
+  c.title = title;
+  c.body = body;
+  c.userInfo = @{@"tsubasaDownload" : @(download)};
+  UNNotificationRequest* r = [UNNotificationRequest requestWithIdentifier:[NSString stringWithFormat:@"tsubasa.download.%lld", download] content:c trigger:nil];
+  UNUserNotificationCenter* center = UNUserNotificationCenter.currentNotificationCenter;
+  [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
+                        completionHandler:^(BOOL may, NSError*) {
+                          if (may) [center addNotificationRequest:r withCompletionHandler:nil];
+                        }];
+}
+
 - (void)notify:(NSDictionary*)w title:(NSString*)title body:(NSString*)body {
   if (getenv("TSUBASA_TEST_WATCH")) {
     // Tests: logged, not shown (no permission prompt on the person's screen).
@@ -329,10 +349,13 @@ NSString* Short(NSString* s) {
     didReceiveNotificationResponse:(UNNotificationResponse*)response
              withCompletionHandler:(void (^)(void))done {
   NSString* wid = response.notification.request.content.userInfo[@"tsubasaWatch"];
+  NSNumber* download = response.notification.request.content.userInfo[@"tsubasaDownload"];
   dispatch_async(dispatch_get_main_queue(), ^{
     if (wid.length) {
       [NSApp activateIgnoringOtherApps:YES];
       [self open:wid];
+    } else if (download) {
+      TsubasaDownloadNotified(download.longLongValue);
     }
   });
   done();
@@ -454,6 +477,10 @@ void TsubasaWatchesStart(id<TsubasaViewsHost> host, NSString* dir) {
   if (g_watches || !dir) return;
   g_watches = [[TsubasaWatches alloc] initWithDir:dir];
   g_watches.host = host;
+}
+
+void TsubasaNotifyDownload(long long item, NSString* title, NSString* body) {
+  [g_watches notifyDownload:item title:title body:body];
 }
 
 NSString* TsubasaWatchProblem(NSString* when, NSString* every) {

@@ -1,0 +1,434 @@
+Index: src/chrome/browser/download/download_target_determiner.cc
+===================================================================
+--- src.orig/chrome/browser/download/download_target_determiner.cc
++++ src/chrome/browser/download/download_target_determiner.cc
+@@ -29,6 +29,7 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/safe_browsing/metrics_collector/safe_browsing_metrics_collector_factory.h"
+ #include "chrome/browser/supervised_user/supervised_user_url_filtering_service_factory.h"
++#include "chrome/browser/tsubasa/download_hook.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/download/public/common/download_interrupt_reasons.h"
+@@ -400,6 +401,16 @@ DownloadTargetDeterminer::Result
+           DownloadPathGenerationEvent::USE_LAST_PROMPT_DIRECTORY, false);
+     } else {
+       target_directory = download_prefs_->DownloadPath();
++#if BUILDFLAG(IS_MAC)
++      // Tsubasa: the folder and the rules set in its own settings.
++      if (tsubasa::g_download_folder_hook && !download_prefs_->IsDownloadPathManaged()) {
++        base::FilePath own = tsubasa::g_download_folder_hook(
++            download_->GetURL(), download_->GetTabUrl(), download_->GetMimeType(), generated_filename);
++        if (own.IsAbsolute()) {
++          target_directory = std::move(own);
++        }
++      }
++#endif
+       RecordDownloadPathGeneration(
+           DownloadPathGenerationEvent::USE_DEFAULTL_DOWNLOAD_DIRECTORY, false);
+     }
+Index: src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+===================================================================
+--- src.orig/chrome/browser/renderer_context_menu/render_view_context_menu.cc
++++ src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+@@ -113,6 +113,7 @@
+ #include "chrome/browser/supervised_user/supervised_user_url_filtering_service_factory.h"
+ #include "chrome/browser/sync/send_tab_to_self_sync_service_factory.h"
+ #include "chrome/browser/translate/chrome_translate_client.h"
++#include "chrome/browser/tsubasa/download_hook.h"
+ #include "chrome/browser/tsubasa/extension_window_hook.h"
+ #include "chrome/browser/translate/translate_service.h"
+ #include "chrome/browser/tsubasa/window_hook.h"
+@@ -805,6 +806,13 @@ int CollapseCommandsForUMA(int id) {
+   if (id == 50198) {
+     return IDC_CONTENT_CONTEXT_OPENLINKNEWTAB;
+   }
++  // Its Download Link, Video and Audio (kTsubasaDownloadLink, kTsubasaDownloadMedia): Save … As.
++  if (id == 50197) {
++    return IDC_CONTENT_CONTEXT_SAVELINKAS;
++  }
++  if (id == 50196) {
++    return IDC_CONTENT_CONTEXT_SAVEAVAS;
++  }
+ 
+   if (id >= IDC_SPELLCHECK_LANGUAGES_FIRST &&
+       id <= IDC_SPELLCHECK_LANGUAGES_LAST) {
+@@ -1122,6 +1130,16 @@ constexpr int kTsubasaDownloadImage = 50
+ // profiles (plain Chromium windows, outside Tsubasa).
+ constexpr int kTsubasaOpenLinkPeek = 50198;
+ 
++// Tsubasa: Download Link, Download Video and Download Audio, straight down with Tsubasa's own
++// downloads (tsubasa/download_hook.h). Shown where Tsubasa can.
++constexpr int kTsubasaDownloadLink = 50197;
++constexpr int kTsubasaDownloadMedia = 50196;
++
++bool TsubasaDownloads(content::WebContents* contents, const GURL& url, bool start) {
++  return contents && tsubasa::g_download_link_hook && url.is_valid() && url.SchemeIsHTTPOrHTTPS() &&
++         tsubasa::g_download_link_hook(contents, url, start);
++}
++
+ bool TsubasaLinkMenu() {
+   return tsubasa::g_peek_next_hook != nullptr;
+ }
+@@ -2315,6 +2333,9 @@ void RenderViewContextMenu::AppendLinkIt
+                                 /*add_separator=*/false);
+     }
+ 
++    if (TsubasaDownloads(source_web_contents_, params_.link_url, /*start=*/false)) {
++      menu_model_.AddItem(kTsubasaDownloadLink, u"Download Link");
++    }
+     menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_SAVELINKAS,
+                                     IDS_CONTENT_CONTEXT_SAVELINKAS);
+   }
+@@ -2570,6 +2591,9 @@ void RenderViewContextMenu::AppendAudioI
+   menu_model_.AddSeparator(ui::NORMAL_SEPARATOR);
+   menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_OPENAVNEWTAB,
+                                   IDS_CONTENT_CONTEXT_OPENAUDIONEWTAB);
++  if (TsubasaDownloads(source_web_contents_, params_.src_url, /*start=*/false)) {
++    menu_model_.AddItem(kTsubasaDownloadMedia, u"Download Audio");
++  }
+   menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_SAVEAVAS,
+                                   IDS_CONTENT_CONTEXT_SAVEAUDIOAS);
+   menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_COPYAVLOCATION,
+@@ -2608,6 +2632,9 @@ void RenderViewContextMenu::AppendVideoI
+   menu_model_.AddSeparator(ui::NORMAL_SEPARATOR);
+   menu_model_.AddItemWithStringId(IDC_CONTENT_CONTEXT_OPENAVNEWTAB,
+                                   IDS_CONTENT_CONTEXT_OPENVIDEONEWTAB);
++  if (TsubasaDownloads(source_web_contents_, params_.src_url, /*start=*/false)) {
++    menu_model_.AddItem(kTsubasaDownloadMedia, u"Download Video");
++  }
+ 
+   ui::SimpleMenuModel* target_model = &menu_model_;
+   if (use_submenu) {
+@@ -3782,6 +3809,7 @@ bool RenderViewContextMenu::IsCommandIdE
+       return true;
+ 
+     case IDC_CONTENT_CONTEXT_SAVELINKAS:
++    case kTsubasaDownloadLink:
+       return IsSaveLinkAsEnabled();
+ 
+     case IDC_CONTENT_CONTEXT_SAVEIMAGEAS:
+@@ -3835,6 +3863,7 @@ bool RenderViewContextMenu::IsCommandIdE
+ 
+     case IDC_CONTENT_CONTEXT_SAVEAVAS:
+     case IDC_CONTENT_CONTEXT_SAVEPLUGINAS:
++    case kTsubasaDownloadMedia:
+       return IsSaveAsEnabled();
+ 
+     case IDC_CONTENT_CONTEXT_OPENAVNEWTAB:
+@@ -4191,6 +4220,13 @@ void RenderViewContextMenu::ExecuteComma
+       ExecSaveAs();
+       break;
+ 
++    case kTsubasaDownloadLink:
++      TsubasaDownloads(source_web_contents_, params_.link_url, /*start=*/true);
++      break;
++    case kTsubasaDownloadMedia:
++      TsubasaDownloads(source_web_contents_, params_.src_url, /*start=*/true);
++      break;
++
+     case kTsubasaDownloadImage:
+       RecordDownloadSource(DOWNLOAD_INITIATED_BY_CONTEXT_MENU);
+       TsubasaDownloadImage(source_web_contents_, GetRenderFrameHost(), params_);
+Index: src/chrome/browser/tsubasa/BUILD.gn
+===================================================================
+--- src.orig/chrome/browser/tsubasa/BUILD.gn
++++ src/chrome/browser/tsubasa/BUILD.gn
+@@ -27,6 +27,7 @@ source_set("tsubasa") {
+     "page_host.h",
+     "page_host.mm",
+     "devtools_hook.h",
++    "download_hook.h",
+     "permission_hook.h",
+     "shield.h",
+     "side_panel.h",
+Index: src/chrome/browser/tsubasa/download_hook.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/download_hook.h
+@@ -0,0 +1,36 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++//
++// Chrome's downloads and Tsubasa's: where Chrome puts a file (the folder and the rules set in
++// Tsubasa, download_target_determiner.cc), and the page menu's Download Link, Video and Audio
++// (render_view_context_menu.cc), which come down with Tsubasa's own downloads.
++
++#ifndef CHROME_BROWSER_TSUBASA_DOWNLOAD_HOOK_H_
++#define CHROME_BROWSER_TSUBASA_DOWNLOAD_HOOK_H_
++
++#include <string>
++
++class GURL;
++namespace base {
++class FilePath;
++}
++namespace content {
++class WebContents;
++}
++
++namespace tsubasa {
++
++// The folder for a file Chrome is about to save without asking. Empty: Chrome's own.
++using DownloadFolderHook = base::FilePath (*)(const GURL& url,
++                                              const GURL& page,
++                                              const std::string& mime,
++                                              const base::FilePath& name);
++inline DownloadFolderHook g_download_folder_hook = nullptr;
++
++// Whether Tsubasa can bring `url` down for this page; with `start`, it does.
++using DownloadLinkHook = bool (*)(content::WebContents* contents, const GURL& url, bool start);
++inline DownloadLinkHook g_download_link_hook = nullptr;
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_DOWNLOAD_HOOK_H_
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -121,6 +121,7 @@
+ #include "chrome/browser/devtools/devtools_toggle_action.h"
+ #include "chrome/browser/devtools/devtools_window.h"
+ #include "chrome/browser/tsubasa/devtools_hook.h"
++#include "chrome/browser/tsubasa/download_hook.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/browser/preloading/preloading_prefs.h"
+ #include "chrome/browser/tsubasa/cuttings.h"
+@@ -964,13 +965,7 @@ content::StoragePartitionConfig SpacePar
+                                                  /*in_memory=*/false);
+ }
+ 
+-uint64_t PartitionIdOf(content::WebContents* contents) {
+-  content::SiteInstance* site = contents ? contents->GetSiteInstance() : nullptr;
+-  content::StoragePartition* partition = site ? contents->GetBrowserContext()->GetStoragePartition(site) : nullptr;
+-  if (!partition) {
+-    return 0;
+-  }
+-  const content::StoragePartitionConfig& config = partition->GetConfig();
++uint64_t PartitionIdOf(const content::StoragePartitionConfig& config) {
+   uint64_t id = 0;
+   if (config.partition_domain() != "tsubasa" || !config.partition_name().starts_with("space-") ||
+       !base::StringToUint64(config.partition_name().substr(6), &id)) {
+@@ -978,6 +973,11 @@ uint64_t PartitionIdOf(content::WebConte
+   }
+   return id;
+ }
++uint64_t PartitionIdOf(content::WebContents* contents) {
++  content::SiteInstance* site = contents ? contents->GetSiteInstance() : nullptr;
++  content::StoragePartition* partition = site ? contents->GetBrowserContext()->GetStoragePartition(site) : nullptr;
++  return partition ? PartitionIdOf(partition->GetConfig()) : 0;
++}
+ 
+ // The storage the next new tab Tsubasa opens should get (set just before it opens one).
+ std::optional<uint64_t> g_next_partition;
+@@ -2283,6 +2283,38 @@ class TestPickListener : public ui::Sele
+   void FileSelectionCanceled() override { LOG(WARNING) << "tsubasa: test pick: cancelled"; }
+ };
+ 
++// Why a download failed, in words. Empty: it was cancelled.
++NSString* WhyInterrupted(download::DownloadInterruptReason reason) {
++  switch (reason) {
++    case download::DOWNLOAD_INTERRUPT_REASON_NONE:
++    case download::DOWNLOAD_INTERRUPT_REASON_USER_CANCELED:
++      return @"";
++    case download::DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN:
++    case download::DOWNLOAD_INTERRUPT_REASON_CRASH:
++      return @"Tsubasa quit before it had landed.";
++    case download::DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE:
++      return @"There isn’t room for it on the disk.";
++    case download::DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED:
++      return @"Its folder can’t be written to.";
++    case download::DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED:
++    case download::DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN:
++      return @"Its server doesn’t let you have it.";
++    case download::DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT:
++      return @"Its server doesn’t have it any more.";
++    case download::DOWNLOAD_INTERRUPT_REASON_SERVER_CERT_PROBLEM:
++      return @"Its server couldn’t show it’s the real one.";
++    case download::DOWNLOAD_INTERRUPT_REASON_LOCAL_DOWNLOAD_BLOCKED:
++      return @"It was blocked: its page is secure, and its connection wasn’t.";
++    default:
++      break;
++  }
++  if (reason < download::DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED) {
++    return @"It couldn’t be saved.";
++  }
++  return reason < download::DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED ? @"The connection was lost."
++                                                                    : @"Its server stopped before it was all here.";
++}
++
+ // Chrome's downloads and extensions, as Tsubasa's tab bar shows them.
+ class TsubasaServices : public content::DownloadManager::Observer,
+                      public download::DownloadItem::Observer,
+@@ -2326,10 +2358,14 @@ class TsubasaServices : public content::
+     manager_->RemoveObserver(this);
+     manager_ = nullptr;
+   }
+-  void OnDownloadUpdated(download::DownloadItem* item) override { SchedulePush(); }
++  void OnDownloadUpdated(download::DownloadItem* item) override {
++    said_.erase(item);
++    SchedulePush();
++  }
+   void OnDownloadDestroyed(download::DownloadItem* item) override {
+     observed_.erase(item);
+     pages_.erase(item);
++    said_.erase(item);
+     SchedulePush();
+   }
+   void OnExtensionLoaded(content::BrowserContext*, const extensions::Extension* extension) override {
+@@ -2394,6 +2430,23 @@ class TsubasaServices : public content::
+       case 1: platform_util::ShowItemInFolder(profile_, item->GetTargetFilePath()); break;
+       case 2: item->Cancel(/*user_cancel=*/true); break;
+       case 3: item->Remove(); break;
++      case 4:
++        if (item->GetState() == download::DownloadItem::IN_PROGRESS && !item->IsPaused()) item->Pause();
++        break;
++      case 5:
++        if (item->CanResume()) item->Resume(/*user_resume=*/true);
++        break;
++      case 6:
++        // One at a time: letting it through can end it.
++        if (item->GetState() != download::DownloadItem::IN_PROGRESS) {
++          break;
++        }
++        if (item->IsInsecure()) {
++          item->ValidateInsecureDownload();
++        } else if (item->IsDangerous()) {
++          item->ValidateDangerousDownload();
++        }
++        break;
+     }
+   }
+ 
+@@ -2514,6 +2567,11 @@ class TsubasaServices : public content::
+       if (item->IsTransient() || item->IsTemporary()) {
+         continue;
+       }
++      // What was over is as it was: there can be years of them.
++      if (auto said = said_.find(item); said != said_.end()) {
++        [list addObject:said->second];
++        continue;
++      }
+       const auto state = item->GetState();
+       // Not named yet (Save As… is still asking where): it shows, and flies to the downloads
+       // button, once there's a file.
+@@ -2526,7 +2584,9 @@ class TsubasaServices : public content::
+       NSString* detail = s == 1   ? [NSString stringWithFormat:@"%.1f MB", mb]
+                          : s == 2 ? @"Failed or cancelled"
+                                   : @"";
+-      [list addObject:@{
++      base::TimeDelta left;
++      const bool knows_left = s == 0 && item->TimeRemaining(&left);
++      NSDictionary* one = @{
+         @"id" : @(item->GetId()),
+         @"name" : base::SysUTF8ToNSString(item->GetFileNameToReportUser().BaseName().value()),
+         @"progress" : @(pct >= 0 ? pct / 100.0 : -1.0),
+@@ -2535,7 +2595,28 @@ class TsubasaServices : public content::
+         @"url" : base::SysUTF8ToNSString(item->GetURL().spec()),
+         @"mime" : base::SysUTF8ToNSString(item->GetMimeType()),
+         @"page" : pages_.count(item) ? pages_[item] : @"",
+-      }];
++        @"got" : @(item->GetReceivedBytes()),
++        @"size" : @(item->GetTotalBytes() > 0 ? item->GetTotalBytes() : s == 1 ? item->GetReceivedBytes() : -1),
++        @"speed" : @(s == 0 && !item->IsPaused() ? item->CurrentSpeed() : 0),
++        @"left" : @(knows_left ? left.InSecondsF() : -1.0),
++        @"paused" : @(s == 0 && item->IsPaused()),
++        @"resumes" : @(s == 2 && item->CanResume()),
++        @"path" : base::SysUTF8ToNSString(item->GetTargetFilePath().value()),
++        @"half" : s == 1 ? @"" : base::SysUTF8ToNSString(item->GetFullPath().value()),
++        @"asked" : @(item->GetTargetDisposition() == download::DownloadItem::TARGET_DISPOSITION_PROMPT),
++        @"began" : @(item->GetStartTime().InSecondsFSinceUnixEpoch()),
++        @"ended" : @(item->GetEndTime().is_null() ? 0 : item->GetEndTime().InSecondsFSinceUnixEpoch()),
++        @"from" : base::SysUTF8ToNSString(item->GetTabUrl().spec()),
++        @"partition" : @(manager_ ? PartitionIdOf(manager_->SerializedEmbedderDownloadDataToStoragePartitionConfig(
++                                        item->GetSerializedEmbedderDownloadData()))
++                                  : 0),
++        @"why" : s == 2 ? WhyInterrupted(item->GetLastReason()) : @"",
++        @"held" : @(s != 0 ? 0 : item->IsInsecure() ? 2 : item->IsDangerous() ? 1 : 0),
++      };
++      if (s != 0) {
++        said_[item] = one;
++      }
++      [list addObject:one];
+     }
+     if (@available(macOS 14, *)) {
+       [controller_ setDownloads:list];
+@@ -2547,6 +2628,7 @@ class TsubasaServices : public content::
+   raw_ptr<content::DownloadManager> manager_ = nullptr;
+   std::set<download::DownloadItem*> observed_;
+   std::map<download::DownloadItem*, NSString*> pages_;
++  std::map<download::DownloadItem*, NSDictionary*> said_;  // of those that are over
+   bool push_scheduled_ = false;
+   base::ScopedObservation<extensions::ExtensionRegistry, extensions::ExtensionRegistryObserver> registry_observation_{this};
+   base::WeakPtrFactory<TsubasaServices> weak_factory_{this};
+@@ -3673,6 +3755,33 @@ void PageHost::AttachToBrowser(Profile*
+       BrowserWindowInterface* tsubasa_window = g_page_host->browser_strip_->browser_.get();
+       return tsubasa_window->GetProfile() == profile ? tsubasa_window : nullptr;
+     };
++    // Where Chrome's downloads go, and the page menu's Download Link (tsubasa/download_hook.h).
++    tsubasa::g_download_folder_hook = [](const GURL& url, const GURL& page, const std::string& mime,
++                                         const base::FilePath& name) -> base::FilePath {
++      if (!g_page_host || !g_page_host->browser_strip_) {
++        return base::FilePath();
++      }
++      TsubasaWindowController* own = g_page_host->browser_strip_->controller_;
++      if (![own respondsToSelector:@selector(folderForDownload:)]) {
++        return base::FilePath();
++      }
++      NSString* folder = [own folderForDownload:@{
++        @"url" : base::SysUTF8ToNSString(url.spec()),
++        @"from" : base::SysUTF8ToNSString(page.spec()),
++        @"mime" : base::SysUTF8ToNSString(mime),
++        @"name" : base::SysUTF8ToNSString(name.BaseName().value()),
++      }];
++      return folder.length ? base::FilePath(folder.fileSystemRepresentation) : base::FilePath();
++    };
++    tsubasa::g_download_link_hook = [](content::WebContents* contents, const GURL& url, bool start) -> bool {
++      BrowserStrip* owner = StripOf(contents);
++      if (!owner || contents->GetBrowserContext()->IsOffTheRecord()) {
++        return false;
++      }
++      TsubasaWindowController* own = owner->controller_;
++      return [own respondsToSelector:@selector(downloadURL:fromTab:start:)] &&
++             [own downloadURL:base::SysUTF8ToNSString(url.spec()) fromTab:IdOf(contents) start:start];
++    };
+     tsubasa::g_peek_next_hook = [](const GURL& url) { PeekPending().push_back(url); };
+     tsubasa::g_peek_contents_hook = [](content::WebContents* contents) {
+       BrowserStrip* owner = StripOf(contents);
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -124,7 +124,8 @@ typedef uint64_t TsubasaTab;
+ // A picture of the tab's page, about `size` points, for the switcher,
+ // Overview and hover previews. Call `done` on the main thread (nil if none).
+ - (void)tsubasaSnapshotTab:(TsubasaTab)tab size:(NSSize)size done:(void (^)(NSImage* _Nullable image))done;
+-// Downloads: 0 open, 1 show in Finder, 2 cancel, 3 remove from the list.
++// Downloads: 0 open, 1 show in Finder, 2 cancel, 3 remove from the list, 4 pause, 5 go on (one that's
++// paused, or failed and says it `resumes`), 6 keep one that's `held`.
+ - (void)tsubasaDownload:(uint32_t)download action:(uint32_t)action;
+ // Extensions: 0 run on the focused page, 1 pin to the tab bar, 2 unpin,
+ // 3 open the extensions page, 4 open the Chrome Web Store.
+@@ -263,8 +264,20 @@ API_AVAILABLE(macos(14.0))
+ // (NSNumber 0–1, or -1 when unknown), @"state" (NSNumber 0 in progress,
+ // 1 done, 2 failed or cancelled), @"detail" (e.g. "3.1 MB of 12 MB"), and
+ // optionally @"url" (where it came from), @"mime" and @"page" (the title of
+-// the page it was downloaded from): Tsubasa may name it from them.
++// the page it was downloaded from): Tsubasa may name it from them. And what the browser knows of it:
++// @"got", @"size" (bytes; -1 unknown), @"speed" (bytes a second), @"left" (seconds; -1 unknown),
++// @"paused", @"resumes" (failed, but can go on), @"path" (the file, or where it's to be), @"half" (what's
++// there of it so far), @"asked" (the person chose where), @"began" and @"ended" (since 1970; 0 not yet),
++// @"from" (the page's address), @"partition" (whose logins), @"why" (a failure, in words; empty when it
++// was cancelled) and @"held" (NSNumber: it's all here, or will be, but isn't let through until the person
++// says so: 1 it could be dangerous, 2 its connection wasn't secure).
+ - (void)setDownloads:(NSArray<NSDictionary<NSString*, id>*>*)downloads;
++// Where a file the browser is about to save goes, by the folder and the rules set in Tsubasa (made if it
++// isn't there); nil for the browser's own. `file`: @"url", @"from" (the page's address), @"mime", @"name".
++- (nullable NSString*)folderForDownload:(NSDictionary<NSString*, NSString*>*)file;
++// The page menu's Download Link, Video and Audio: NO when it's to be the browser's (a private window, a
++// link that isn't as secure as its page). With `start`, it's begun.
++- (BOOL)downloadURL:(NSString*)url fromTab:(TsubasaTab)tab start:(BOOL)start;
+ // Extensions with actions. Each: @"id", @"name", @"icon" (NSImage, optional),
+ // @"pinned" (NSNumber BOOL).
+ - (void)setExtensions:(NSArray<NSDictionary<NSString*, id>*>*)extensions;

@@ -142,7 +142,8 @@ enum {
                          // 22 picture in picture on/off for the focused page,
                          // 23 bookmark the focused page (or take it away), 24 Reader
                          // on/off for it, 25 print it, 26 a new private window,
-                         // 27 Rewind, 28 the next change on it, 29 cut a piece out of it, 30 no board here
+                         // 27 Rewind, 28 the next change on it, 29 cut a piece out of it, 30 no board here,
+                         // 31 the files the focused page links to, to pick from
   kTsubasaCmdOpenMini = 11, // text (may be empty): a new tab for the mini window
   // The History scope: pages from history matching text (empty: all), newest first, visited
   // before id (milliseconds since the Unix epoch; 0: now). Answer with tsubasa_core_panel_history
@@ -687,6 +688,28 @@ void tsubasa_memory_close(TsubasaMemory*);
 char* tsubasa_memory_call(TsubasaMemory*, const char* op, const char* args, const uint8_t* picture, size_t length);
 uint8_t* tsubasa_memory_picture(TsubasaMemory*, int64_t visit, size_t* length);
 void tsubasa_memory_free(uint8_t* bytes, size_t length);
+
+// Downloads (downloads.rs): their list, a file of its own, and what they need thinking about apart
+// from the network. NULL if it can't be opened. Any thread, one call at a time.
+typedef struct TsubasaDownloads TsubasaDownloads;
+TsubasaDownloads* tsubasa_downloads_open(const char* path);
+void tsubasa_downloads_close(TsubasaDownloads*);
+// A request with JSON arguments, answered in JSON (NULL: it failed), freed with tsubasa_shield_free.
+// The list:
+//   all      → [{id, …}]
+//   put      {items: [{id, …}]}: added, or replaced
+//   remove   {ids}
+//   meta     {key, value?} → the value kept under a key (null: none)
+// And, with or without one (NULL):
+//   links    {text} → [url]: the web links in it, patterns ([01-20], {a,b}) spelled out
+//   name     {url, disposition, mime} → what the file is called
+//   clean    {name} → a name that can't leave its folder or hide
+//   numbered {name, n} → "name (2).ext"
+//   kind     {name, mime} → picture, film, music, paper, archive, app, other
+//   folder   {rules: [{match, folder}], name, mime, url, page, space} → a folder | null
+//   split    {total, parts: [[from, to, got]], want} → the parts for that many connections
+//   checksum {text, name} → [algorithm, hex] | null
+char* tsubasa_downloads_call(TsubasaDownloads*, const char* op, const char* args);
 
 #ifdef __cplusplus
 }
