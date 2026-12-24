@@ -33,8 +33,8 @@ any script at another tree, such as a new Chromium version prepared beside the c
 
 ## Windows
 
-`chromium/ungoogled-build-win.ps1` clones ungoogled-chromium-windows (Chromium 158 for now, with
-`patches/chromium-158`'s versions of the patches that differ), appends this `series` to its own,
+`chromium/ungoogled-build-win.ps1` clones ungoogled-chromium-windows (Chromium 159; for 158,
+`patches/chromium-158` has the versions of the patches that differ), appends this `series` to its own,
 puts in Tsubasa's name and icons (below), runs its `build.py`, puts `tsubasa_win.dll` and
 `tsubasa.exe` beside `chrome.exe`, and makes the installer. Needs Visual
 Studio 2022's C++ tools and about 120 GB, on a fast disk if there is one (linking `chrome.dll` reads

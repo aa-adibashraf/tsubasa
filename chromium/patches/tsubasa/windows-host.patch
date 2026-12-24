@@ -3368,7 +3368,7 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +      extensions::ExtensionActionRunner* runner =
 +          extensions::ExtensionActionRunner::GetForWebContents(browser->GetTabStripModel()->GetActiveWebContents());
 +      if (extension && runner) {
-+        runner->GrantTabPermissions({extension});
++        runner->GrantTabPermissions({extension}, base::DoNothing());
 +      }
 +      return;
 +    }
@@ -6281,3 +6281,28 @@ Index: src/chrome/browser/tsubasa/file_picker_win.h
 +}  // namespace tsubasa
 +
 +#endif  // CHROME_BROWSER_TSUBASA_FILE_PICKER_WIN_H_
+Index: src/ui/shell_dialogs/base_shell_dialog_win.cc
+===================================================================
+--- src.orig/ui/shell_dialogs/base_shell_dialog_win.cc
++++ src/ui/shell_dialogs/base_shell_dialog_win.cc
+@@ -67,6 +67,10 @@
+ 
+ std::unique_ptr<BaseShellDialogImpl::RunState> BaseShellDialogImpl::BeginRun(
+     HWND owner) {
++  // Tsubasa: a page's own window is inside Tsubasa's; the dialog belongs to the top one.
++  if (owner) {
++    owner = ::GetAncestor(owner, GA_ROOT);
++  }
+   // Cannot run a modal shell dialog if one is already running for this owner.
+   // TODO(crbug.com/580068883): CHECK-exclusion: Convert to a CHECK once we are
+   // confident it won't be triggered.
+@@ -99,6 +103,9 @@
+ }
+ 
+ bool BaseShellDialogImpl::IsRunningDialogForOwner(HWND owner) const {
++  if (owner) {
++    owner = ::GetAncestor(owner, GA_ROOT);  // Tsubasa: as in BeginRun
++  }
+   return (owner && GetOwners().find(owner) != GetOwners().end());
+ }
+ 

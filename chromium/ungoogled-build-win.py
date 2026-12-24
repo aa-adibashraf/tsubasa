@@ -116,7 +116,17 @@ def _guarded_run(args, *rest, **kwargs):
             get_logger().info('Prepared: stopping before the first compiling step (%s)', what[:160])
             sys.exit(0)
         kwargs.pop('timeout', None)
+        global _in_run
+        _in_run = True
+        try:
+            return _run(args, *rest, **kwargs)
+        finally:
+            _in_run = False
     return _run(args, *rest, **kwargs)
+
+
+# subprocess.run makes a Popen of its own; ninja (--ci) is the one build.py makes itself.
+_in_run = False
 
 
 class _GuardedPopen(subprocess.Popen):
@@ -129,6 +139,10 @@ class _GuardedPopen(subprocess.Popen):
             _gn_for_metagen()
         if self._tsubasa_build and os.environ.get('TSUBASA_PREPARE_ONLY') == '1':
             get_logger().info('Prepared: stopping before the first compiling step')
+            sys.exit(0)
+        if self._tsubasa_build and not _in_run and os.environ.get('TSUBASA_STOP_BEFORE_NINJA') == '1':
+            # gn, bindgen and Crubit are built and out/Default is ready for a ninja of one's own.
+            get_logger().info('Ready: stopping before ninja')
             sys.exit(0)
         super().__init__(args, *rest, **kwargs)
 

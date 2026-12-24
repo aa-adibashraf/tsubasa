@@ -257,7 +257,7 @@ an extension's pop-up in Peek.
 
 ## Chromium 158 (2026-12-09)
 
-`ungoogled-build-win.ps1 -Root H:	subasa-chromium-158 -Tag 158.0.8127.107-1.1` (the latest
+`ungoogled-build-win.ps1 -Root H:\tsubasa-chromium-158 -Tag 158.0.8127.107-1.1` (the latest
 ungoogled-chromium-windows tag) builds a second tree beside the 157 one. GitHub stalled the
 submodule clone once: it's cloned with `--shallow-submodules` now.
 
@@ -272,6 +272,26 @@ when it builds 158 (157, the Mac's Chromium, keeps the originals):
 Built 2026-12-10 (`out\Default\chrome.exe`, with the DLL beside it). The `TSUBASA_SELFTEST` run
 matches 157's: a page opens and fills its column, the dock, overview, settings and Ctrl+W work; the
 real-input steps fail as they do on 157 (SendInput is refused on this PC).
+
+## Chromium 159 (2026-12-24)
+
+`ungoogled-build-win.ps1` (its defaults are 159 now: `H:\tsubasa-chromium-159`, tag 159.0.8154.112-1.1). The
+shared patches applied as they are, since the Mac's were made for 159; 158's `windows-host.patch` went to
+`patches/chromium-158/tsubasa/`. What `windows-host.patch` needed:
+- `webview.cc`: the Mac has a block of its own where Tsubasa's went, so ours stands above it.
+- history's `QueryResults::reached_beginning()` is `has_more_results()` (the other way round).
+- `ExtensionActionRunner::GrantTabPermissions` takes what to do afterwards (nothing).
+- Windows' own dialogs (`base_shell_dialog_win.cc`): 159 checks that a dialog's owner is a top window and
+  will crash on it from 163. A page's window is inside Tsubasa's, so the owner is now the top one there.
+
+How it went, for next time:
+- When a patch doesn't fit, `build.py` stops before the name and icons go in, and `-Resume` skips both.
+  Fit the piece by hand, then run what `_brand` in `ungoogled-build-win.py` does (minutes to an hour
+  on this disk: it reads the whole tree).
+- `TSUBASA_STOP_BEFORE_NINJA=1` makes the wrapper stop once gn, bindgen and Crubit are built, for a
+  ninja of one's own: Tsubasa's files first (`-k 40`), then `chrome chromedriver mini_installer`.
+- Blink is slow with `-j 6` (the processor half idle, 6 GB free): `-j 9` at lower priority went
+  twice as fast. `chrome.dll`'s link takes 9 GB, so nothing else then.
 
 ## Not done / not checked
 
@@ -295,8 +315,8 @@ PowerShell's execution policy blocks scripts here: `powershell -ExecutionPolicy 
 
 The public repository (`aa-adibashraf/tsubasa`, remote `tsubasa` here) is the source now. The branch
 `windows` starts at its `main` (0ffad8d, 2026-12-21) with the Windows work on top; the archived
-repository's `windows-port` stays as it was. Nothing is pushed. The Mac is on Chromium 159; the
-Windows tree is still 158 (`H:/tsubasa-chromium-158`), rebuilt only for page-host changes.
+repository's `windows-port` stays as it was. Nothing is pushed. Both are on
+Chromium 159 (Windows since 2026-12-24, `H:/tsubasa-chromium-159`).
 
 New browser-facing features go through **one optional call each way**, so the DLL still runs with a
 Chromium built before them: `tsubasa_win_set_extras` (the host's `ask(tab, kind, json)`, with the

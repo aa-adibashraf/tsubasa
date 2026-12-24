@@ -1,17 +1,18 @@
 # Builds Tsubasa for Windows: ungoogled-chromium-windows at the Chromium the macOS build uses
-# (158.0.8127.107; the Mac is on 159), with Tsubasa's patches (chromium/patches/series) applied after ungoogled's and
+# (159.0.8154.112), with Tsubasa's patches (chromium/patches/series) applied after ungoogled's and
 # Windows' own, then tsubasa_win.dll (tsubasa/crates/tsubasa-win) beside chrome.exe.
 #
 #   powershell -ExecutionPolicy Bypass -File chromium\ungoogled-build-win.ps1 [-Root D:\tsubasa-chromium] [-Jobs 6]
-#                                                                         [-Tag 158.0.8127.107-1.1] [-SkipChromium]
+#                                                                         [-Tag 159.0.8154.112-1.1] [-SkipChromium]
 #
 # Needs (as ungoogled-chromium-windows documents): Visual Studio 2022 with "Desktop development
 # with C++" (MSVC, the Windows 11 SDK with its Debugging Tools), Python 3.11+, Git, about 120 GB
 # free on -Root's drive, and many hours (a 6-core machine: most of a day; 16 GB of RAM wants
-# -Jobs 6 or fewer). Built with it on 2026-11-28 (157) and 2026-12-09 (158).
+# -Jobs 6 or fewer). Built with it on 2026-11-28 (157), 2026-12-09 (158) and
+# 2026-12-24 (159; about ten hours of compiling).
 param(
-  [string]$Root = "H:\tsubasa-chromium-158",
-  [string]$Tag = "158.0.8127.107-1.1",
+  [string]$Root = "H:\tsubasa-chromium-159",
+  [string]$Tag = "159.0.8154.112-1.1",
   [int]$Jobs = 0,
   [switch]$SkipChromium,
   # Resume a build that stopped (build.py --ci skips the steps already done).
@@ -74,9 +75,9 @@ if (-not $SkipChromium) {
     if ($LASTEXITCODE -ne 0) { Fail "clone (is $Tag a tag of ungoogled-chromium-windows?)" }
   }
   $version = (Get-Content (Join-Path $ug "ungoogled-chromium\chromium_version.txt")).Trim()
-  # Tsubasa's patches are made against the macOS build's Chromium (157.0.8103.78); later ones
-  # usually take them with offsets, and build.py stops on any that doesn't apply.
-  if ($version -ne "157.0.8103.78") { Write-Host "note: Chromium $version here; Tsubasa's patches are made against 157.0.8103.78" -ForegroundColor Yellow }
+  # Tsubasa's patches are made against the macOS build's Chromium 159; later ones usually take
+  # them with offsets, and build.py stops on any that doesn't apply.
+  if ($version -notlike "159.*") { Write-Host "note: Chromium $version here; Tsubasa's patches are made against 159" -ForegroundColor Yellow }
 
   Step "Tsubasa's patches, for after the domain substitution"
   # On macOS Tsubasa's patches go on after ungoogled's patches *and* its domain substitution, so

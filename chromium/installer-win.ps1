@@ -8,7 +8,7 @@
 #
 # It isn't signed: Windows may ask about it when it comes from the internet.
 param(
-  [string]$Src = "H:\tsubasa-chromium-158\ungoogled-chromium-windows\build\src",
+  [string]$Src = "H:\tsubasa-chromium-159\ungoogled-chromium-windows\build\src",
   [string]$Bin,
   [int]$Jobs = 6,
   [string]$Out
