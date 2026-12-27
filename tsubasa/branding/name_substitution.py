@@ -139,9 +139,20 @@ MEANING = re.compile(r'\bmeaning="([^"]*)"')
 TRANSLATION = re.compile(r'(<translation id=")(\d+)("[^>]*>)(.*?)(</translation>\n?)', re.DOTALL)
 
 
+def read(path):
+    """A file's text with its own line endings (write_text would make them the system's)."""
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def write(path, text):
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+
+
 def sub_grd(path):
     """Returns (path, original, new text, {old id: new id}) or None if unchanged."""
-    original = path.read_text(encoding="utf-8")
+    original = read(path)
     ids = {}
 
     def one(m):
@@ -162,7 +173,7 @@ def sub_grd(path):
 
 def sub_xtb(args):
     path, idmap = args
-    original = path.read_text(encoding="utf-8")
+    original = read(path)
     seen = set(re.findall(r'<translation id="(\d+)"', original)) - set(idmap)
 
     def one(m):
@@ -201,11 +212,11 @@ def substitute(src, backup):
     with tarfile.open(backup, "w:gz") as tar:
         for p, o, _ in changed:
             data = o.encode("utf-8")
-            info = tarfile.TarInfo(str(p.relative_to(src)))
+            info = tarfile.TarInfo(p.relative_to(src).as_posix())
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
     for p, _, t in changed:
-        p.write_text(t, encoding="utf-8")
+        write(p, t)
     print(f"{NAME}: {len(grd_results)} of {len(grds)} .grd/.grdp and {len(xtb_results)} of "
           f"{len(xtbs)} .xtb files rewritten, {len(idmap)} message ids remapped; originals in {backup}")
 

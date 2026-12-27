@@ -1,5 +1,6 @@
 //! `tsubasa`: an agent's way into the Tsubasa browser. Each command is one request over the
-//! browser's agent socket (`agent.sock` in its user data folder; owner-only) and prints the
+//! browser's agent socket (`agent.sock` in its user data folder, on Windows a named pipe; only
+//! this account's) and prints the
 //! browser's answer: short text meant for a model to read (snapshots are `ref kind name` lines).
 //!
 //!   tsubasa open <url>              a page in the Agents space (in the background); its snapshot
@@ -44,16 +45,60 @@
 //! `-t <tab>` picks a page (t1, t2…); without it, the last one used.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 
 const SKILL: &str = include_str!("../skill/SKILL.md");
 
+#[cfg(unix)]
+type Stream = std::os::unix::net::UnixStream;
+/// The pipe, opened as a file.
+#[cfg(windows)]
+type Stream = std::fs::File;
+
+/// Where the browser listens: TSUBASA_AGENT_SOCKET, else this account's pipe (tsubasa-win's
+/// pipe.rs has the same rule).
+#[cfg(windows)]
+fn socket_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("TSUBASA_AGENT_SOCKET") {
+        return Some(PathBuf::from(p));
+    }
+    let user: String = std::env::var("USERNAME").unwrap_or_default().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+    Some(PathBuf::from(format!(r"\\.\pipe\tsubasa-agent-{user}")))
+}
+
+#[cfg(windows)]
+fn connect_to(path: &std::path::Path) -> std::io::Result<Stream> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut tries = 0;
+    loop {
+        // What answers may know who asks, never act as them (SECURITY_IDENTIFICATION).
+        match std::fs::OpenOptions::new().read(true).write(true).security_qos_flags(0x0001_0000).open(path) {
+            // ERROR_PIPE_BUSY: between two callers; it listens again in a moment.
+            Err(e) if e.raw_os_error() == Some(231) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            r => return r,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn connect_to(path: &std::path::Path) -> std::io::Result<Stream> {
+    let s = Stream::connect(path)?;
+    // A handoff waits for the person: minutes, not seconds.
+    s.set_read_timeout(Some(std::time::Duration::from_secs(1800))).ok();
+    Ok(s)
+}
+
+/// The person's folder.
+fn home() -> PathBuf { PathBuf::from(std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default()) }
+
 /// Where the browser listens: TSUBASA_AGENT_SOCKET, else the installed app's user data folder,
 /// else a dev build's.
+#[cfg(unix)]
 fn socket_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("TSUBASA_AGENT_SOCKET") {
         return Some(PathBuf::from(p));
@@ -67,17 +112,17 @@ fn socket_path() -> Option<PathBuf> {
 }
 
 struct Browser {
-    stream: UnixStream,
-    reader: BufReader<UnixStream>,
+    stream: Stream,
+    reader: BufReader<Stream>,
     next: u64,
 }
 
 impl Browser {
     fn connect() -> Result<Browser, String> {
         let path = socket_path().ok_or("Tsubasa isn't running (no agent socket found)")?;
-        let stream = UnixStream::connect(&path).map_err(|e| format!("can't reach Tsubasa at {}: {e}", path.display()))?;
-        // A handoff waits for the person: minutes, not seconds.
-        stream.set_read_timeout(Some(Duration::from_secs(1800))).ok();
+        let stream = connect_to(&path).map_err(|e| {
+            if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound { "Tsubasa isn't running".to_string() } else { format!("can't reach Tsubasa at {}: {e}", path.display()) }
+        })?;
         let reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
         Ok(Browser { stream, reader, next: 1 })
     }
@@ -112,7 +157,10 @@ fn words(s: &str) -> Vec<String> {
     let mut any = false;
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
+        // A Windows path's backslashes are its own (C:\Users\me\photo.jpg).
+        let path = cur.len() > 1 && cur.as_bytes()[0].is_ascii_alphabetic() && cur.as_bytes()[1] == b':' && !cur.contains('/');
         match (quote, c) {
+            (_, '\\') if path => cur.push(c),
             (None, '"' | '\'') => {
                 quote = Some(c);
                 any = true;
@@ -336,8 +384,9 @@ fn main() {
         Some("mcp") => mcp(),
         Some("skill") => {
             if args.get(1).map(String::as_str) == Some("install") {
-                // In ~/.agents/skills (shared by agents), linked into ~/.claude/skills.
-                let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+                // In ~/.agents/skills (shared by agents), linked into ~/.claude/skills (on Windows,
+                // where links need a right most accounts don't have, a copy).
+                let home = home();
                 let dir = home.join(".agents/skills/tsubasa-browser");
                 let claude = home.join(".claude/skills");
                 let link = claude.join("tsubasa-browser");
@@ -345,11 +394,10 @@ fn main() {
                     .and_then(|_| std::fs::write(dir.join("SKILL.md"), SKILL))
                     .and_then(|_| std::fs::create_dir_all(&claude))
                     .and_then(|_| {
-                        if link.symlink_metadata().is_ok() {
-                            Ok(())
-                        } else {
-                            std::os::unix::fs::symlink("../../.agents/skills/tsubasa-browser", &link)
-                        }
+                        #[cfg(windows)]
+                        return std::fs::create_dir_all(&link).and_then(|_| std::fs::write(link.join("SKILL.md"), SKILL));
+                        #[cfg(unix)]
+                        if link.symlink_metadata().is_ok() { Ok(()) } else { std::os::unix::fs::symlink("../../.agents/skills/tsubasa-browser", &link) }
                     });
                 if let Err(e) = done {
                     eprintln!("tsubasa: {e}");
@@ -395,6 +443,7 @@ mod tests {
         assert_eq!(words("type e1 'it''s'"), vec!["type", "e1", "its"]);
         assert_eq!(words(r#"type e1 "a\nb""#), vec!["type", "e1", "a\nb"]);
         assert_eq!(steps(r#"fill e3 "a; b"; press Enter"#), vec![r#"fill e3 "a; b""#, "press Enter"]);
+        assert_eq!(words(r"upload e7 C:\Users\new\a.jpg 'C:\My photos\b.jpg'"), vec!["upload", "e7", r"C:\Users\new\a.jpg", r"C:\My photos\b.jpg"]);
         let (cmd, args, tab) = request(words("snap -a -t t2")).unwrap();
         assert_eq!((cmd.as_str(), args, tab.as_deref()), ("snapshot", vec!["-a".to_string()], Some("t2")));
     }

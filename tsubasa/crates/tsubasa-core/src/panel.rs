@@ -414,10 +414,12 @@ impl Panel {
         }
     }
 
-    pub fn next_scope(&mut self, back: bool) {
-        let i = Scope::ALL.iter().position(|s| *s == self.scope()).unwrap_or(0) as i32;
-        let n = Scope::ALL.len() as i32;
-        self.scope = Some(Scope::ALL[(i + if back { n - 1 } else { 1 }).rem_euclid(n) as usize]);
+    /// The scope after (or before) this one; `bookmarks` false: this browser hasn't that one.
+    pub fn next_scope(&mut self, back: bool, bookmarks: bool) {
+        let all = if bookmarks { &Scope::ALL[..] } else { &Scope::ALL[..4] };
+        let i = all.iter().position(|s| *s == self.scope()).unwrap_or(0) as i32;
+        let n = all.len() as i32;
+        self.scope = Some(all[(i + if back { n - 1 } else { 1 }).rem_euclid(n) as usize]);
         self.sel = 0;
     }
 }
@@ -488,8 +490,8 @@ fn command_strength(name: &str, q: &str) -> u8 {
 }
 
 /// The command that answers best, with its strength (`command_strength`).
-fn command_hit(q: &str) -> Option<(u8, usize)> {
-    COMMANDS.iter().enumerate().map(|(i, c)| (command_strength(c.name, q), i)).filter(|x| x.0 > 0).max_by_key(|x| (x.0, std::cmp::Reverse(x.1)))
+fn command_hit(m: &Model, q: &str) -> Option<(u8, usize)> {
+    COMMANDS.iter().enumerate().filter(|(_, c)| !m.without.contains(&c.cmd)).map(|(i, c)| (command_strength(c.name, q), i)).filter(|x| x.0 > 0).max_by_key(|x| (x.0, std::cmp::Reverse(x.1)))
 }
 
 pub fn looks_like_url(q: &str) -> bool {
@@ -608,7 +610,7 @@ pub fn results(m: &Model, p: &Panel) -> Vec<Group> {
     };
     let cmd_items = |q: &str, limit: usize| -> Vec<Item> {
         let alt = command_words(q);
-        let mut v: Vec<(f32, usize)> = COMMANDS.iter().enumerate().filter_map(|(i, c)| { let s = fuzzy(c.name, q).max(fuzzy(c.name, &alt)); (s >= 0.0).then_some((s, i)) }).collect();
+        let mut v: Vec<(f32, usize)> = COMMANDS.iter().enumerate().filter(|(_, c)| !m.without.contains(&c.cmd)).filter_map(|(i, c)| { let s = fuzzy(c.name, q).max(fuzzy(c.name, &alt)); (s >= 0.0).then_some((s, i)) }).collect();
         if !q.is_empty() {
             v.sort_by(|a, b| b.0.total_cmp(&a.0));
         }
@@ -661,12 +663,12 @@ pub fn results(m: &Model, p: &Panel) -> Vec<Group> {
             } else {
                 &[Cmd::Reload, Cmd::AskAgent, Cmd::Back, Cmd::Forward, Cmd::MoveTo, Cmd::SleepPage, Cmd::PictureInPicture, Cmd::Wider, Cmd::Narrower, Cmd::ClosePage]
             };
-            out.push(Group { label: "This page".into(), items: cmds.iter().filter_map(|c| COMMANDS.iter().position(|x| x.cmd == *c)).map(Item::Cmd).collect() });
+            out.push(Group { label: "This page".into(), items: cmds.iter().filter(|c| !m.without.contains(c)).filter_map(|c| COMMANDS.iter().position(|x| x.cmd == *c)).map(Item::Cmd).collect() });
             return out;
         }
         let hit = if looks_like_url(raw) { None } else { top_hit(m, p, &q) };
         // A command by its name, as in ⌘T: first when it's the best answer ("reload", "close tab").
-        let cmd = if looks_like_url(raw) { None } else { command_hit(&q) };
+        let cmd = if looks_like_url(raw) { None } else { command_hit(m, &q) };
         let first = match (cmd, &hit) {
             (Some((st, i)), hit) if st == 3 || (st == 2 && hit.as_ref().is_none_or(|h| h.0 < 3)) => Some(Item::Cmd(i)),
             _ => None,
@@ -747,7 +749,7 @@ pub fn results(m: &Model, p: &Panel) -> Vec<Group> {
     let hit = if top.is_empty() && scope == Scope::All { top_hit(m, p, &q) } else { None };
     // A command by its name ("settings", "downloads", "close tab") comes first too: before a page,
     // unless a site's own name starts with what was typed; its name exactly, before anything.
-    let cmd = if top.is_empty() && scope == Scope::All { command_hit(&q) } else { None };
+    let cmd = if top.is_empty() && scope == Scope::All { command_hit(m, &q) } else { None };
     let best = match (cmd, hit) {
         (Some((st, i)), hit) if st == 3 || (st == 2 && hit.as_ref().is_none_or(|h| h.0 < 3)) => Some(Item::Cmd(i)),
         (_, hit) => hit.map(|h| h.1),

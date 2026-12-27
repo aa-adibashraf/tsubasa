@@ -7,7 +7,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 src="${1:?usage: apply.sh <chromium src>}"
 n=0; skipped=()
 while read -r from to; do
-  [[ -z "${from:-}" || "$from" == \#* ]] && continue
+  to="${to%$'\r'}"  # (a Windows checkout)
+  [[ -z "${from:-}" || "$from" == $'\r' || "$from" == \#* ]] && continue
   # Only replace files the tree has: a target missing from this Chromium (an icon added in a
   # later version, like 158's browser_logo.icon on ungoogled's 157) isn't built from anyway.
   if [[ ! -e "$src/$to" ]]; then skipped+=("$to"); continue; fi

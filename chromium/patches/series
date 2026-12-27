@@ -48,3 +48,4 @@ tsubasa/hidden-chrome.patch
 tsubasa/cuttings.patch
 tsubasa/undo-close.patch
 tsubasa/downloads.patch
+tsubasa/windows-host.patch
