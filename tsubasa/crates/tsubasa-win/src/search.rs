@@ -18,8 +18,8 @@ use crate::win::{Hit, State, Win};
 
 /// Room round the panel for its shadow.
 pub const MARGIN: f32 = 44.0;
-const WIDTH: f32 = 800.0 + 2.0 * MARGIN;
-const HEIGHT: f32 = 640.0;
+const WIDTH: f32 = crate::panel::WIDTH + 2.0 * MARGIN;
+const HEIGHT: f32 = crate::panel::TALLEST + 2.0 * MARGIN;
 
 /// A window of Tsubasa's besides the browser's, drawn and clicked with the same code: its size and
 /// hits stand in for the browser window's meanwhile (`State::through`).
@@ -111,7 +111,7 @@ impl State {
         let (sw, sh) = ((mi.rcWork.right - mi.rcWork.left) as f32 / k, (mi.rcWork.bottom - mi.rcWork.top) as f32 / k);
         s.pane.w = WIDTH.min(sw);
         // A little above the middle, where the panel is in the browser too.
-        let top = (sh * 0.16 - MARGIN).max(0.0);
+        let top = ((sh * 0.13).min(116.0) - MARGIN).max(0.0);
         s.pane.h = HEIGHT.min(sh - top);
         let px = |v: f32| (v * k).round() as i32;
         s.before = before;
@@ -184,7 +184,7 @@ impl State {
 
     pub fn draw_search(&mut self) {
         if self.searching() && self.panel.open {
-            self.draw_pane(Which::Search, crate::draw::panel);
+            self.draw_pane(Which::Search, |st| drop(crate::panel::draw(st)));
         }
     }
 

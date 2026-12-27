@@ -79,6 +79,26 @@ fn words_beside(said: &[(R, String)], r: R) -> Option<usize> {
 }
 
 impl State {
+    /// What a control of the bar or a grip says under the pointer, with its shortcut.
+    pub fn hit_tip(&self, h: Hit) -> Option<String> {
+        let keys = match h {
+            Hit::GripBack(_) => "Alt+Left",
+            Hit::GripForward(_) => "Alt+Right",
+            Hit::GripReload(_) => "Ctrl+R",
+            Hit::GripClose(_) => "Ctrl+W",
+            Hit::DockPlus => "Ctrl+T",
+            Hit::Search if !self.bar_shows("searchWords") => "Ctrl+T",
+            Hit::DockClose(_) => return Some("Close page".into()),
+            Hit::GripSite(_) => return Some("Site: pop out, copy link, zoom, notifications and more".into()),
+            Hit::GripMove(_) => return Some("Drag to move the page along the strip".into()),
+            Hit::GripWidth(_) => return Some("Width (or drag the page\u{2019}s right edge)".into()),
+            Hit::GripPin(_) | Hit::GripDev(_) | Hit::PinBack(_) | Hit::Downloads | Hit::Extensions | Hit::Settings => "",
+            _ => return None,
+        };
+        let words = self.hit_words(h)?;
+        Some(if keys.is_empty() { words } else { format!("{words} ({keys})") })
+    }
+
     /// A control that shows only a picture, in words.
     fn hit_words(&self, h: Hit) -> Option<String> {
         let title = |id: u64| {
@@ -97,9 +117,11 @@ impl State {
             Hit::GripReload(_) => "Reload".into(),
             Hit::GripWidth(_) => "Page width".into(),
             Hit::GripPin(id) => if self.pages.iter().any(|p| p.id == id && p.has(PAGE_PINNED)) { "Unpin page" } else { "Pin page" }.into(),
-            Hit::GripSleep(_) => "Sleep page".into(),
             Hit::GripClose(_) => "Close page".into(),
-            Hit::GripSite(id) => format!("Site: {}", self.pages.iter().find(|p| p.id == id).map_or("", |p| p.domain.as_str())),
+            Hit::DockClose(id) => format!("Close {}", title(id)),
+            Hit::GripDev(_) => "Developer".into(),
+            Hit::GripSite(_) => "Site".into(),
+            Hit::GripAddress(id) => format!("Address: {}", self.pages.iter().find(|p| p.id == id).map_or("", |p| p.domain.as_str())),
             Hit::GripBoosts(_) => "Boosts".into(),
             Hit::RewindDial => "Time".into(),
             Hit::CardCorner(_) => "Resize the piece".into(),
@@ -152,7 +174,7 @@ impl State {
         let whole = |r: &R| r.w >= self.w - 2.0 && r.h >= self.h - 2.0;
         for (r, h) in &self.hits {
             let role = match h {
-                Hit::None | Hit::Caption | Hit::Wallpaper | Hit::RewindBack | Hit::PanelBody | Hit::PopBody | Hit::PanelScrim | Hit::PopScrim | Hit::OverviewScrim | Hit::PeekScrim(_) | Hit::Edge(_) | Hit::DrawerEdge(..) | Hit::GripMove(_) | Hit::Slider(_) | Hit::Slide(_) => continue,
+                Hit::None | Hit::Caption | Hit::Wallpaper | Hit::RewindBack | Hit::PanelBody | Hit::PopBody | Hit::PanelScrim | Hit::PopScrim | Hit::OverviewScrim | Hit::PeekScrim(_) | Hit::Edge(_) | Hit::DrawerEdge(..) | Hit::GripMove(_) | Hit::Pad | Hit::Slide(_) => continue,
                 Hit::Dock(_) => Role::Tab,
                 Hit::PanelRow(_) => Role::Item,
                 Hit::Edit(_) | Hit::PanelField | Hit::FindField | Hit::PopField => Role::Edit,

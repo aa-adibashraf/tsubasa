@@ -192,7 +192,7 @@ impl State {
         }
         self.close_pop();
         self.core.panel_close();
-        self.overview = false;
+        self.set_overview(false);
         self.switcher = None;
         if self.sheet.is_some() {
             self.close_settings();
@@ -727,10 +727,10 @@ fn cards(st: &mut State, r: &Rewind, stage: R, pages: &[Value], live: bool, want
 
 /// A page's sheet with its shadow; the one a search came for glows.
 fn sheet_of(st: &State, r: R, glow: bool) {
-    for i in 1..=8 {
-        let f = i as f32 * 3.0;
-        let c = if glow { AMBER.a(0.035) } else { C::black(0.045) };
-        st.g.round(R::new(r.x - f, r.y - f + if glow { 0.0 } else { 8.0 }, r.w + 2.0 * f, r.h + 2.0 * f), 12.0 + f, c);
+    if glow {
+        st.g.shadow(r, 12.0, 20.0, 0.0, AMBER.a(0.4));
+    } else {
+        crate::draw::lift(st, r, 12.0, 1.4, 1.0);
     }
     st.g.round(r, 12.0, C(0.15, 0.14, 0.17, 1.0));
 }

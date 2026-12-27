@@ -383,6 +383,21 @@ Still different: there's no update check.
 `%LOCALAPPDATA%\Tsubasa\User Data`; a build run from its own folder uses that too, unless it's given
 `--user-data-dir`. Tests must give it.
 
+**What the installer shows.** Chromium's `setup.exe` says nothing, works or fails, and opens the browser only the
+first time. `setup_window_win.cc` (in `setup.exe`, called from `setup_main.cc`) gives it a window: it asks for
+Tsubasa to be closed and goes on by itself once nothing runs from `Application` (`tsubasa.exe` counts too: an agent
+may keep it open), shows that it's working, opens Tsubasa, and says what went wrong, with the log's path under
+Details. `--do-not-launch-chrome` keeps it silent. What fails before `setup.exe` is running is said by
+`mini_installer_exe_main.cc`.
+
+- Over the same version, Chromium compared files by size only and left them when they matched. Tsubasa is built many
+  times on one Chromium version, so `duplicate_tree_detector.cc` compares what's in them.
+- To try it without touching the installed Tsubasa: change the product's names inside a copy of `setup.exe` (UTF-16
+  `Tsubasa` to another word as long) and put that and a small `chrome.7z` with a stand-in `chrome.exe` into a copy
+  of `mini_installer.exe` as `BN` resources. It then installs to a folder and registry keys of its own. Give it
+  `--installerdata` with `do_not_create_any_shortcuts`. An update makes its shortcuts all the same: remove them
+  (desktop, Start menu, Quick Launch).
+
 The panel's own window (`search.rs`) and the mini window (`mini.rs`) are each a `Pane`: a topmost
 window with a layer and hits of its own. `State::through` puts its size and hits in the browser
 window's place while the same drawing and clicking code runs. The mini window's page keeps its column,
@@ -426,6 +441,82 @@ where a page's window, or what Chromium draws in it, isn't where its column is.
   had started before the tab strip went, and the page host kept its keep-alives.
 
 (`taskkill` without `/F` closes only the front window, which may be the mini window.)
+
+### The look, against the Mac's (2026-12-27)
+
+The view layer had approximations where the Mac has numbers. What was wrong, and where it's right now:
+
+- **Scrolling a page moved the strip.** Chromium's window for a page passes every wheel on to the window
+  it's in, even one that scrolled the page (seen in the built browser: the script's `pagewheel`, then
+  `strip`). `State::wheel` leaves any wheel over a page (or its tools) alone; Alt and the wheel moves
+  the strip there too, as Option does on the Mac.
+- **Downloads and Extensions opened in the middle.** Every popover with a button opens over it
+  (`open_pop`).
+- **Dither.** The theme counts a cell in a Mac's pixels, two a point. `tsubasa_wallpaper_scale` tells the
+  core the screen's, so a cell is as fine on any. The render is rounded up and drawn pixel for pixel
+  (it was stretched, so cells were uneven). Grain is the Mac's tile at its strength, and the
+  space's darkness is drawn (it wasn't at all). `compose_wall` makes the three into one bitmap for the
+  window, its corners and the glass.
+- **Shadows** are real ones: `Gfx::shadow` (blurred corners made once, stretched along the sides). Pages
+  have the Mac's four, cards `draw::lift`.
+- **Cards over pages are opaque.** A page is a window of Chromium's under Tsubasa's layer, so Tsubasa
+  can't blur it; at 97% its words showed through. The Mac's glass there needs the pages composed into
+  the same visual tree.
+- **The theme popover** is laid out as the Mac's: the pad with up to three colours, presets, two-tone,
+  the dither's size, contrast and exposure.
+- **Pinned sites** share the panel's width, with Add at the end; right-click one to edit, move or remove it.
+- **Window buttons** are a group like the others; each still takes the bar's height, and Close the corner.
+
+Then every other screen, each against its Mac file:
+
+- **Coming and going** (`motion.rs`: the Mac's springs, scales and times, each named after what it moves). The
+  panel, popovers, cards, prompts, the chat, Settings, import and questions come and go through `come`, their
+  dimming apart from their card. What goes is drawn a last time from a recording and takes no clicks.
+- **Peek** (`peek.rs`) has its card, header and buttons; the page is placed once the card is there. The strip
+  under it is clipped out of its page, so no ring or grip shows through.
+- **A page an agent is on** (`aurora.rs`): the violet rim, the light moving at 15 frames a second, and the
+  agent's pointer with its name. It ends with the chat's task (`let_go`), not 20 s after.
+- **Pages that close** shrink and fade: the wallpaper is drawn over them, as Tsubasa can't fade Chromium's
+  window itself.
+- **Icons** are the Mac's names mapped to Segoe Fluent's (`icons.rs`), with its picker, by kind and with search.
+- **A tooltip** goes when its button is pressed (`State::tipped`).
+
+**Scrollbars** are only a thumb, over the page: 6 points, 9 under the pointer, there while it scrolls and
+0.75 s after. On pages it's Chromium's own overlay scrollbar, turned on for Windows and drawn without its track
+and arrows (`native_theme_features.cc`, `native_theme_fluent.cc`, `overlay_scrollbar_constants.*`,
+`fluent_ui_color_mixer.cc`). Chromium takes its colour from the page's background, so a dark page that doesn't
+say it's dark has a light one. Tsubasa's own lists have the same (`ui::bar`). The Mac shows them whatever macOS says; here
+Windows' "Always show scrollbars" (Accessibility) is followed, and brings back Chromium's classic ones.
+
+**Installing an extension froze the window.** Chromium's "Add extension?" was a window of its own that
+disabled Tsubasa's, and the extension's popup opened against Chrome's hidden window, off Tsubasa's. The question
+now opens in the middle of Tsubasa's window, and a popup at its button (`extension_popup.cc`,
+`extension_install_ui_desktop.cc`, by way of `chrome/browser/tsubasa/extension_hook_win.h`).
+
+**Typing went to the page before.** A click on a page moved Tsubasa's focus, and the caret, but not the keyboard:
+Windows gives that to the outermost window, and a page's is inside Tsubasa's. `Win::page_pressed` (from the
+message hook) gives it to the window that was clicked, a page's or its DevTools', and Tsubasa's own fields
+take it back when they're clicked (`take_keyboard`). Nor did Chromium hear that a page's window had gained or lost the
+keyboard, so every page thought it had it: `DesktopWindowTreeHostWin::HandleNativeFocus` and `HandleNativeBlur` now
+move a page's focus with its window's, and `InputMethodWinTSF::OnFocus` takes Windows' text service along.
+The script's `pageclick`, `keys` and `keyboard` (whose it is) check it; run it with nothing else coming to the
+front, as a thread Windows has deactivated has no keyboard at all.
+
+**Blank pages after a restart.** The first page saved becomes Chrome's active tab, and the core took a tab the
+browser goes to for awake, though nothing had loaded: no cover, only an empty page. `browser_activated`
+(tsubasa-core, so the Mac too) leaves a page asleep; it's awake once it starts loading (`TabWatch::DidStartLoading`).
+`IsAsleep` (`page_host_win.cc`) counts a page not loaded yet as asleep from the start.
+
+**Sites' icons are kept** (`favs.rs`), as on the Mac: a small PNG each in the profile's `Tsubasa Favicons`, written
+once a run (never from a private window), for pages asleep since the last one. `State::fav` is what to draw.
+
+Still not as on the Mac: no blur behind the panel and the switcher (they only dim); Peek comes from its
+card's middle, not from the link; the mini window appears without its fade; a dragged tab can't be dropped on
+a folder's label or a space; the DevTools drawer's Inspect isn't lit while it inspects.
+
+`tsubasa-win-test.exe` runs a script of the browser's (`TSUBASA_SELFTEST_SCRIPT`) too, which is the quick
+way to look at one surface. `shot` waits for what moves to come to rest, `now` doesn't; `pagewheel <n> <ms>`
+and `pagepoint <x> <y>` are for what a page shows only while it's scrolled or pointed at.
 
 ### The patch
 

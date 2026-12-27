@@ -25,6 +25,8 @@ pub struct Note {
 
 #[derive(Default)]
 pub struct Everyday {
+    /// The note that has had its time, while its grip closes on it.
+    pub note_gone: Option<Note>,
     /// A closed page asked back of the browser, and which asking this is: the core gives the next
     /// one once this has come.
     undoing: Option<u64>,
@@ -100,7 +102,7 @@ impl State {
     /// A long note about something that stopped.
     pub fn note_done(&mut self, tab: u64, glyph: char) {
         if self.ev.note.as_ref().is_some_and(|n| n.tab == tab && n.glyph == glyph) {
-            self.ev.note = None;
+            self.ev.note_gone = self.ev.note.take();
         }
     }
 
@@ -113,7 +115,7 @@ impl State {
 
     fn note_over(&mut self) {
         if self.ev.note.as_ref().is_some_and(|n| n.until <= Instant::now()) {
-            self.ev.note = None;
+            self.ev.note_gone = self.ev.note.take();
         }
     }
 

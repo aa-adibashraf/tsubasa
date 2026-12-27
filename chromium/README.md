@@ -45,7 +45,8 @@ change to it alone needs only its DLL copied again.
 Tsubasa's files (`chrome.release`) and an identity of its own (`install_static/chromium_install_modes.h`:
 `TsubasaHTM`, `%LOCALAPPDATA%\Tsubasa`), so it never shares a folder, a profile or a default-browser
 entry with another Chromium. It installs for one person, without an administrator, and shows up in
-Settings > Apps > Default apps; run a newer one to update. It isn't signed.
+Settings > Apps > Default apps; run a newer one to update: it asks for Tsubasa to be closed, and opens
+it when it's done (`--do-not-launch-chrome` does neither, and shows nothing). It isn't signed.
 
 After editing the Chromium tree, `python chromium/sync-windows-patch.py <src>` writes the edits back
 to `patches/tsubasa/windows-host.patch` (`--save-base <file>` before a Chromium file's first edit).

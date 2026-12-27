@@ -59,7 +59,7 @@ pub struct Agents {
     /// Pages agents opened (theirs to close).
     pub own: HashSet<u64>,
     /// The person's pages allowed until Tsubasa quits.
-    granted: HashSet<u64>,
+    pub granted: HashSet<u64>,
     /// The person's asleep pages woken to be read: asleep again after.
     woke: HashSet<u64>,
     generation: u64,
@@ -67,6 +67,8 @@ pub struct Agents {
     opened: Vec<u64>,
     loading: HashSet<u64>,
     last_command: Option<Instant>,
+    /// When a chat's task ended: its page isn't in use from then, not 20 s later.
+    pub let_go: Option<Instant>,
     last_input: Option<(u64, Instant)>,
     dialogs: HashMap<u64, Value>,
     inflight: HashMap<u64, Said>,
@@ -81,7 +83,9 @@ pub struct Agents {
     pub now: Option<Now>,
     pub cards: HashMap<u64, Card>,
     /// Where an agent last clicked on a page (its CSS px), and when.
-    pub pointer: HashMap<u64, (f32, f32, Instant)>,
+    pub pointer: HashMap<u64, crate::aurora::Pointed>,
+    /// The light on its page has its next frame coming.
+    pub lit: bool,
 }
 
 fn call(expr: &str) -> String { format!("(window.__tsA || (window.__tsA = {}), {expr})", LIB.trim()) }
@@ -219,6 +223,21 @@ impl State {
 
     /// An agent is at work on it, or opened it: not something the person reads.
     pub fn agent_uses(&self, tab: u64) -> bool { self.agent_own(tab) || self.agents.inflight.contains_key(&tab) || self.agents.now.as_ref().is_some_and(|n| n.tab == tab) }
+    /// The page an agent is on now: while a command runs, for 20 s after its last, or while it needs
+    /// the person.
+    pub fn agent_in_use(&self) -> Option<u64> {
+        let n = self.agents.now.as_ref()?;
+        let lately = self.agents.last_command.is_some_and(|t| t.elapsed().as_secs_f32() < 20.0 && self.agents.let_go.is_none_or(|end| t > end));
+        (n.busy || n.needs.is_some() || lately || self.chat.running()).then_some(n.tab)
+    }
+    /// As if an agent were on a page, for the self test's pictures: `x y` where it clicks.
+    pub fn agent_seem(&mut self, tab: u64, at: &str) {
+        let v: Vec<f32> = at.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+        self.agents.now = Some(Now { tab, title: String::new(), name: "Claude".into(), busy: true, needs: None });
+        if let [x, y] = v[..] {
+            self.agent_points(tab, x, y, true);
+        }
+    }
     pub fn agent_may_use(&self, tab: u64) -> bool { self.agent_own(tab) || self.agents.granted.contains(&tab) || self.core.settings().0.agent_pages == 2 }
 
     /// One of the person's pages, allowed until Tsubasa quits.
@@ -374,7 +393,7 @@ impl State {
 
     fn agent_mouse(&mut self, tab: u64, x: f32, y: f32, clicks: u32) {
         self.agents.last_input = Some((tab, Instant::now()));
-        self.agents.pointer.insert(tab, (x, y, Instant::now()));
+        self.agent_points(tab, x, y, clicks > 0);
         self.protocol(tab, "Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y}), |_, _| {});
         for n in 1..=clicks {
             for kind in ["mousePressed", "mouseReleased"] {
@@ -1013,7 +1032,7 @@ impl State {
                     st.after(i as f32 * 0.02, move |st| st.protocol(tab, "Input.dispatchMouseEvent", s.clone(), |_, _| {}));
                 }
                 st.after(n as f32 * 0.02 + 0.06, move |st| {
-                    st.agents.pointer.insert(tab, (b.0, b.1, Instant::now()));
+                    st.agent_points(tab, b.0, b.1, true);
                     st.agent_after(tab, None, Some("dragged".into()), said.clone());
                 });
             });
@@ -1392,51 +1411,31 @@ impl State {
 
 // --- On the pages ---
 
-/// The card an agent waits on, over its page.
-pub fn page_card(st: &mut State, tab: u64, r: R) {
+/// What an agent asks its person on a page (its handoff, a page it would use), for the card under
+/// the page's grip.
+pub fn asked(st: &State, tab: u64) -> Option<crate::prompts::Asked> {
+    use crate::prompts::{Asked, Do};
     // The chat asks for it itself.
     if st.chat.shown && st.chat.running() && st.agents.needs.is_some() && st.agents.needs_on == tab {
-        return;
+        return None;
     }
-    let Some(card) = st.agents.cards.get(&tab).cloned() else { return };
-    let w = 340.0f32.min(r.w - 24.0);
-    if w < 160.0 {
-        return;
-    }
-    let dh = st.g.wrap_h(&card.detail, w - 36.0, Font::Ui, 12.5).min(120.0);
-    let c = R::new((r.cx() - w / 2.0).round(), r.y + 48.0, w, 46.0 + dh + 56.0);
-    st.over_pages.push(c);
-    ui::card(st, c, 18.0);
-    st.g.icon('\u{E99A}', R::new(c.x + 16.0, c.y + 12.0, 18.0, 22.0), 14.0, C(1.0, 0.65, 0.25, 1.0));
-    st.g.text(&card.title, R::new(c.x + 42.0, c.y + 12.0, w - 58.0, 22.0), Font::Semi, 13.5, C::WHITE, Align::Left);
-    st.g.text_wrap(&card.detail, R::new(c.x + 18.0, c.y + 40.0, w - 36.0, dh + 4.0), Font::Ui, 12.5, C::white(0.7));
-    let answer = move |yes: bool| -> Act {
-        Rc::new(move |st: &mut State| {
+    let card = st.agents.cards.get(&tab)?;
+    let at = [" needs you", " wants to"].iter().find_map(|w| card.title.find(w)).unwrap_or(card.title.len());
+    let answer = |name: &str, yes: bool| {
+        Do::Act(format!("agent/{tab}/{name}"), Rc::new(move |st: &mut State| {
             if let Some(c) = st.agents.cards.remove(&tab) {
                 (c.done)(st, yes);
                 st.agent_publish(false);
             }
-        })
+        }))
     };
-    let y = c.bottom() - 44.0;
-    let yw = ui::button_w(st, &card.yes).max(80.0);
-    let nw = ui::button_w(st, &card.no).max(80.0);
-    ui::primary(st, R::new(c.right() - 16.0 - yw, y, yw, 30.0), &format!("agent/{tab}/yes"), &card.yes, false, answer(true));
-    ui::button(st, R::new(c.right() - 24.0 - yw - nw, y, nw, 30.0), &format!("agent/{tab}/no"), &card.no, true, answer(false));
-}
-
-/// Where an agent just clicked on a page: a ring that spreads and fades.
-pub fn pointer(st: &mut State, tab: u64, r: R) {
-    let Some((x, y, at)) = st.agents.pointer.get(&tab).copied() else { return };
-    let t = at.elapsed().as_secs_f32() / 1.2;
-    let (x, y) = (r.x + x, r.y + y);
-    if t >= 1.0 || !r.contains(x, y) {
-        return;
-    }
-    st.drew_moving = true;
-    st.g.circle(x, y, 5.0, C::rgb(st.look.accent, 0.9 * (1.0 - t)));
-    let d = 8.0 + 18.0 * t;
-    st.g.stroke_round(R::new(x - d, y - d, 2.0 * d, 2.0 * d), d, C::rgb(st.look.accent, 0.8 * (1.0 - t)), 2.0);
+    Some(Asked {
+        who: card.title[..at].into(),
+        after: card.title[at..].into(),
+        items: vec![('\u{E99A}', card.detail.clone())],
+        answers: vec![(card.no.clone(), answer("no", false)), (card.yes.clone(), answer("yes", true))],
+        close: answer("later", false),
+    })
 }
 
 /// The bar's sign of an agent at work: its width, and drawn when `at` says where.

@@ -127,6 +127,10 @@ impl State {
                 }
             }
             "extensions" => self.ex.extensions = v.as_array().cloned().unwrap_or_default(),
+            "extension-added" => {
+                let name = crate::boosts::short(v["name"].as_str().unwrap_or("Extension"), 40);
+                self.toast(&format!("{name} added. It\u{2019}s in Extensions"));
+            }
             "engines" => self.ex.engines = v,
             "piece" => self.piece_said(&v),
             "bookmark" => self.bookmark_said(tab, &v),

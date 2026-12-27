@@ -1026,7 +1026,7 @@ fn self_test_step(t: &SelfTest, step: u32) -> Option<u32> {
     use tsubasa_win::win::Hit;
     let w = win()?;
     let shot = |name: &str| {
-        w.frame_now();
+        if name.ends_with("flying") { w.frame_now() } else { w.settle() }
         let path = format!("{}\\{name}.png", t.out);
         let ok = save_window_png(w.hwnd, &path);
         t.log.borrow_mut().push(format!("shot {name}: {}", if ok { "ok" } else { "failed" }));
@@ -1227,6 +1227,21 @@ fn self_test_step(t: &SelfTest, step: u32) -> Option<u32> {
             let p = w.test_pages().into_iter().find(|p| p.id == id)?;
             log(format!("edge drag: page {id} now {:.0} wide (width code {})", p.rect.w, p.width));
             shot("14-resized");
+            // A wheel over a page is the page's: only over the bar does it move the strip.
+            let moved = |y: f32| {
+                let at = || w.test_pages().first().map_or(0.0, |p| p.rect.x);
+                let was = at();
+                w.test_hover(p.rect.x + p.rect.w / 2.0, y);
+                w.with(|st| st.wheel(-2.0, 0.0));
+                for _ in 0..40 {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                    w.frame_now();
+                }
+                (at() - was).abs() > 20.0
+            };
+            let bar = hit_rect(|h| *h == Hit::Space)?.cy();
+            log(format!("wheel: over a page moves the strip {}, over the bar {}", moved(p.rect.y + 200.0), moved(bar)));
+            w.with(|st| st.wheel(2.0, 0.0));
             // A space's name and colours: Spaces, then its edit button.
             let r = hit_rect(|h| *h == Hit::Space)?;
             w.test_click(r.cx(), r.cy());
@@ -1236,14 +1251,17 @@ fn self_test_step(t: &SelfTest, step: u32) -> Option<u32> {
         }
         21 => {
             shot("15-theme");
+            log(format!("theme: icons {}", w.test_act("theme/icon")));
+            w.frame_now();
+            shot("15b-icons");
+            w.test_act("theme/icon");
+            w.frame_now();
             log(format!("theme popover {:?}", w.test_pop()));
             let before = w.test_theme(0);
-            let s = hit_rect(|h| *h == Hit::PopSource(2))?;
-            w.test_click(s.cx(), s.cy());
-            let k = hit_rect(|h| *h == Hit::Slider(0))?;
-            w.test_click(k.x + k.w * 0.72, k.cy());
-            let d = hit_rect(|h| *h == Hit::PopDither(1))?;
-            w.test_click(d.cx(), d.cy());
+            w.with(|st| st.space_picture(0, 2));
+            let k = hit_rect(|h| *h == Hit::Pad)?;
+            w.test_click(k.x + k.w * 0.72, k.y + k.h * 0.3);
+            log(format!("theme: halftone {}", w.test_act("theme/dither/1")));
             let after = w.test_theme(0);
             log(format!("theme: source {} -> {}, hue {:.0} -> {:.0}, dither {} -> {}", before.source, after.source, before.hue[0], after.hue[0], before.dither, after.dither));
             // Rename it: the field has the name selected.
@@ -1254,7 +1272,13 @@ fn self_test_step(t: &SelfTest, step: u32) -> Option<u32> {
         }
         22 => {
             shot("16-theme-applied");
-            // Separate logins: its own, asked first (the space has pages, they'd reload).
+            // Separate logins, at the end: its own, asked first (the space has pages, they'd reload).
+            let pad = hit_rect(|h| *h == Hit::Pad)?;
+            w.test_wheel(pad.cx(), pad.cy(), -20.0);
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+                w.frame_now();
+            }
             let r = hit_rect(|h| *h == Hit::PopLogins(1))?;
             w.test_click(r.cx(), r.cy());
             w.frame_now();
@@ -1518,7 +1542,12 @@ pub fn main() {
         window.open_store(&format!("{profile}\\Tsubasa.sqlite"));
     }
     // Only the part with real input (the first) needs to be in front.
-    window.show(if part > 1 { SW_SHOWNOACTIVATE } else { SW_SHOW });
+    let scripted = selftest.is_none() && std::env::var("TSUBASA_SELFTEST").is_ok();
+    window.show(if part > 1 || scripted { SW_SHOWNOACTIVATE } else { SW_SHOW });
+    if scripted {
+        // A script of the browser's own test (probe.rs), here.
+        tsubasa_win::probe::maybe_start(&window);
+    }
     if selftest.is_none() {
         let any = !app.pages.borrow().is_empty();
         for u in &urls {

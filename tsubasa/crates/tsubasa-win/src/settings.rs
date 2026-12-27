@@ -146,7 +146,7 @@ impl State {
         }
         self.close_pop();
         self.core.panel_close();
-        self.overview = false;
+        self.set_overview(false);
         let name = SECTIONS.iter().find(|s| s.name == section).map(|s| s.name);
         match (&mut self.sheet, name) {
             (Some(_), None) => {}
@@ -341,11 +341,25 @@ impl State {
                     st.core.space_edit(i, Some(v), None);
                 }
             }))),
-            row("Icon and colours", "", button("Edit the space\u{2019}s theme\u{2026}", move |st| {
+            row("Icon", "Dozens of symbols, by kind, with search.", Control::Own(28.0, Rc::new(move |st, r| {
+                let Some(s) = st.spaces.get(i as usize).cloned() else { return };
+                let h = act(st, r, "set/space/icon", move |st| {
+                    st.close_settings();
+                    st.open_theme(i);
+                    st.show_icons(true);
+                });
+                ui::tip(st, h, "Pick another");
+                let z = crate::draw::press(st, r, h, 0.9);
+                st.g.circle(r.cx(), r.cy(), 14.0, C::rgb(s.swatch, 1.0));
+                st.g.icon(crate::icons::space_icon(s.icon), r, 13.0, if crate::draw::is_light(s.swatch) { C::black(0.85) } else { C::WHITE });
+                st.g.unscale(z);
+            })))
+            .words("symbol emoji picture"),
+            row("Colours", "Colours, presets and the wallpaper live with the space.", button("Edit the space\u{2019}s theme\u{2026}", move |st| {
                 st.close_settings();
                 st.open_theme(i);
             }))
-            .words("theme swatch"),
+            .words("color theme palette presets swatch light dark auto"),
             row("Separate logins", "This space keeps its own cookies and logins. Its pages reload when this changes.", Control::Switch(s.isolated, true, Rc::new(move |st, on| st.isolate_ask(i, on)))).words("cookies accounts"),
         ];
         if s.isolated {
@@ -357,16 +371,7 @@ impl State {
         let mut wall = vec![row(
             "Picture",
             "",
-            Control::Pick(titles(&["Colours", "Cumulus", "Aurora", "Dusk", "Sky", "Your own image"]), picture, true, Rc::new(move |st, v| match v {
-                4 => st.edit_space_theme(i, |t| {
-                    t.source = 4;
-                    t.image = tsubasa_core::model::BUILTIN_SKY.into();
-                    t.dither = 2;
-                    t.two_tone = false;
-                }),
-                5 => st.pick_image(i),
-                v => st.edit_space_theme(i, |t| t.source = v as u32),
-            })),
+            Control::Pick(titles(&["Colours", "Cumulus", "Aurora", "Dusk", "Sky", "Your own image"]), picture, true, Rc::new(move |st, v| st.space_picture(i, v))),
         )
         .words("wallpaper image background")];
         if picture == 5 {
@@ -374,7 +379,7 @@ impl State {
             wall.push(row("Image", name, button("Choose\u{2026}", move |st| st.pick_image(i))));
         }
         wall.push(row("Darkness", "Darkens the wallpaper, so the pages stand out.", Control::Slider(t.darkness, Rc::new(move |st, v| st.edit_space_theme(i, |t| t.darkness = v)))));
-        let texture = vec![
+        let mut texture = vec![
             row(
                 "Dither",
                 "Made for your own images; built-ins stay smooth.",
@@ -384,6 +389,13 @@ impl State {
             row("Two-tone", "Ink and paper from your colours.", Control::Switch(t.two_tone, t.dither != 0, Rc::new(move |st, v| st.edit_space_theme(i, |t| t.two_tone = v)))),
             row("Grain", "", Control::Slider(t.grain / 0.6, Rc::new(move |st, v| st.edit_space_theme(i, |t| t.grain = v * 0.6)))),
         ];
+        if t.dither != 0 {
+            texture.extend([
+                row("Dither size", "", Control::Slider((t.cell - 1.0) / 5.0, Rc::new(move |st, v| st.edit_space_theme(i, |t| t.cell = 1.0 + v * 5.0)))).words("cell dots coarse fine"),
+                row("Contrast", "", Control::Slider((t.contrast - 0.5) / 2.0, Rc::new(move |st, v| st.edit_space_theme(i, |t| t.contrast = 0.5 + v * 2.0)))),
+                row("Exposure", "", Control::Slider(t.exposure + 0.5, Rc::new(move |st, v| st.edit_space_theme(i, |t| t.exposure = v - 0.5)))),
+            ]);
+        }
         // Sites that always open in a space, then a row to add one.
         let names: Vec<String> = self.spaces.iter().map(|s| s.name.clone()).collect();
         let mut rules: Vec<Row> = self
@@ -508,6 +520,35 @@ impl State {
         ]
     }
 
+    /// A space's wallpaper by its place in the menus: Tsubasa's own, the website's sky (dithered as
+    /// the first launch has it), or an image of the person's.
+    pub fn space_picture(&mut self, space: u32, which: usize) {
+        match which {
+            4 => self.edit_space_theme(space, |t| {
+                t.source = 4;
+                t.image = tsubasa_core::model::BUILTIN_SKY.into();
+                t.dither = 2;
+                t.two_tone = false;
+            }),
+            5 => self.pick_image(space),
+            v => self.edit_space_theme(space, |t| t.source = v as u32),
+        }
+    }
+
+    /// One colour more or fewer in a space's theme.
+    pub fn theme_dots(&mut self, space: u32, by: i32) {
+        self.edit_space_theme(space, |t| {
+            t.dots = (t.dots as i32 + by).clamp(1, 3) as u32;
+            // New ones start near the first one's colour, as the Mac's do.
+            for i in 1..3 {
+                if t.sat[i] <= 0.01 {
+                    t.hue[i] = (t.hue[0] + 40.0 * i as f32) % 360.0;
+                    t.sat[i] = 0.7;
+                }
+            }
+        });
+    }
+
     /// An image of the person's own for a space's wallpaper.
     pub fn pick_image(&mut self, space: u32) {
         self.choose_file("Images", "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp", move |st, path| {
@@ -554,11 +595,14 @@ impl State {
 }
 
 /// How tall a row is at width `w`, and its detail's height.
+/// The room a control takes from the words beside it.
+fn beside(w: f32) -> f32 { if w > 0.0 { w + 20.0 } else { 0.0 } }
+
 fn row_size(st: &State, r: &Row, w: f32) -> (f32, f32) {
     if r.detail.is_empty() {
         return (48.0, 0.0);
     }
-    let dh = st.g.wrap_h(&r.detail, w - 32.0 - control_w(st, &r.control) - 16.0, Font::Ui, 12.5);
+    let dh = st.g.wrap_h(&r.detail, w - 32.0 - beside(control_w(st, &r.control)), Font::Ui, 12.5);
     ((13.0 + 18.0 + 3.0 + dh + 13.0f32).max(60.0), dh)
 }
 
@@ -601,7 +645,7 @@ fn draw_groups(st: &mut State, groups: Vec<Group>, x: f32, mut y: f32, w: f32, s
                 st.g.fill(R::new(rr.x + 16.0, rr.y, rr.w - 32.0, 1.0), C::white(0.065));
             }
             let cw = control_w(st, &r.control);
-            let tw = w - 32.0 - cw - 16.0;
+            let tw = w - 32.0 - beside(cw);
             if r.detail.is_empty() {
                 st.g.text(&r.title, R::new(rr.x + 16.0, rr.y, tw, h), Font::Ui, 14.0, C::white(0.94), Align::Left);
             } else {
@@ -631,11 +675,16 @@ fn draw_groups(st: &mut State, groups: Vec<Group>, x: f32, mut y: f32, w: f32, s
     y
 }
 
-pub fn draw(st: &mut State) {
-    let Some(sheet) = st.sheet.clone() else { return };
+/// What dims the window behind it; a press there closes it.
+pub fn scrim(st: &mut State) -> (f32, f32) {
     let full = R::new(0.0, 0.0, st.w, st.h);
     st.g.fill(full, C::black(0.42));
     act(st, full, "settings/out", |st| st.close_settings());
+    (0.0, 0.0)
+}
+
+pub fn draw(st: &mut State) {
+    let Some(sheet) = st.sheet.clone() else { return };
     let w = (SIDEBAR + PAGE_W).min(st.w - 40.0);
     let h = HEIGHT.min(st.h - 40.0);
     let c = R::new(((st.w - w) / 2.0).round(), ((st.h - h) / 2.0).round(), w, h);
@@ -648,7 +697,7 @@ pub fn draw(st: &mut State) {
 
     // The search, then the sections.
     st.g.text("Settings", R::new(side.x + 22.0, side.y + 14.0, 160.0, 26.0), Font::Semi, 15.0, C::white(0.94), Align::Left);
-    ui::edit(st, R::new(side.x + 14.0, side.y + 50.0, side.w - 28.0, 32.0), "settings/find", None, "Search", 13.0, None, None);
+    ui::edit(st, R::new(side.x + 14.0, side.y + 50.0, side.w - 28.0, 32.0), "settings/find", None, "Search settings\u{2026}", 13.0, None, None);
     let find = st.ui.text("settings/find").trim().to_lowercase();
     let mut y = side.y + 98.0;
     for s in SECTIONS {
@@ -684,19 +733,25 @@ pub fn draw(st: &mut State) {
     // The page.
     let p = R::new(side.right(), c.y, c.right() - side.right(), h);
     let sec = SECTIONS.iter().find(|s| s.name == sheet.section).unwrap_or(&SECTIONS[0]);
-    let (title, detail) = if find.is_empty() { (sec.name.to_string(), sec.detail) } else { (format!("Results for \u{201C}{}\u{201D}", st.ui.text("settings/find").trim()), "") };
+    let (title, detail) = if find.is_empty() { (sec.name.to_string(), sec.detail) } else { (format!("Results for \u{201C}{}\u{201D}", st.ui.text("settings/find").trim()), "Settings from every section that match.") };
     st.g.text(&title, R::new(p.x + 40.0, p.y + 26.0, p.w - 160.0, 30.0), Font::Semi, 22.0, C::white(0.96), Align::Left);
     let dh = st.g.wrap_h(detail, p.w - 80.0, Font::Ui, 13.5);
     st.g.text_wrap(detail, R::new(p.x + 40.0, p.y + 59.0, p.w - 80.0, dh + 4.0), Font::Ui, 13.5, C::white(0.55));
-    let close = R::new(p.right() - 44.0, p.y + 14.0, 30.0, 30.0);
-    ui::icon_button(st, close, "settings/close", '\u{E711}', 10.0, C::white(0.7), Rc::new(|st| st.close_settings()));
-    for (i, (glyph, usable)) in [('\u{E76C}', !sheet.forward.is_empty()), ('\u{E76B}', !sheet.back.is_empty())].into_iter().enumerate() {
-        let r = R::new(close.x - 34.0 - 32.0 * i as f32, close.y, 30.0, 30.0);
+    // On the title's line: back and forward as a pair in one well, then Close in its own.
+    let close = R::new(p.right() - INSET - 28.0, p.y + 27.0, 28.0, 28.0);
+    st.g.circle(close.cx(), close.cy(), 14.0, C::white(0.07));
+    let h = ui::icon_button(st, close, "settings/close", '\u{E711}', 9.5, C::white(0.85), Rc::new(|st| st.close_settings()));
+    ui::tip(st, h, "Close (Esc)");
+    let pair = R::new(close.x - 10.0 - 62.0, close.y, 62.0, 28.0);
+    st.g.round(pair, 14.0, C::white(0.07));
+    for (i, (glyph, usable)) in [('\u{E76B}', !sheet.back.is_empty()), ('\u{E76C}', !sheet.forward.is_empty())].into_iter().enumerate() {
+        let r = R::new(pair.x + 2.0 + 30.0 * i as f32, pair.y + 2.0, 28.0, 24.0);
         if usable {
-            let f: Act = Rc::new(move |st| st.step_section(i == 1));
-            ui::icon_button(st, r, if i == 1 { "settings/back" } else { "settings/forward" }, glyph, 11.0, C::white(0.8), f);
+            let f: Act = Rc::new(move |st| st.step_section(i == 0));
+            let h = ui::icon_button(st, r, if i == 0 { "settings/back" } else { "settings/forward" }, glyph, 10.0, C::white(0.85), f);
+            ui::tip(st, h, if i == 0 { "Back" } else { "Forward" });
         } else {
-            st.g.icon(glyph, r, 11.0, C::white(0.2));
+            st.g.icon(glyph, r, 10.0, C::white(0.22));
         }
     }
     let top = p.y + 59.0 + dh + if dh > 0.0 { 16.0 } else { 6.0 };
@@ -740,41 +795,11 @@ pub fn draw(st: &mut State) {
 }
 
 /// The bar's Layout popover: what's changed most, and the way to the rest.
-pub fn layout_pop(st: &mut State) {
-    let (l, s) = (st.look, st.core.settings().0);
-    let mut widths = vec!["\u{2153}", "\u{BD}", "\u{2154}", "Full"];
-    if st.can("script") {
-        widths.push("Fit");
-    }
-    let rows: Vec<(&str, u32, Vec<String>, u32, &'static [u32])> = vec![
-        ("Spacing", 0, titles(&["Tight", "Compact", "Relaxed", "Airy"]), l.spacing, &[0, 1, 2, 3]),
-        ("New tabs open", 19, titles(&widths), s.new_tab_width, &[0, 1, 2, 3, 4]),
-        ("Focus", 2, titles(&["Glow", "Hairline", "Lift only"]), l.ring, &[0, 1, 3]),
-        ("Folders", 3, titles(&["Spine", "Outline"]), l.folders, &[0, 1]),
-        ("Tab bar", 4, titles(&["Bottom", "Top"]), l.bar_top, &[0, 1]),
-        ("Tab titles", 17, titles(&["In front", "Every tab"]), l.tab_titles, &[0, 1]),
-    ];
-    let c = crate::draw::pop_card(st, 430.0, 44.0 + rows.len() as f32 * 40.0 + 54.0);
-    st.g.text("Layout", R::new(c.x + 18.0, c.y + 10.0, 200.0, 26.0), Font::Semi, 13.5, C::WHITE, Align::Left);
-    let mut y = c.y + 42.0;
-    for (label, which, t, now, values) in rows {
-        st.g.text(label, R::new(c.x + 18.0, y, 130.0, 36.0), Font::Ui, 13.0, C::white(0.85), Align::Left);
-        let w = ui::choice_w(st, &t);
-        let cur = values.iter().position(|v| *v == now).unwrap_or(0);
-        ui::choice(st, R::new(c.right() - 16.0 - w, y + 4.0, w, 28.0), &format!("layout/{label}"), &t, cur, Rc::new(move |st, i| st.core.set(which, values[i])));
-        y += 40.0;
-    }
-    st.g.fill(R::new(c.x + 16.0, y + 5.0, c.w - 32.0, 1.0), C::white(0.08));
-    pop_item(st, R::new(c.x + 8.0, y + 12.0, c.w - 16.0, 34.0), "layout/all", '\u{E713}', "All settings\u{2026}", Rc::new(|st| st.open_settings("")));
-}
-
 /// A row of a popover that does something: an icon and words.
 pub fn pop_item(st: &mut State, r: R, name: &str, glyph: char, label: &str, f: Act) {
     let h = act_rc(st, r, name, f);
-    if ui::hover(st, h) {
-        st.g.round(r, 9.0, C::white(0.08));
-    }
-    st.g.icon(glyph, R::new(r.x + 8.0, r.y, 22.0, r.h), 12.0, C::white(0.8));
-    st.g.text(label, R::new(r.x + 38.0, r.y, r.w - 50.0, r.h), Font::Medium, 12.5, C::white(0.88), Align::Left);
+    crate::draw::wash(st, r, 9.0, h, 0.08);
+    st.g.icon(glyph, R::new(r.x + 10.0, r.y, 18.0, r.h), 12.5, C::white(0.95));
+    st.g.text(label, R::new(r.x + 38.0, r.y, r.w - 50.0, r.h), Font::Ui, 12.5, C::white(0.95), Align::Left);
 }
 

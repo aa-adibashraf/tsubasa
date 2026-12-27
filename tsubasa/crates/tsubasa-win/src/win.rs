@@ -29,7 +29,7 @@ use windows::core::*;
 use crate::core::*;
 use crate::devtools::Kind;
 use crate::field::{Edit, Field};
-use crate::gfx::{Gfx, Layer, R};
+use crate::gfx::{C, Gfx, Layer, R};
 use crate::host::Host;
 use crate::sys;
 
@@ -49,8 +49,15 @@ const TIMER_HOVER: usize = 2;
 /// The next of what's to happen in a while (`State::after`).
 pub const TIMER_LATER: usize = 3;
 
+fn hit_key(h: Hit, what: u8) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut s = std::collections::hash_map::DefaultHasher::new();
+    (h, what).hash(&mut s);
+    s.finish()
+}
+
 /// What the pointer is over. Registered while drawing, hit-tested topmost first.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
 pub enum Hit {
     None,
     /// The band's empty space: drags the window.
@@ -58,6 +65,8 @@ pub enum Hit {
     Wallpaper,
     Space,
     Dock(u64),
+    /// The cross on a tab while the pointer is over it.
+    DockClose(u64),
     DockMore,
     /// The + at the dock's end: a new page.
     DockPlus,
@@ -84,11 +93,13 @@ pub enum Hit {
     GripReload(u64),
     GripWidth(u64),
     GripPin(u64),
-    GripSleep(u64),
     GripClose(u64),
-    /// The site's name on a grip: its card. And its boosts' wand.
+    /// The site's name on a grip: its address in the panel.
+    GripAddress(u64),
+    /// Its card, its boosts' wand, its developer menu.
     GripSite(u64),
     GripBoosts(u64),
+    GripDev(u64),
     DrawerEdge(Kind, u64),
     Asleep(u64),
     Fold(u64),
@@ -102,10 +113,7 @@ pub enum Hit {
     PopBody,
     PopSpace(u32),
     PopNewSpace,
-    PopSet(u32, u32),
-    PopBrowserSettings,
     PopSleepIdle,
-    PopSleepSpace,
     PopMove(u64, u32),
     ConfirmYes,
     ConfirmNo,
@@ -120,18 +128,11 @@ pub enum Hit {
     /// The gap right of a page: drag to resize it.
     Edge(u64),
     Overview(u64),
-    OverviewSpace(u32),
     OverviewScrim,
     PopEditSpace(u32),
     PopField,
-    PopIcon(u32),
-    PopSource(u32),
-    PopMode(u32),
-    PopDither(u32),
-    PopDots(u32),
-    /// 0 hue, 1 saturation, 2 lightness, 3 grain, 4 darkness.
-    Slider(u32),
-    PopChooseImage,
+    /// The colour pad: a space's one to three colours.
+    Pad,
     PopDeleteSpace,
     PopDone,
     Prompt(u64, u32),
@@ -168,7 +169,7 @@ impl Hit {
                 | Hit::PopField
                 | Hit::Edge(_)
                 | Hit::DrawerEdge(..)
-                | Hit::Slider(_)
+                | Hit::Pad
                 | Hit::OverviewScrim
                 | Hit::PanelScrim
                 | Hit::PopScrim
@@ -236,9 +237,12 @@ pub enum Drag {
     Edge(u64, f32),
     /// Its developer tools' far edge; the f32 is their left one.
     DrawerEdge(Kind, u64, f32),
-    Slider(u32),
+    /// One of the colour pad's dots.
+    Pad,
     Slide(u64),
     Edit(u64),
+    /// A space in the list of them; the f32 is where on its row it's held.
+    Space(u32, f32),
     /// A cutting, or its corner.
     Card,
     /// Rewind's dial; the f32 is where the pointer was.
@@ -428,6 +432,9 @@ pub struct State {
     pub folds: Vec<Fold>,
     pub spaces: Vec<Space>,
     pub ring: Option<R>,
+    /// Whose ring it is, and since when.
+    ring_on: Option<u64>,
+    pub ring_since: Option<Instant>,
     pub panel: PanelInfo,
     pub rows: Vec<Row>,
     pub pins: Vec<Pin>,
@@ -437,28 +444,61 @@ pub struct State {
     pub lens: Lens,
     /// Where each tab in the dock is drawn now (x, width), easing to its place.
     pub dock_at: HashMap<u64, (f32, f32)>,
+    /// The dock as it's laid out: where it starts, and each part's tab (0: a folder's label, a line)
+    /// and width; where in its tab a drag took hold.
+    pub dock_row: (f32, Vec<(u64, f32)>),
+    pub dock_grab: f32,
     /// This frame's length, for what draws itself moving; `drew_moving`: it isn't there yet.
     pub dt: f32,
     pub drew_moving: bool,
     pub field: Field,
     pub focus: Focus,
-    pub panel_scroll: f32,
+    /// The panel's row last brought into view, the page it last had pictured, and the site it's
+    /// searching with when that came.
+    pub panel_seen: Option<u32>,
+    pub panel_shot: u64,
+    /// Its rows are near their end: history has more to come.
+    pub panel_end: bool,
+    pub panel_chip: Option<(String, Instant)>,
+    /// What comes and goes over the window, and what's on its way somewhere (motion.rs); whether
+    /// Windows is set to show no animations.
+    pub ups: HashMap<u64, crate::motion::Up>,
+    pub glides: HashMap<u64, crate::motion::Glide>,
+    pub calm: bool,
     pub pop: Option<Pop>,
     pub pop_anchor: f32,
+    /// Where its card is, and whether that's under what it's from.
+    pub pop_card: R,
+    pub pop_below: bool,
+    /// The theme popover shows the icons to choose from.
+    pub theme_icons: bool,
+    /// They have only just come: their search takes the keys.
+    pub icons_fresh: bool,
+    /// Where the colour pad is, and which of its dots is being moved.
+    pub pad_at: R,
+    pad_dot: usize,
+    /// The pinned site being edited in the panel (their count: a new one).
+    pub pin_edit: Option<u32>,
     pub switcher: Option<Switcher>,
     pub find: Option<Find>,
     pub toast: Option<(String, Instant)>,
     pub ev: crate::everyday::Everyday,
     pub wall: Option<ID2D1Bitmap1>,
     pub wall_blur: Option<ID2D1Bitmap1>,
-    pub wall_nearest: bool,
-    /// How light the wallpaper is behind the window buttons, in a bar at the top and the bottom.
-    pub wall_light: [f32; 2],
+    /// What was rendered of it, the window's size that was for, and how much of the window it covers.
+    wall_src: Option<ID2D1Bitmap1>,
+    wall_nearest: bool,
+    wall_for: (u32, u32),
+    wall_cover: (u32, u32),
+    /// What `wall` was made of: the render's key, how dark, its size.
+    wall_made: Option<(u64, f32, u32, u32)>,
     wall_key: u64,
     wall_asked: u64,
     pub grain: Option<ID2D1Bitmap1>,
     pub grain_amount: f32,
     pub grips: HashMap<u64, f32>,
+    /// The grip the pointer was last on, and when.
+    grip_left: Option<(u64, Instant)>,
     pub hover: Hit,
     pub pressed: Hit,
     pub hits: Vec<(R, Hit)>,
@@ -481,6 +521,10 @@ pub struct State {
     saved_frozen: bool,
     high_surrogate: Option<u16>,
     peek_raised: Option<u64>,
+    /// The page Peek shows.
+    pub peek: Option<crate::peek::Peek>,
+    /// The page in front before this one.
+    pub was_focused: Option<u64>,
     pub started: Instant,
     pub mem_tabs: HashMap<u64, u32>,
     pub drag: Option<Drag>,
@@ -494,6 +538,8 @@ pub struct State {
     pick_anchor: u64,
     pub prompts: HashMap<u64, Prompt>,
     pub overview: bool,
+    /// The strip on its way back for it, or forward again.
+    pub zoom: Option<crate::overview::Zoom>,
     /// What a screen reader is told.
     pub access: crate::access::Access,
     /// Its icon, big and small (appicon.rs).
@@ -539,6 +585,9 @@ pub struct State {
     pub eases: HashMap<u64, f32>,
     /// Since when the pointer is over the same thing (tooltips).
     pub hover_since: Instant,
+    pub favs: crate::favs::Favs,
+    /// What was pressed: its tooltip has gone until the pointer comes back to it.
+    pub tipped: Hit,
 }
 
 /// Takes the browser's extras' questions (what, page, JSON).
@@ -567,6 +616,13 @@ fn hi(l: LPARAM) -> i32 { ((l.0 >> 16) & 0xffff) as i16 as i32 }
 fn key_down(vk: VIRTUAL_KEY) -> bool { (unsafe { GetKeyState(vk.0 as i32) }) < 0 }
 
 pub fn class_names() -> (Vec<u16>, Vec<u16>, Vec<u16>) { (sys::wide("TsubasaWindow"), sys::wide("TsubasaColumn"), sys::wide("TsubasaHit")) }
+
+/// Whether a window is one of Tsubasa's columns (what a page's is in).
+fn is_column(h: HWND) -> bool {
+    let mut name = [0u16; 32];
+    let n = unsafe { GetClassNameW(h, &mut name) } as usize;
+    class_names().1.strip_suffix(&[0]) == Some(&name[..n])
+}
 
 fn register_classes() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -706,28 +762,47 @@ impl Win {
                 folds: vec![],
                 spaces: vec![],
                 ring: None,
+                ring_on: None,
+                ring_since: None,
                 panel: PanelInfo::default(),
                 rows: vec![],
                 pins: vec![],
                 site: None,
                 field: Field::default(),
                 focus: Focus::Page,
-                panel_scroll: 0.0,
+                panel_seen: None,
+                panel_shot: 0,
+                panel_end: false,
+                panel_chip: None,
+                ups: HashMap::new(),
+                glides: HashMap::new(),
+                calm: false,
                 pop: None,
                 pop_anchor: 0.0,
+                pop_card: R::default(),
+                pop_below: false,
                 switcher: None,
                 find: None,
                 toast: None,
                 ev: Default::default(),
                 wall: None,
                 wall_blur: None,
+                wall_src: None,
                 wall_nearest: false,
-                wall_light: [0.0; 2],
+                wall_for: (0, 0),
+                wall_cover: (0, 0),
+                wall_made: None,
+                theme_icons: false,
+                icons_fresh: false,
+                pad_at: R::default(),
+                pad_dot: 0,
+                pin_edit: None,
                 wall_key: 0,
                 wall_asked: 0,
                 grain: None,
                 grain_amount: 0.0,
                 grips: HashMap::new(),
+                grip_left: None,
                 hover: Hit::None,
                 pressed: Hit::None,
                 hits: vec![],
@@ -746,11 +821,15 @@ impl Win {
                 completion: None,
                 lens: Lens::default(),
                 dock_at: HashMap::new(),
+                dock_row: (0.0, vec![]),
+                dock_grab: 0.0,
                 dt: 0.0,
                 drew_moving: false,
                 saved_frozen: false,
                 high_surrogate: None,
                 peek_raised: None,
+                peek: None,
+                was_focused: None,
                 started: Instant::now(),
                 mem_tabs: HashMap::new(),
                 drag: None,
@@ -762,6 +841,7 @@ impl Win {
                 pick_anchor: 0,
                 prompts: HashMap::new(),
                 overview: false,
+                zoom: None,
                 access: Default::default(),
                 icons: HashMap::new(),
                 crash: None,
@@ -791,6 +871,8 @@ impl Win {
                 search: None,
                 mini: None,
                 hover_since: Instant::now(),
+                favs: Default::default(),
+                tipped: Hit::None,
             };
             let clock = Clock::start(hwnd);
             let win = Box::new(Win { hwnd, st: RefCell::new(st), host, extras: RefCell::new(None), clock, flush_posted: Cell::new(false), flushing: Cell::new(false) });
@@ -1000,12 +1082,18 @@ impl Win {
     pub fn set_favicon(&self, tab: u64, bgra: &[u8], w: u32, h: u32) {
         self.with(|st| {
             let b = if bgra.is_empty() { None } else { st.g.bitmap(bgra, w, h) };
+            if !bgra.is_empty() {
+                st.fav_came(tab, bgra, w, h, b.clone());
+            }
             if let Some(t) = st.tabs.get_mut(&tab) {
                 t.favicon = b;
             }
         });
     }
-    pub fn tab_activated(&self, tab: u64) { self.with(|st| st.core.tab_activated(tab)); }
+    pub fn tab_activated(&self, tab: u64) {
+        crate::probe::note(|| format!("tab {tab} activated by the browser"));
+        self.with(|st| st.core.tab_activated(tab));
+    }
     pub fn tab_opened(&self, tab: u64, opener: u64) {
         self.with(|st| {
             let s = st.core.settings().0;
@@ -1043,7 +1131,10 @@ impl Win {
         crate::probe::note(|| format!("peek_tab {tab}"));
         self.with(|st| st.core.tab_float(tab, 1));
     }
-    pub fn set_tab_asleep(&self, tab: u64, asleep: bool) { self.with(|st| st.core.tab_asleep(tab, asleep)); }
+    pub fn set_tab_asleep(&self, tab: u64, asleep: bool) {
+        crate::probe::note(|| format!("tab {tab} {}", if asleep { "asleep" } else { "awake" }));
+        self.with(|st| st.core.tab_asleep(tab, asleep));
+    }
     pub fn set_tab_partition(&self, tab: u64, partition: u64) {
         crate::probe::note(|| format!("tab {tab} in storage {partition}"));
         self.with(|st| st.core.tab_partition(tab, partition));
@@ -1119,11 +1210,48 @@ impl Win {
     pub fn page_key(&self, vk: u16) -> bool { self.with(|st| if st.mini_front() { st.mini_pressed(vk) } else { st.key_down(vk, true) }).unwrap_or(false) }
     /// A key going up from the page (the switcher commits when Ctrl goes up).
     pub fn page_key_up(&self, vk: u16) -> bool { self.with(|st| st.key_up(vk)).unwrap_or(false) }
-    /// The wheel over a page, with Ctrl and Alt: Rewind's.
+    /// The wheel over a page with Alt held moves the strip (the Mac's Option); with Ctrl too it's
+    /// Rewind's.
     fn page_wheel(&self, w: WPARAM, over: HWND) -> bool {
         let there = unsafe { GetAncestor(over, GA_ROOT) } == self.hwnd;
-        there && self.with(|st| st.memory_there() && { st.wheel((w.0 >> 16) as i16 as f32 / 120.0, 0.0); true }).unwrap_or(false)
+        there && self.with(|st| (!key_down(VK_CONTROL) || st.memory_there()) && { st.wheel((w.0 >> 16) as i16 as f32 / 120.0, 0.0); true }).unwrap_or(false)
     }
+    /// A press on a page: its window gets the keyboard. Windows gives it to the outermost window only, and
+    /// a page's is inside Tsubasa's: it stayed with the page before, and so did what was typed.
+    fn page_pressed(&self, over: HWND) {
+        // The window in the column the press is in (a page's, or its DevTools'); a menu or a popup of
+        // the page's is a window of its own.
+        let mut page = over;
+        loop {
+            let up = unsafe { GetAncestor(page, GA_PARENT) };
+            if up.is_invalid() {
+                return;
+            }
+            if is_column(up) {
+                break;
+            }
+            page = up;
+        }
+        let has = unsafe { GetFocus() };
+        if has == page || unsafe { IsChild(page, has) }.as_bool() {
+            return;
+        }
+        let gives = self.with(|st| {
+            // The panel, a popover or a question keeps it; a field beside the page is done with.
+            if st.modal || matches!(st.focus, Focus::Panel | Focus::Pop) {
+                return false;
+            }
+            st.ui_blur();
+            st.focus = Focus::Page;
+            true
+        });
+        if gives == Some(true) {
+            unsafe {
+                let _ = SetFocus(Some(page));
+            }
+        }
+    }
+
     /// Tsubasa's keys before the page's, for pages in this process (Chromium's): a hook on this
     /// thread's messages, the macOS host's event monitor. Keys going to Tsubasa's own window
     /// aren't touched (it handles them itself).
@@ -1166,6 +1294,17 @@ impl Win {
     pub fn frame_now(&self) {
         let _ = self.run(|st| st.frame());
         crate::access::tell(self.hwnd);
+    }
+
+    /// Frames until what comes, goes or glides is where it's going (tests: a picture of it there).
+    pub fn settle(&self) {
+        for _ in 0..30 {
+            self.frame_now();
+            if !self.with(|st| st.drew_moving).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(14));
+        }
     }
 
     /// Drives the UI from a script (tests): `key` presses a key, `click` clicks at a point.
@@ -1311,7 +1450,11 @@ unsafe extern "system" fn key_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let taken = match msg.message {
                 WM_KEYDOWN | WM_SYSKEYDOWN if !ours => win.page_key(msg.wParam.0 as u16),
                 WM_KEYUP | WM_SYSKEYUP if !ours => win.page_key_up(msg.wParam.0 as u16),
-                WM_MOUSEWHEEL if !ours && key_down(VK_CONTROL) && key_down(VK_MENU) => win.page_wheel(msg.wParam, msg.hwnd),
+                WM_MOUSEWHEEL if !ours && key_down(VK_MENU) => win.page_wheel(msg.wParam, msg.hwnd),
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_POINTERDOWN if !ours => {
+                    win.page_pressed(msg.hwnd);
+                    false
+                }
                 _ => false,
             };
             if taken {
@@ -1412,6 +1555,40 @@ impl State {
         }
         *v
     }
+    /// 0 to 1 while something is so and back while it isn't, quicker or slower each way.
+    pub fn toward(&mut self, k: u64, on: bool, up: f32, down: f32) -> f32 {
+        let v = self.eases.get(&k).copied().unwrap_or(0.0);
+        let to = if on { 1.0 } else { 0.0 };
+        if v == to {
+            return v;
+        }
+        let v = v + (to - v) * (1.0 - (-self.dt * if on { up } else { down }).exp());
+        if (v - to).abs() >= 0.01 {
+            self.eases.insert(k, v);
+            self.drew_moving = true;
+            return v;
+        }
+        if on {
+            self.eases.insert(k, 1.0);
+        } else {
+            self.eases.remove(&k);
+        }
+        to
+    }
+    /// How lit a control is by the pointer: the Mac's fades in over 0.08 s and out over 0.18 s.
+    pub fn lit(&mut self, h: Hit) -> f32 {
+        let on = self.hover == h && !matches!(self.pressed, Hit::Slide(_)) && self.drag.is_none();
+        self.toward(hit_key(h, 1), on, 40.0, 18.0)
+    }
+    /// The same as it is, without moving it.
+    pub fn lit_now(&self, h: Hit) -> f32 { self.eased(hit_key(h, 1)) }
+    /// How far down it's pressed.
+    pub fn held(&mut self, h: Hit) -> f32 {
+        let on = h != Hit::None && self.pressed == h && self.hover == h && self.drag.is_none();
+        self.toward(hit_key(h, 2), on, 45.0, 20.0)
+    }
+    /// Where a value is now, without moving it.
+    pub fn eased(&self, k: u64) -> f32 { self.eases.get(&k).copied().unwrap_or(0.0) }
     /// Forgets where a value was: it starts at its place next time.
     pub fn unease(&mut self, k: u64) { self.eases.remove(&k); }
 
@@ -1466,19 +1643,18 @@ impl State {
     }
 
     fn make_grain(&mut self) {
-        // One 128 px tile of soft noise, drawn over smooth wallpapers at full sharpness.
-        let n = 128u32;
+        // The Mac's tile: white or black by the noise, as strong as it is far from the middle, so
+        // it neither lightens nor greys what's under it.
+        let n = 512u32;
         let mut px = vec![0u8; (n * n * 4) as usize];
         let mut seed = 0x9e37_79b9u32;
         for p in px.chunks_exact_mut(4) {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
-            let v = (seed >> 24) as u8;
-            let a = 255u8;
-            p[0] = v;
-            p[1] = v;
-            p[2] = v;
+            let v = (seed & 0xffff) as f32 / 65535.0 - 0.5;
+            let a = (v.abs() * 2.0 * 255.0).min(255.0) as u8;
+            p[..3].fill(if v > 0.0 { a } else { 0 });
             p[3] = a;
         }
         self.grain = self.g.bitmap(&px, n, n);
@@ -1514,15 +1690,8 @@ impl State {
         if p.has(PAGE_PEEK) {
             return Some(self.peek_rect());
         }
-        let r = R::from(p.rect);
+        let r = crate::aurora::shrunk(p, R::from(p.rect));
         (r.w > 1.0 && r.h > 1.0 && r.right() > 0.0 && r.x < self.w).then_some(r)
-    }
-
-    pub fn peek_rect(&self) -> R {
-        let top = self.strip_top() + 40.0;
-        let h = (self.strip_h() - 70.0).max(200.0);
-        let w = (self.w * 0.72).clamp(420.0_f32.min(self.w - 40.0), 1180.0);
-        R::new((self.w - w) / 2.0, top, w, h)
     }
 
     pub fn hit_at(&self, x: f32, y: f32) -> Hit {
@@ -1537,10 +1706,13 @@ impl State {
         unsafe {
             let _ = QueryPerformanceCounter(&mut now);
         }
-        let dt = (((now - self.last) as f64 / self.freq as f64) as f32).clamp(0.0, 1.0 / 20.0);
+        // After a rest, the first frame is one frame's worth (not a jump into what starts moving).
+        let gone = ((now - self.last) as f64 / self.freq as f64) as f32;
+        let dt = if gone > 0.12 { 1.0 / 60.0 } else { gone.clamp(0.0, 1.0 / 20.0) };
         self.last = now;
         self.dt = dt;
         self.drew_moving = false;
+        self.calm = sys::calm();
         let bits = self.core.tick(dt);
         self.pump();
         self.closed_said();
@@ -1550,6 +1722,7 @@ impl State {
         self.mini_sync();
         self.place();
         self.place_devtools();
+        self.compose_wall();
         self.draw_back();
         self.draw_front();
         self.draw_search();
@@ -1584,12 +1757,22 @@ impl State {
         let was = self.focused_id();
         self.pages = self.core.pages(false);
         // The page the focus left is still on screen: its picture is kept for the switcher.
+        if was.is_some() && was != self.focused_id() {
+            self.was_focused = was;
+        }
+        self.peek_read();
         if let Some(id) = was.filter(|id| self.focused_id() != Some(*id)) {
             self.refresh_picture(id);
         }
         self.folds = self.core.folds();
         self.spaces = self.core.spaces();
         self.ring = self.core.ring().map(R::from);
+        let front = self.pages.iter().find(|p| p.has(PAGE_FOCUSED)).map(|p| p.id);
+        if front != self.ring_on {
+            // (The first page's is just there.)
+            self.ring_since = (self.ring_on.is_some() && front.is_some()).then(Instant::now);
+            self.ring_on = front;
+        }
         self.panel = self.core.panel_info();
         if self.panel.open {
             self.rows = self.core.panel_rows();
@@ -1607,7 +1790,13 @@ impl State {
                         }
                     }
                 }
-                self.panel_scroll = 0.0;
+                (self.panel_seen, self.panel_shot) = (None, 0);
+                for k in [0x1e4, 0x1e5] {
+                    self.unglide(crate::ui::key("panel/scope") ^ k);
+                }
+                if self.panel.addr != 0 {
+                    self.ask_host("site", self.panel.addr, serde_json::json!({}));
+                }
                 self.focus = Focus::Panel;
                 self.pop = None;
                 self.core.hold_panel(false);
@@ -1626,6 +1815,7 @@ impl State {
         } else {
             if was_open {
                 self.rows.clear();
+                self.pin_done(false);
                 let elsewhere = self.searching() && self.core.panel_went() == 0;
                 self.search_done();
                 if self.focus == Focus::Panel {
@@ -1639,7 +1829,7 @@ impl State {
                 }
             }
         }
-        if self.switcher.is_some() || self.pop.is_some() || self.overview {
+        if self.switcher.is_some() || self.pop.is_some() || self.overview || self.panel.open {
             self.all_pages = self.core.pages(true);
         }
     }
@@ -1655,22 +1845,33 @@ impl State {
             | Hit::GripReload(t)
             | Hit::GripWidth(t)
             | Hit::GripPin(t)
-            | Hit::GripSleep(t)
             | Hit::GripClose(t)
+            | Hit::GripAddress(t)
             | Hit::GripSite(t)
-            | Hit::GripBoosts(t) => Some(t),
+            | Hit::GripBoosts(t)
+            | Hit::GripDev(t) => Some(t),
+            // What's new on the page, in its grip.
+            Hit::Act(k) => self.pages.iter().map(|p| p.id).find(|id| crate::ui::key(&format!("news/{id}")) == k),
             _ => if let Some(Pop::Site(t)) = self.pop { Some(t) } else { None },
         };
+        if let Some(t) = hover_tab {
+            self.grip_left = Some((t, Instant::now()));
+        }
         let ids: Vec<u64> = self.pages.iter().map(|p| p.id).collect();
         self.grips.retain(|id, _| ids.contains(id));
         for id in ids {
-            let want = if Some(id) == hover_tab || self.find.as_ref().is_some_and(|f| f.tab == id) { 1.0 } else { 0.0 };
+            // The pointer gone, it stays a moment (tsubasa_strip.mm: 0.25 s).
+            let lately = self.grip_left.is_some_and(|(t, at)| t == id && at.elapsed().as_secs_f32() < 0.25);
+            let want = if lately || self.find.as_ref().is_some_and(|f| f.tab == id) { 1.0 } else { 0.0 };
             let v = self.grips.entry(id).or_insert(0.0);
-            let step = dt * 9.0;
-            if (*v - want).abs() > 0.001 {
-                *v = if want > *v { (*v + step).min(want) } else { (*v - step).max(want) };
+            if *v != want {
+                *v += (want - *v) * (1.0 - (-dt * if want > *v { 17.0 } else { 23.0 }).exp());
+                if (*v - want).abs() < 0.004 {
+                    *v = want;
+                }
                 moving = true;
             }
+            moving |= lately && Some(id) != hover_tab;
         }
         if let Some((_, t)) = &self.toast {
             if t.elapsed().as_secs_f32() > 1.8 {
@@ -1684,7 +1885,7 @@ impl State {
     fn ask_wallpaper(&mut self) {
         let (w, h) = (self.back.size.0, self.back.size.1);
         let known = self.wall_asked;
-        let (key, job) = self.core.wallpaper(w, h, known);
+        let (key, job) = self.core.wallpaper(w, h, self.scale, known);
         if let Some(job) = job {
             self.wall_asked = key;
             let hwnd = self.hwnd.0 as isize;
@@ -1706,32 +1907,52 @@ impl State {
             return;
         }
         self.wall_key = key;
-        self.wall = self.g.bitmap(&r.bgra, r.w, r.h);
+        self.wall_src = self.g.bitmap(&r.bgra, r.w, r.h);
         self.wall_nearest = r.nearest;
-        // The bar's height or so, over the last tenth of the width.
-        let light = |y0: u32, y1: u32| {
-            let (mut sum, mut n) = (0.0f32, 0.0f32);
-            for y in (y0..y1.min(r.h)).step_by(3) {
-                for x in (r.w - r.w / 10..r.w).step_by(3) {
-                    if let Some(p) = r.bgra.get(((y * r.w + x) * 4) as usize..).and_then(|p| p.get(..3)) {
-                        sum += 0.114 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.299 * f32::from(p[2]);
-                        n += 255.0;
-                    }
-                }
-            }
-            sum / n.max(1.0)
-        };
-        let deep = (r.h / 18).max(1);
-        self.wall_light = [light(0, deep), light(r.h - deep, r.h)];
+        self.wall_for = r.size;
+        self.wall_cover = (r.w * r.divide, r.h * r.divide);
+        self.wall_made = None;
         self.grain_amount = r.grain;
-        self.wall_blur = self.wall.as_ref().and_then(|b| self.g.blurred(b, 60.0 * self.scale * (r.w as f32 / self.back.size.0 as f32)));
+    }
+
+    /// The wallpaper as it shows, at the window's size: the render, its grain, and the space's
+    /// darkness over both (the Mac's layers). Made once and drawn wherever the wallpaper shows (under
+    /// the pages, in their corners, through the glass), so those all match.
+    fn compose_wall(&mut self) {
+        let (w, h) = (self.px(self.w).max(1) as u32, self.px(self.h).max(1) as u32);
+        let dim = self.look.dim.clamp(0.0, 1.0) * 0.85;
+        let made = (self.wall_key, dim, w, h);
+        let Some(src) = self.wall_src.clone().filter(|_| self.wall_made != Some(made)) else { return };
+        let all = R::new(0.0, 0.0, w as f32, h as f32);
+        // One made for this size covers it exactly, each dither cell on whole pixels. Another's (the
+        // window is being resized) is stretched until its own comes.
+        let fits = self.wall_for == (w, h);
+        let to = if fits { R::new(0.0, 0.0, self.wall_cover.0 as f32, self.wall_cover.1 as f32) } else { all };
+        let Some(b) = self.g.picture(w, h, || {
+            self.g.draw_bitmap(&src, to, 1.0, self.wall_nearest && fits);
+            if let Some(t) = self.grain.as_ref().filter(|_| self.grain_amount > 0.0) {
+                // tsubasa_strip.mm: ±0.07 × grain at mid-grey.
+                self.g.tile(t, all, (self.grain_amount * 0.14).min(1.0));
+            }
+            if dim > 0.0 {
+                self.g.fill(all, C::black(dim));
+            }
+        }) else {
+            return;
+        };
+        if self.wall_made.is_none_or(|m| (m.0, m.1) != (made.0, made.1)) {
+            self.wall_blur = self.g.blurred(&b, 60.0 * self.scale);
+        }
+        self.wall = Some(b);
+        self.wall_made = Some(made);
     }
 
     /// Places the page windows where the core says (only those that moved).
     fn place(&mut self) {
         let mut want: HashMap<u64, (R, f32)> = HashMap::new();
         for p in &self.pages {
-            if let Some(r) = self.page_frame(p) {
+            // (A page Peek opens comes once its card is there.)
+            if let Some(r) = self.page_frame(p).filter(|_| !(p.has(PAGE_PEEK) && self.peek_coming())) {
                 let full = self.fullscreen.as_ref().is_some_and(|f| f.0 == p.id);
                 let cw = if full || p.has(PAGE_PEEK) { r.w } else { p.content_w.max(r.w) };
                 want.insert(p.id, (r, cw));
@@ -1985,9 +2206,14 @@ impl State {
             Pop::Spaces => *h == Hit::Space,
             Pop::Settings => *h == Hit::Settings,
             Pop::Memory => *h == Hit::Memory,
+            Pop::Downloads => *h == Hit::Downloads,
+            Pop::Extensions => *h == Hit::Extensions,
             _ => false,
         }) {
             self.pop_anchor = x.0.cx();
+        } else if matches!(p, Pop::Settings | Pop::Memory | Pop::Downloads | Pop::Extensions) {
+            // Its button isn't in the bar (Settings › General): where the bar's right group is.
+            self.pop_anchor = self.w;
         } else {
             self.pop_anchor = self.w / 2.0;
         }
@@ -2014,9 +2240,10 @@ impl State {
     pub fn open_theme(&mut self, space: u32) {
         let name = self.core.spaces().get(space as usize).map(|s| s.name.clone()).unwrap_or_default();
         self.close_pop();
+        (self.theme_icons, self.icons_fresh) = (false, false);
         self.open_pop(Pop::Theme(space));
         if let Some((r, _)) = self.hits.iter().find(|(_, h)| *h == Hit::Space) {
-            self.pop_anchor = r.x + 230.0;
+            self.pop_anchor = r.x + crate::draw::THEME_W / 2.0;
         }
         self.pop_field.set(&name, true);
         self.focus = Focus::Pop;
@@ -2184,21 +2411,74 @@ impl State {
         }
     }
 
-    fn slider(&mut self, kind: u32, x: f32) {
-        let Some((r, _)) = self.hits.iter().find(|(_, h)| *h == Hit::Slider(kind)).copied() else { return };
-        let v = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
-        self.edit_theme(|t| match kind {
-            0 => t.hue[0] = v * 360.0,
-            1 => t.sat[0] = v,
-            2 => t.light = v,
-            3 => t.grain = v * 0.5,
-            _ => t.darkness = v,
+    /// The colour pad: the dot nearest the press follows the pointer, its hue across and how
+    /// strong it is up (TsubasaDotPad).
+    fn pad(&mut self, x: f32, y: f32, pressed: bool) {
+        let g = crate::draw::pad_grid(self.pad_at);
+        if let (true, Some(Pop::Theme(s))) = (pressed, self.pop) {
+            let t = self.core.space_theme(s);
+            let far = |i: usize| {
+                let (px, py) = crate::draw::pad_point(g, t.hue[i], t.sat[i]);
+                (px - x).powi(2) + (py - y).powi(2)
+            };
+            self.pad_dot = (0..t.dots.clamp(1, 3) as usize).min_by(|a, b| far(*a).total_cmp(&far(*b))).unwrap_or(0);
+        }
+        let i = self.pad_dot;
+        self.edit_theme(|t| {
+            t.hue[i] = ((x - g.x) / g.w).clamp(0.0, 1.0) * 359.9;
+            t.sat[i] = 1.0 - ((y - g.y) / g.h).clamp(0.0, 1.0) * 0.92;
         });
     }
 
-    fn choose_image(&mut self) {
-        if let Some(Pop::Theme(s)) = self.pop {
-            self.pick_image(s);
+    /// The card for a pinned site's address and name: one of them, or a new one (past their end),
+    /// which starts from the page in front.
+    pub fn edit_pin(&mut self, i: u32) {
+        let (name, url) = match self.pins.get(i as usize) {
+            Some(p) => (p.name.clone(), p.url.clone()),
+            None => self.pages.iter().find(|p| p.has(PAGE_FOCUSED) && crate::extras::is_web(&p.url)).map_or((String::new(), String::new()), |p| {
+                let site = p.url.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+                (if p.title.chars().count() <= 24 { p.title.clone() } else { String::new() }, site)
+            }),
+        };
+        self.pin_edit = Some(i.min(self.pins.len() as u32));
+        self.ui.set_text("pin/url", &url);
+        self.ui.set_text("pin/name", &name);
+        self.ui_focus(crate::ui::key(if url.is_empty() { "pin/url" } else { "pin/name" }));
+        self.pin_select();
+    }
+
+    /// All of the field in use, to type over.
+    fn pin_select(&mut self) {
+        if let Some(f) = self.ui.field.and_then(|k| self.ui.fields.get_mut(&k)) {
+            f.select_all();
+        }
+    }
+
+    fn pin_key(&mut self, v: VIRTUAL_KEY) {
+        if v == VK_TAB {
+            let url = crate::ui::key("pin/url");
+            self.ui_focus(if self.ui.field == Some(url) { crate::ui::key("pin/name") } else { url });
+            self.pin_select();
+        } else {
+            self.pin_done(v == VK_RETURN);
+        }
+    }
+
+    /// The card goes: what's in it kept, or not. The keyboard goes back to the panel's field.
+    pub fn pin_done(&mut self, keep: bool) {
+        let Some(i) = self.pin_edit else { return };
+        if keep {
+            let (name, url) = (self.ui.text("pin/name"), self.ui.text("pin/url"));
+            if url.trim().is_empty() {
+                self.ui_focus(crate::ui::key("pin/url"));
+                return;
+            }
+            self.core.pin_set(i, name.trim(), url.trim());
+        }
+        self.pin_edit = None;
+        self.ui_blur();
+        if self.panel.open {
+            self.focus = Focus::Panel;
         }
     }
 
@@ -2250,8 +2530,7 @@ impl State {
         match what {
             0 => {
                 self.close_pop();
-                self.overview = true;
-                self.refresh_pictures();
+                self.set_overview(!self.overview);
             }
             4 => self.open_pop(Pop::Spaces),
             1 => self.open_settings(""),
@@ -2281,13 +2560,7 @@ impl State {
                     }
                 }
             }
-            8 => {
-                let sel = self.rows.get(self.panel.sel as usize).filter(|r| r.kind == 1).map(|r| r.page);
-                if let Some(id) = sel {
-                    self.core.panel_close();
-                    self.open_pop(Pop::MoveTo(id));
-                }
-            }
+            8 => self.panel_move(),
             16 => {
                 if let Some(id) = self.focused_id() {
                     self.core.panel_close();
@@ -2360,6 +2633,7 @@ impl State {
         if h != self.hover {
             self.hover = h;
             self.hover_since = Instant::now();
+            self.tipped = Hit::None;
         }
         if self.panel.open {
             if let Hit::PanelRow(i) = h {
@@ -2409,15 +2683,16 @@ impl State {
                     self.drag = Some(Drag::DrawerEdge(k, id, r.x));
                 }
             }
-            Hit::Grip(_) | Hit::GripMove(_) | Hit::GripSite(_) => self.picture_for_move(),
-            Hit::Slider(k) => {
-                self.drag = Some(Drag::Slider(k));
-                self.slider(k, x);
+            Hit::Grip(_) | Hit::GripMove(_) => self.picture_for_move(),
+            Hit::Pad => {
+                self.drag = Some(Drag::Pad);
+                self.pad(x, y, true);
             }
             Hit::PopField => {
                 let i = self.pop_field_index_at(x);
                 self.pop_field.place(i, shift);
                 self.focus = Focus::Pop;
+                self.take_keyboard();
             }
             Hit::PanelField => {
                 let i = self.field_index_at(x, false);
@@ -2430,6 +2705,7 @@ impl State {
                     f.field.place(i, shift);
                 }
                 self.focus = Focus::Find;
+                self.take_keyboard();
             }
             _ => {}
         }
@@ -2478,11 +2754,12 @@ impl State {
                 self.drag_drawer(k, id, x - left);
                 return;
             }
-            Some(Drag::Slider(k)) => {
-                self.slider(k, x);
+            Some(Drag::Pad) => {
+                self.pad(x, _y, false);
                 return;
             }
             Some(Drag::Slide(k)) => {
+                self.pointer = (x, _y);
                 self.ui_slide(k, x);
                 return;
             }
@@ -2498,15 +2775,29 @@ impl State {
                 return;
             }
             Some(Drag::Tab(_)) => return,
+            Some(Drag::Space(..)) => {
+                self.pointer = (x, _y);
+                return;
+            }
             None => {}
         }
         if let Hit::Dock(id) = self.pressed {
-            if (x - self.press_at.0).abs() > 6.0 {
+            if (x - self.press_at.0).abs() > 4.0 {
                 self.drag = Some(Drag::Tab(id));
+                self.dock_grab = self.press_at.0 - self.dock_at.get(&id).map_or(self.press_at.0, |at| at.0);
             }
             return;
         }
-        if let Hit::Grip(id) | Hit::GripMove(id) | Hit::GripSite(id) = self.pressed {
+        if let Hit::PopSpace(i) = self.pressed {
+            if self.spaces.len() > 1 && (_y - self.press_at.1).abs() > 4.0 {
+                if let Some((r, _)) = self.hits.iter().find(|x| x.1 == self.pressed) {
+                    self.drag = Some(Drag::Space(i, self.press_at.1 - r.y));
+                    self.pointer = (x, _y);
+                }
+            }
+            return;
+        }
+        if let Hit::Grip(id) | Hit::GripMove(id) = self.pressed {
             if (x - self.press_at.0).hypot(_y - self.press_at.1) > 5.0 {
                 self.begin_move(id, self.press_at);
                 self.move_to(x, _y);
@@ -2536,11 +2827,33 @@ impl State {
         self.hits.iter().find(|(_, h)| *h == Hit::PopField).map_or(0, |(r, _)| index_at(&self.g, &self.pop_field, *r, 14.0, x))
     }
 
-    /// Where a dragged tab would go: before the tab whose middle is right of x (0: the end).
-    pub fn drop_before(&self, id: u64, x: f32) -> u64 {
-        let mut tiles: Vec<(f32, u64)> = self.hits.iter().filter_map(|(r, h)| if let Hit::Dock(t) = h { Some((r.cx(), *t)) } else { None }).collect();
-        tiles.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        tiles.into_iter().find(|(cx, t)| *t != id && *cx > x).map_or(0, |(_, t)| t)
+    /// The dock while a tab is dragged to x: where the tab is, held where it was taken; the tab it
+    /// would land before (0: the end); and where each part goes to make room for it.
+    pub fn dock_way(&self, id: u64, x: f32) -> (f32, u64, Vec<f32>) {
+        let (x0, row) = &self.dock_row;
+        let w = row.iter().find(|(t, _)| *t == id).map_or(0.0, |(_, w)| *w);
+        let whole: f32 = row.iter().map(|(_, w)| w).sum();
+        let left = (x - self.dock_grab).clamp(*x0, (x0 + whole - w).max(*x0));
+        let mid = left + w / 2.0;
+        let (mut at, mut before, mut gap, mut next) = (*x0, 0, false, false);
+        let mut places = Vec::with_capacity(row.len());
+        for (t, tw) in row {
+            if *t == id {
+                places.push(left);
+                continue;
+            }
+            if !gap && mid < at + tw / 2.0 {
+                gap = true;
+                if *t == 0 { next = true } else { before = *t }
+                at += w;
+            } else if next && *t != 0 {
+                before = *t;
+                next = false;
+            }
+            places.push(at);
+            at += tw;
+        }
+        (left, before, places)
     }
 
     /// The char of a field under x (the field's text box is registered while drawing).
@@ -2549,7 +2862,7 @@ impl State {
         let Some((r, _)) = self.hits.iter().find(|(_, h)| *h == want) else { return 0 };
         let field = if find { self.find.as_ref().map(|f| &f.field) } else { Some(&self.field) };
         let Some(field) = field else { return 0 };
-        index_at(&self.g, field, *r, if find { 13.0 } else { 22.0 }, x)
+        index_at(&self.g, field, *r, if find { crate::draw::FIND_SIZE * self.look.ui.max(1.0) } else { 22.0 }, x)
     }
 
     pub fn release(&mut self, x: f32, y: f32, middle: bool) {
@@ -2560,9 +2873,13 @@ impl State {
         let pressed = std::mem::replace(&mut self.pressed, Hit::None);
         match self.drag.take() {
             Some(Drag::Tab(id)) => {
-                let before = self.drop_before(id, x);
+                let before = self.dock_way(id, x).1;
                 self.core.page_place(id, before);
                 return;
+            }
+            Some(Drag::Space(i, grab)) => {
+                self.pointer = (x, y);
+                return self.space_drop(i, grab);
             }
             Some(Drag::Card) => return self.cut_release(),
             Some(Drag::Dial(_)) => {
@@ -2578,7 +2895,7 @@ impl State {
         }
         if middle {
             match h {
-                Hit::Dock(id) | Hit::Grip(id) | Hit::GripMove(id) | Hit::GripSite(id) => self.core.page(id, 3),
+                Hit::Dock(id) | Hit::Grip(id) | Hit::GripMove(id) | Hit::GripAddress(id) => self.core.page(id, 3),
                 _ => {}
             }
             return;
@@ -2628,8 +2945,20 @@ impl State {
             Hit::GripBack(id) => self.core.page(id, 0),
             Hit::GripForward(id) => self.core.page(id, 1),
             Hit::GripReload(id) => self.core.page(id, 2),
-            Hit::GripClose(id) => self.core.page(id, 3),
-            Hit::GripSleep(id) => self.core.sleep(id),
+            Hit::GripClose(id) | Hit::DockClose(id) => self.core.page(id, 3),
+            Hit::GripAddress(id) => {
+                self.core.focus(id);
+                self.core.panel_open(true);
+            }
+            Hit::GripDev(id) => {
+                self.core.focus(id);
+                if let Some(p) = self.pages.iter().find(|p| p.id == id).cloned() {
+                    let items = self.developer_menu(&p);
+                    if let Some((r, _)) = self.hits.iter().find(|(_, x)| *x == h).copied() {
+                        self.popup_under(items, r);
+                    }
+                }
+            }
             Hit::GripPin(id) => self.core.page_do(id, 0),
             Hit::GripSite(id) => self.open_site(id),
             Hit::GripBoosts(id) => {
@@ -2657,22 +2986,14 @@ impl State {
                 self.core.switch_space(i);
             }
             Hit::PopNewSpace => {
+                // Then straight into making it its own: the name, the icon, the colours.
                 self.close_pop();
-                self.core.new_space("");
-            }
-            Hit::PopSet(which, v) => self.core.set(which, v),
-            Hit::PopBrowserSettings => {
-                self.close_pop();
-                self.out.push_back(Out::BrowserPage(0));
+                let i = self.core.new_space("");
+                self.spaces = self.core.spaces();
+                self.open_theme(i);
             }
             Hit::PopSleepIdle => {
                 let n = self.core.sleep_idle();
-                self.close_pop();
-                self.toast(&format!("{n} {} put to sleep", if n == 1 { "page" } else { "pages" }));
-            }
-            Hit::PopSleepSpace => {
-                let n = self.core.sleep_space(self.current_space());
-                self.close_pop();
                 self.toast(&format!("{n} {} put to sleep", if n == 1 { "page" } else { "pages" }));
             }
             Hit::PopMove(id, space) => {
@@ -2698,46 +3019,12 @@ impl State {
             }
             Hit::FindClose => self.close_find(),
             Hit::Overview(id) => {
-                self.overview = false;
                 self.wake_next = Some(id);
                 self.core.go(id);
+                self.set_overview(false);
             }
-            Hit::OverviewSpace(i) => self.core.switch_space(i),
-            Hit::OverviewScrim => self.overview = false,
+            Hit::OverviewScrim => self.set_overview(false),
             Hit::PopEditSpace(i) => self.open_theme(i),
-            Hit::PopIcon(i) => {
-                if let Some(Pop::Theme(s)) = self.pop {
-                    self.core.space_edit(s, None, Some(i));
-                }
-            }
-            Hit::PopSource(v) => {
-                if v == 5 {
-                    // The website's sky, dithered as the first launch has it.
-                    self.edit_theme(|t| {
-                        t.source = 4;
-                        t.image = tsubasa_core::model::BUILTIN_SKY.to_string();
-                        t.dither = 2;
-                        t.two_tone = false;
-                    });
-                } else if v == 4 {
-                    self.choose_image();
-                } else {
-                    self.edit_theme(|t| t.source = v);
-                }
-            }
-            Hit::PopChooseImage => self.choose_image(),
-            Hit::PopMode(v) => self.edit_theme(|t| t.mode = v),
-            Hit::PopDither(v) => self.edit_theme(|t| t.dither = v),
-            Hit::PopDots(v) => self.edit_theme(|t| {
-                t.dots = v;
-                // New dots start from the first one's colour, turned round the wheel.
-                for i in 1..3 {
-                    if t.sat[i] <= 0.01 {
-                        t.hue[i] = (t.hue[0] + 120.0 * i as f32) % 360.0;
-                        t.sat[i] = t.sat[0].max(0.4);
-                    }
-                }
-            }),
             Hit::PopDeleteSpace => {
                 if let Some(Pop::Theme(s)) = self.pop {
                     if self.spaces.len() > 1 {
@@ -2827,9 +3114,22 @@ impl State {
         }
     }
 
+    /// Whether a page (or its tools beside it) is under a point: what's there is the page's.
+    fn over_page(&self, x: f32, y: f32) -> bool {
+        if self.pages.iter().any(|p| self.page_frame(p).is_some_and(|r| r.contains(x, y))) {
+            return true;
+        }
+        let at = unsafe { ChildWindowFromPointEx(self.hwnd, POINT { x: self.px(x), y: self.px(y) }, CWP_SKIPINVISIBLE) };
+        !at.is_invalid() && at != self.hwnd && !self.hit_windows.contains(&at)
+    }
+
     pub fn wheel(&mut self, dy: f32, dx: f32) {
         let (x, y) = self.pointer;
-        if self.ui_wheel(x, y, dy) || self.sheet.is_some() || self.ui.ask.is_some() {
+        let took = self.ui_wheel(x, y, dy);
+        if took && self.panel.open && self.panel_end {
+            self.core.panel_more();
+        }
+        if took || self.sheet.is_some() || self.ui.ask.is_some() {
             return;
         }
         if self.files_shown() {
@@ -2843,17 +3143,16 @@ impl State {
             return self.toggle_rewind();
         }
         if self.panel.open {
-            let n = self.rows.len() as u32;
-            if n > 0 && dy != 0.0 {
-                let sel = self.panel.sel as i32 + if dy < 0.0 { 1 } else { -1 };
-                self.core.panel_select(sel.clamp(0, n as i32 - 1) as u32);
-                if sel as u32 + 8 >= n {
-                    self.core.panel_more();
-                }
-            }
             return;
         }
-        if self.pop.is_some() || self.switcher.is_some() {
+        if self.modal || self.pop.is_some() || self.switcher.is_some() {
+            return;
+        }
+        // Over a page a scroll is the page's. Chromium's window for a page passes every wheel on to
+        // the window it's in, scrolled by it or not, which moved the strip under a page being
+        // scrolled. With Alt held it is the strip's, anywhere (the Mac's Option).
+        if self.over_page(x, y) && !key_down(VK_MENU) {
+            crate::probe::left_to_page();
             return;
         }
         let d = if dx != 0.0 { dx } else { -dy };
@@ -2905,6 +3204,10 @@ impl State {
         if self.chat.shown && self.chat_key(v, ctrl, shift, alt) {
             return true;
         }
+        if self.pin_edit.is_some() && matches!(v, VK_ESCAPE | VK_RETURN | VK_TAB) {
+            self.pin_key(v);
+            return true;
+        }
         if self.ui.field.is_some() && !alt && self.ui_key(v, ctrl, shift) {
             return true;
         }
@@ -2933,7 +3236,7 @@ impl State {
             return true;
         }
         if self.overview && v == VK_ESCAPE {
-            self.overview = false;
+            self.set_overview(false);
             return true;
         }
         if v == VK_ESCAPE && !self.picked.is_empty() && self.pop.is_none() && !self.panel.open {
@@ -2957,6 +3260,25 @@ impl State {
         }
         if self.focus == Focus::Find && self.find.is_some() {
             return self.find_key(v, ctrl, shift);
+        }
+        // Peek: Esc closes it, Ctrl+Enter keeps the page in the space, Alt+Enter makes it a mini
+        // window.
+        if let Some(id) = self.peeked().filter(|_| self.focus == Focus::Page && !shift) {
+            match v {
+                VK_ESCAPE if !ctrl && !alt => {
+                    self.core.page(id, 3);
+                    return true;
+                }
+                VK_RETURN if ctrl && !alt => {
+                    self.core.unfloat_into(id, self.current_space());
+                    return true;
+                }
+                VK_RETURN if alt && !ctrl => {
+                    self.core.tab_float(id, 2);
+                    return true;
+                }
+                _ => {}
+            }
         }
         // Enter wakes the page in front when it's asleep (Asleep pages wake: When clicked), as a
         // click on its cover does.
@@ -3340,7 +3662,10 @@ fn mouse(win: &Win, from: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESUL
             unsafe {
                 SetCapture(from);
             }
-            win.with(|st| st.press(x, y));
+            win.with(|st| {
+                st.tipped = st.hover;
+                st.press(x, y)
+            });
         }
         WM_LBUTTONDBLCLK => {
             win.with(|st| st.double_click(x, y));
@@ -3370,7 +3695,10 @@ fn mouse(win: &Win, from: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESUL
         }
         WM_MOUSEHWHEEL => {
             let d = (w.0 >> 16) as i16 as f32 / 120.0;
-            win.with(|st| st.wheel(0.0, d));
+            win.with(|st| {
+                st.pointer = (x, y);
+                st.wheel(0.0, d)
+            });
         }
         _ => return None,
     }
@@ -3523,7 +3851,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             if (w.0 & 0xffff) as u32 != WA_INACTIVE {
                 // Back from the mini window: the strip's page is the browser's active one again.
                 win.with(|st| {
-                    if st.mini_tab() != 0 && st.focus == Focus::Page && !st.modal && st.find.is_none() {
+                    if st.mini_tab() != 0 && st.focus == Focus::Page && !st.modal {
                         if let Some(id) = st.focused_id() {
                             st.out.push_back(Out::Activate(id, false));
                         }
@@ -3673,7 +4001,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             // Windows gives the keyboard to this window when it's activated (a click on a page
             // too): while a page has it in Tsubasa's sense, it goes on to the page's window.
             let page = win.st.try_borrow().ok().and_then(|st| {
-                if st.focus != Focus::Page || st.modal || st.find.is_some() {
+                if st.focus != Focus::Page || st.modal {
                     return None;
                 }
                 let id = st.focused_id()?;

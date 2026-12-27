@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -91,6 +92,21 @@ pub struct Dialog {
     pub done: ActOn<String>,
 }
 
+/// A scrolling part's bar: where its thumb is, and when it last moved.
+struct Bar {
+    of: u64,
+    at: f32,
+    max: f32,
+    track: R,
+    y: f32,
+    h: f32,
+    /// How far down the thumb it was taken.
+    grip: f32,
+    moved: Instant,
+    frame: u64,
+    due: bool,
+}
+
 struct Slide {
     r: R,
     act: ActOn<f32>,
@@ -123,6 +139,9 @@ pub struct Ui {
     /// One whose caret moved: it's scrolled into view as it's drawn.
     reveal: Option<u64>,
     pub scroll: HashMap<u64, f32>,
+    /// The scrolling parts' bars, and which frame this is (a part just opened shows its bar a moment).
+    bars: HashMap<u64, Bar>,
+    frame: u64,
     wheels: Vec<(R, u64, f32)>,
     pub menu: Option<(Vec<Item>, i32, i32)>,
     /// Menus stay where they are for the self test to read, a page it drags stays held, and nothing
@@ -141,6 +160,7 @@ pub struct Ui {
 impl Ui {
     /// The frame's controls are registered afresh as they're drawn.
     pub fn begin(&mut self) {
+        self.frame += 1;
         self.acts.clear();
         self.slides.clear();
         self.edits.clear();
@@ -165,6 +185,16 @@ impl State {
     }
 
     pub fn ui_slide(&mut self, k: u64, x: f32) {
+        let (y, start) = (self.pointer.1, self.pointer == self.press_at);
+        if let Some(b) = self.ui.bars.get_mut(&k) {
+            if start {
+                // (Beside the thumb: it comes to the pointer.)
+                b.grip = if (b.y..b.y + b.h).contains(&y) { y - b.y } else { b.h / 2.0 };
+            }
+            let to = ((y - b.grip - b.track.y) / (b.track.h - b.h).max(1.0)).clamp(0.0, 1.0) * b.max;
+            self.ui.scroll.insert(b.of, to);
+            return;
+        }
         let Some(s) = self.ui.slides.get(&k) else { return };
         let v = ((x - s.r.x) / s.r.w.max(1.0)).clamp(0.0, 1.0);
         let act = s.act.clone();
@@ -504,32 +534,34 @@ pub fn button_w(st: &State, label: &str) -> f32 { st.g.text_w(label, Font::Mediu
 
 pub fn button(st: &mut State, r: R, name: &str, label: &str, enabled: bool, f: Act) {
     let a = if enabled { 1.0 } else { 0.4 };
-    let mut on = false;
-    if enabled {
-        let h = act_rc(st, r, name, f);
-        on = hover(st, h);
-    }
-    st.g.round(r, r.h / 2.0, C::white(if on { 0.18 } else { 0.10 } * a));
+    let h = if enabled { act_rc(st, r, name, f) } else { Hit::None };
+    let k = if enabled { st.lit(h) } else { 0.0 };
+    let z = crate::draw::press(st, r, h, 0.96);
+    st.g.round(r, r.h / 2.0, C::white((0.10 + 0.08 * k) * a));
     st.g.stroke_round(r.inset(0.25, 0.25), r.h / 2.0, C::white(0.08 * a), 0.5);
     st.g.text(label, r, Font::Medium, 12.0, C::white(0.95 * a), Align::Center);
+    st.g.unscale(z);
 }
 
 /// The one to press: filled with the accent (or red).
 pub fn primary(st: &mut State, r: R, name: &str, label: &str, danger: bool, f: Act) {
     let h = act_rc(st, r, name, f);
     let c = if danger { C(0.86, 0.2, 0.2, 1.0) } else { C::rgb(st.look.accent, 1.0) };
-    st.g.round(r, r.h / 2.0, if hover(st, h) { c.a(0.85) } else { c });
+    let k = st.lit(h);
+    let z = crate::draw::press(st, r, h, 0.96);
+    st.g.round(r, r.h / 2.0, c.a(1.0 - 0.15 * k));
     st.g.text(label, r, Font::Semi, 12.5, if danger { C::WHITE } else { C::rgb(st.look.on_accent, 1.0) }, Align::Center);
+    st.g.unscale(z);
 }
 
 /// A round button with an icon alone.
 pub fn icon_button(st: &mut State, r: R, name: &str, glyph: char, size: f32, ink: C, f: Act) -> Hit {
     let h = act_rc(st, r, name, f);
     st.ui.pictures.insert(key(name), glyph);
-    if hover(st, h) {
-        st.g.round(r, r.h / 2.0, C::white(if st.pressed == h { 0.18 } else { 0.12 }));
-    }
+    let z = crate::draw::press(st, r, h, 0.92);
+    crate::draw::wash(st, r, r.h / 2.0, h, 0.12);
     st.g.icon(glyph, r, size, ink);
+    st.g.unscale(z);
     h
 }
 
@@ -551,34 +583,49 @@ pub fn switch(st: &mut State, r: R, name: &str, on: bool, enabled: bool, f: ActO
     st.g.circle(r.x + 2.0 + d / 2.0 + (r.w - r.h) * at, r.cy(), d / 2.0, C::white(if enabled { 1.0 } else { 0.7 }));
 }
 
-/// A choice of a few in a track, the one picked on a light lens (the Mac's TsubasaSegments).
-pub fn choice_w(st: &State, labels: &[String]) -> f32 { labels.iter().map(|l| st.g.text_w(l, Font::Medium, 12.0) + 22.0).sum::<f32>() + 6.0 }
+/// How wide a choice is when each of its words has the room it wants.
+pub fn choice_w(st: &State, labels: &[String]) -> f32 { labels.iter().map(|l| st.g.text_w(l, Font::Semi, 12.0) + 22.0).sum::<f32>() + 6.0 }
 
+/// A choice of a few in a track, the one picked on a light lens.
 pub fn choice(st: &mut State, r: R, name: &str, labels: &[String], cur: usize, f: ActOn<usize>) {
-    st.g.round(r, r.h / 2.0, C::white(0.07));
-    let ws: Vec<f32> = labels.iter().map(|l| st.g.text_w(l, Font::Medium, 12.0) + 22.0).collect();
-    let extra = (r.w - 6.0 - ws.iter().sum::<f32>()) / labels.len().max(1) as f32;
-    let mut x = r.x + 3.0;
-    let mut spans = vec![];
-    for w in &ws {
-        spans.push((x, w + extra));
-        x += w + extra;
-    }
+    segments(st, r, name, labels, cur, |st, i, sr| {
+        let f = f.clone();
+        let part = format!("{name}/{i}");
+        let h = act(st, sr, &part, move |st| f(st, i));
+        st.ui.states.insert(key(&part), i == cur);
+        h
+    });
+}
+
+/// The same with whatever each part's hit is (the Mac's TsubasaSegments, by its sizes: the lens
+/// slides across, a little past and back).
+pub fn segments(st: &mut State, r: R, name: &str, labels: &[String], cur: usize, mut hit: impl FnMut(&mut State, usize, R) -> Hit) {
+    let size = (r.h * 0.375).clamp(10.5, 12.0);
+    st.g.round(r, r.h / 2.0, C::white(0.06));
+    // As wide as its words want, or, told how wide to be, in equal parts.
+    let n = labels.len().max(1) as f32;
+    let own = choice_w(st, labels);
+    let ws: Vec<f32> = labels.iter().map(|l| if (r.w - own).abs() < 1.0 { st.g.text_w(l, Font::Semi, 12.0) + 22.0 + (r.w - own) / n } else { (r.w - 6.0) / n }).collect();
+    let spans: Vec<(f32, f32)> = ws.iter().scan(3.0, |at, w| {
+        let x = *at;
+        *at += w;
+        Some((x, *w))
+    }).collect();
     if let Some((x, w)) = spans.get(cur).copied() {
-        let lx = st.ease(key(name) ^ 0x1e4, x - r.x, 20.0) + r.x;
-        let lw = st.ease(key(name) ^ 0x1e5, w, 20.0);
-        let lens = R::new(lx, r.y + 3.0, lw, r.h - 6.0);
-        st.g.round(lens, lens.h / 2.0, C::white(0.17));
+        let lx = st.glide(key(name) ^ 0x1e4, x, 0.32, crate::motion::OVER);
+        let lw = st.glide(key(name) ^ 0x1e5, w, 0.32, crate::motion::OVER);
+        let lens = R::new(r.x + lx, r.y + 3.0, lw, r.h - 6.0);
+        st.g.round(lens, lens.h / 2.0, C::white(0.19));
         st.g.stroke_round(lens.inset(0.25, 0.25), lens.h / 2.0, C::white(0.16), 0.5);
     }
     for (i, l) in labels.iter().enumerate() {
         let (x, w) = spans[i];
-        let sr = R::new(x, r.y + 3.0, w, r.h - 6.0);
-        let f = f.clone();
-        let h = act(st, sr, &format!("{name}/{i}"), move |st| f(st, i));
-        st.ui.states.insert(key(&format!("{name}/{i}")), i == cur);
-        let on = hover(st, h);
-        st.g.text(l, sr, Font::Medium, 12.0, C::white(if i == cur { 1.0 } else if on { 0.85 } else { 0.62 }), Align::Center);
+        let sr = R::new(r.x + x, r.y + 3.0, w, r.h - 6.0);
+        let h = hit(st, i, sr);
+        let z = crate::draw::press(st, sr, h, 0.96);
+        crate::draw::wash(st, sr, sr.h / 2.0, h, 0.05);
+        st.g.text(l, sr, Font::Semi, size, C::white(if i == cur { 0.98 } else { 0.55 }), Align::Center);
+        st.g.unscale(z);
     }
 }
 
@@ -742,6 +789,7 @@ pub fn area(st: &mut State, r: R, name: &str, placeholder: &str, font: Font, siz
         st.place_ime(x0 + cx, y0 + cy, ch);
     }
     st.g.unclip();
+    bar(st, r, k, at, at, max);
 }
 
 /// A part that scrolls: `f` draws it from the y it's given and returns how tall it all is.
@@ -764,19 +812,60 @@ pub fn scroll(st: &mut State, r: R, name: &str, f: impl FnOnce(&mut State, f32) 
     if at > max {
         st.ui.scroll.insert(k, max);
     }
-    if max > 0.0 {
-        let bh = (r.h * r.h / tall).max(30.0);
-        let by = r.y + 4.0 + (r.h - 8.0 - bh) * (shown / max).clamp(0.0, 1.0);
-        st.g.round(R::new(r.right() - 7.0, by, 4.0, bh), 2.0, C::white(0.16));
+    bar(st, r, k, at.min(max), shown, max);
+}
+
+/// A scrolling part's bar, as a page's (Chromium's, native_theme_fluent.cc in windows-host.patch): only
+/// a thumb, there while it scrolls and a moment after, wider under the pointer, which can drag it.
+fn bar(st: &mut State, r: R, k: u64, at: f32, shown: f32, max: f32) {
+    const STAYS: f32 = 0.75;
+    let bk = k ^ 0x5c20_11ba_75c2_011b;
+    if max <= 0.5 {
+        st.ui.bars.remove(&bk);
+        return;
     }
+    let track = R::new(r.right() - 12.0, r.y + 4.0, 12.0, (r.h - 8.0).max(1.0));
+    let h = (track.h * r.h / (r.h + max)).max(32.0).min(track.h);
+    let y = track.y + (track.h - h) * (shown / max).clamp(0.0, 1.0);
+    let (now, frame) = (Instant::now(), st.ui.frame);
+    let b = st.ui.bars.entry(bk).or_insert(Bar { of: k, at, max, track, y, h, grip: 0.0, moved: now, frame, due: false });
+    if (b.at - at).abs() > 0.5 || b.frame + 1 < frame {
+        b.moved = now;
+    }
+    (b.at, b.max, b.track, b.y, b.h, b.frame) = (at, max, track, y, h, frame);
+    let left = STAYS - b.moved.elapsed().as_secs_f32();
+    let wake = left > 0.0 && !b.due;
+    b.due |= wake;
+    if wake {
+        st.after(left + 0.01, move |st| {
+            if let Some(b) = st.ui.bars.get_mut(&bk) {
+                b.due = false;
+            }
+        });
+    }
+    let on_it = Hit::Slide(bk);
+    let over = st.pressed == on_it || (st.hover == on_it && st.drag.is_none());
+    let a = st.toward(bk, over || left > 0.0 || sys::bars_stay(), 30.0, 12.0);
+    let wide = st.toward(bk ^ 1, over, 24.0, 16.0);
+    if a <= 0.0 {
+        return;
+    }
+    let w = 6.0 + 3.0 * wide;
+    st.g.round(R::new(r.right() - 3.0 - w, y, w, h), w / 2.0, C::white((0.42 + 0.18 * wide) * a));
+    st.hits.push((track, on_it));
 }
 
 /// The question over everything.
-pub fn ask_card(st: &mut State) {
-    let Some(a) = st.ui.ask.clone() else { return };
+/// What dims the window behind a question, and takes the presses meant for it.
+pub fn ask_scrim(st: &mut State) -> (f32, f32) {
     let full = R::new(0.0, 0.0, st.w, st.h);
     st.hits.push((full, Hit::PanelBody));
     st.g.fill(full, C::black(0.35));
+    (0.0, 0.0)
+}
+
+pub fn ask_card(st: &mut State) {
+    let Some(a) = st.ui.ask.clone() else { return };
     let w = if a.report.is_empty() { 420.0f32 } else { 560.0 }.min(st.w - 40.0);
     let dh = st.g.wrap_h(&a.detail, w - 44.0, Font::Ui, 12.5);
     let lines = a.report.lines().count() as f32;
@@ -831,11 +920,8 @@ impl State {
 
 /// A dark card with a soft shadow, a hairline edge, and its own clicks.
 pub fn card(st: &mut State, c: R, rad: f32) {
-    for i in 1..=8 {
-        let f = i as f32 * 2.5;
-        st.g.round(R::new(c.x - f, c.y - f + f * 0.4, c.w + 2.0 * f, c.h + 2.0 * f), rad + f, C::black(0.03));
-    }
-    st.g.round(c, rad, C(0.09, 0.09, 0.10, 0.985));
+    crate::draw::lift(st, c, rad, 1.3, 1.0);
+    st.g.round(c, rad, C(0.09, 0.09, 0.10, 1.0));
     st.g.stroke_round(c.inset(0.5, 0.5), rad - 0.5, C::white(0.11), 1.0);
     st.hits.push((c, Hit::PopBody));
 }

@@ -546,7 +546,7 @@ impl State {
         }
         let kinds: HashSet<String> = v["extensions"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|e| e.trim_matches(['.', '*', ' ']).to_lowercase()).filter(|e| !e.is_empty()).collect();
         self.close_pop();
-        self.overview = false;
+        self.set_overview(false);
         self.switcher = None;
         if self.panel.open {
             self.core.panel_close();
@@ -874,10 +874,7 @@ fn view(st: &mut State, f: &mut Files, wants: &mut Vec<(String, PathBuf, i32, i3
     let top = (st.h * 0.13).min(116.0);
     let ph = (st.h - top - 24.0).min(540.0).max(260.0);
     let pr = R::new(((st.w - pw) / 2.0).round(), top.round(), pw, ph);
-    for i in 1..=10 {
-        let d = i as f32 * 3.0;
-        st.g.round(R::new(pr.x - d, pr.y - d * 0.5, pr.w + 2.0 * d, pr.h + 1.5 * d), RADIUS + d, C::black(0.026));
-    }
+    crate::draw::lift(st, pr, RADIUS, 1.8, 1.0);
     st.g.round_vgrad(pr, RADIUS, &[(0.0, C(0.075, 0.075, 0.085, 1.0)), (0.55, C(0.095, 0.095, 0.105, 1.0)), (1.0, C(0.145, 0.145, 0.16, 1.0))]);
     st.g.stroke_round(pr.inset(0.5, 0.5), RADIUS - 0.5, C::white(0.12), 1.0);
     st.hits.push((pr, Hit::PanelBody));
@@ -891,7 +888,8 @@ fn view(st: &mut State, f: &mut Files, wants: &mut Vec<(String, PathBuf, i32, i3
         // The page says it takes these, but any file can be tried (Windows' dialog has "All files").
         let h = ui::act(st, kr, "files/kinds", |st| st.files_toggle_any());
         ui::tip(st, h, if f.any { "Show only what the page asks for" } else { "Show every file" });
-        st.g.round(kr, 13.0, C::white(if ui::hover(st, h) { 0.15 } else { 0.08 }));
+        let k = st.lit(h);
+        st.g.round(kr, 13.0, C::white(0.08 + 0.07 * k));
         st.g.text(&kinds, kr.inset(10.0, 0.0), Font::Semi, 12.0, C::white(0.7), Align::Center);
     } else {
         st.g.text(&kinds, kr, Font::Semi, 12.0, C::white(0.5), Align::Right);

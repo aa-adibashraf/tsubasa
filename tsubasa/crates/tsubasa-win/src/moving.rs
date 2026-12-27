@@ -42,9 +42,9 @@ struct Card {
 
 /// A page as the move sees it: where it is in the strip, and the room its drawers take after it.
 #[derive(Clone, Copy, Debug)]
-struct Item {
-    id: u64,
-    r: R,
+pub(crate) struct Item {
+    pub id: u64,
+    pub r: R,
     after: f32,
     pinned: bool,
 }
@@ -200,7 +200,7 @@ impl Moving {
 }
 
 impl State {
-    fn move_items(&self) -> Vec<Item> {
+    pub(crate) fn move_items(&self) -> Vec<Item> {
         self.pages
             .iter()
             .filter(|p| !p.has(PAGE_PEEK) && !p.has(PAGE_MINI) && !p.has(PAGE_CLOSING) && !p.has(PAGE_FOLDED) && p.rect.w > 1.0)
@@ -224,7 +224,7 @@ impl State {
     }
 
     /// Whether every page in view that can be pictured has been.
-    fn move_pictured(&self) -> bool {
+    pub(crate) fn move_pictured(&self) -> bool {
         !self.can("snapshot") || self.move_seen().iter().all(|i| self.ex.pictured.contains(&i.id) || self.pages.iter().any(|p| p.id == i.id && p.has(PAGE_ASLEEP)))
     }
 
@@ -306,7 +306,7 @@ pub fn draw(st: &mut State) {
     st.hits.push((full, Hit::OverviewScrim));
     // The wallpaper over the pages, as it is under them.
     match &st.wall {
-        Some(b) => st.g.draw_bitmap(b, full, a, st.wall_nearest),
+        Some(b) => st.g.draw_bitmap(b, full, a, true),
         None => st.g.fill(full, C::rgb(st.look.swatch, a)),
     }
     let rad = st.look.radius;
@@ -321,15 +321,12 @@ pub fn draw(st: &mut State) {
         let held = i.id == m.id;
         let round = rad * s;
         if held {
-            for k in 1..=8 {
-                let f = k as f32 * 3.0;
-                st.g.round(R::new(r.x - f, r.y - f + f * 0.5, r.w + 2.0 * f, r.h + 2.0 * f), round + f, C::black(0.035 * a));
-            }
+            crate::draw::lift(st, r, round, 1.6, a);
         }
         let Some(p) = st.pages.iter().find(|p| p.id == i.id).cloned() else { continue };
         st.g.round(r, round, C(0.16, 0.16, 0.17, a));
         if !crate::pictures::fill(st, i.id, r, round, a) {
-            let fav = st.tabs.get(&i.id).and_then(|t| t.favicon.clone());
+            let fav = st.fav(i.id);
             fav_tile(st, R::new(r.cx() - 26.0, r.cy() - 26.0, 52.0, 52.0), &p.fav_letter, p.fav_rgb, fav.as_ref(), a);
         }
         if held {

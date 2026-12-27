@@ -348,7 +348,7 @@ impl State {
         self.close_pop();
         self.close_settings();
         self.core.panel_close();
-        self.overview = false;
+        self.set_overview(false);
         self.chat.shown = true;
         self.chat.minimized = false;
         self.chat.unseen = false;
@@ -724,6 +724,7 @@ impl State {
 
     fn chat_ended(&mut self, ok: bool, why: &str) {
         self.chat.run = None;
+        self.agents.let_go = Some(std::time::Instant::now());
         self.chat.step = None;
         self.chat.last = Some(Instant::now());
         let stopping = std::mem::take(&mut self.chat.stopping);
@@ -1037,7 +1038,7 @@ fn draw_chip(st: &State, c: &Chip, at: Option<(f32, f32)>, more: f32) -> f32 {
 }
 
 fn icon(st: &State, c: &Chip, r: R) {
-    let fav = st.tabs.get(&c.tab).and_then(|t| t.favicon.clone());
+    let fav = st.fav(c.tab);
     crate::draw::fav_tile(st, r, &c.letter, c.rgb, fav.as_ref(), 1.0);
 }
 
@@ -1055,15 +1056,16 @@ fn button(st: &mut State, x: f32, y: f32, name: &str, title: &str, keys: &str, f
     r.w
 }
 
-pub fn draw(st: &mut State) {
-    note(st);
-    if !st.chat.shown {
-        return;
-    }
+/// What dims the window behind it; a press there puts it away.
+pub fn scrim(st: &mut State) -> (f32, f32) {
     let full = R::new(0.0, 0.0, st.w, st.h);
     act(st, full, "chat/out", |st| st.chat_dismiss());
     let reach = (st.w * st.w + st.h * st.h).sqrt() * 0.62;
     st.g.radial(full, st.w / 2.0, st.h * 0.25, reach, reach, &[(0.0, C::black(0.18)), (0.6, C::black(0.36)), (1.0, C::black(0.5))]);
+    (0.0, 0.0)
+}
+
+pub fn draw(st: &mut State) {
     let w = (st.w - 24.0).min(840.0);
     let top = (st.h * 0.13).min(116.0);
     // The question: as tall as it is, five lines at most, its pages under it.
@@ -1078,10 +1080,7 @@ pub fn draw(st: &mut State) {
         body = body.max((h + 20.0).min(max_body));
     }
     let c = R::new(((st.w - w) / 2.0).round(), top.round(), w, row + 1.0 + body + FOOTER);
-    for i in 1..=10 {
-        let f = i as f32 * 3.0;
-        st.g.round(R::new(c.x - f, c.y - f + f * 0.5, c.w + 2.0 * f, c.h + 2.0 * f), RADIUS + f, C::black(0.026));
-    }
+    crate::draw::lift(st, c, RADIUS, 1.8, 1.0);
     st.g.round_vgrad(c, RADIUS, &[(0.0, C(0.075, 0.075, 0.085, 1.0)), (0.6, C(0.09, 0.09, 0.1, 1.0)), (1.0, C(0.13, 0.13, 0.145, 1.0))]);
     st.g.stroke_round(c.inset(0.5, 0.5), RADIUS - 0.5, C::white(0.12), 1.0);
     st.hits.push((c, crate::win::Hit::PopBody));
@@ -1295,9 +1294,7 @@ fn conversation(st: &mut State, c: R, top: f32, part: R) -> f32 {
                         t.expanded = !t.expanded;
                     }
                 });
-                if ui::hover(st, h) {
-                    st.g.round(r, 8.0, C::white(0.07));
-                }
+                crate::draw::wash(st, r, 8.0, h, 0.07);
                 st.g.icon(if open { '\u{E70D}' } else { '\u{E76C}' }, R::new(r.right() - 20.0, y, 12.0, 26.0), 8.0, C::white(0.4));
             }
             let turn = if running { st.started.elapsed().as_secs_f32() * std::f32::consts::PI / 1.6 } else { 0.0 };
@@ -1410,9 +1407,7 @@ fn list(st: &mut State, c: R, top: f32) -> f32 {
                 st.chat_dismiss();
                 st.go_or_open(&url);
             });
-            if ui::hover(st, h) {
-                st.g.round(r, 13.0, C::white(0.07));
-            }
+            crate::draw::wash(st, r, 13.0, h, 0.07);
             st.g.icon('\u{E7B3}', R::new(x + 14.0, y, 18.0, 52.0), 15.0, if fired { C(0.45, 0.85, 0.55, 1.0) } else { VIOLET });
             let right = w - 60.0 - if fired { 92.0 } else { 0.0 };
             st.g.text(&of("what"), R::new(x + 42.0, y + 8.0, right - 24.0, 19.0), Font::Medium, 13.5, C::white(0.94), Align::Left);
@@ -1486,7 +1481,7 @@ pub fn capsule(st: &State) -> Option<(String, bool, bool)> {
 pub fn reopen(st: &mut State) { st.chat_show() }
 
 /// The answer is ready, or the agent needs the person: a card by the capsule for a while.
-fn note(st: &mut State) {
+pub fn note(st: &mut State) {
     let Some(n) = &st.chat.note else { return };
     let t = n.at.elapsed().as_secs_f32();
     if t > if n.orange { 14.0 } else { 7.0 } || st.chat.shown {
@@ -1507,9 +1502,7 @@ fn note(st: &mut State) {
     st.over_pages.push(r);
     ui::card(st, r, 18.0);
     let hit = act(st, r, "chat/note", |st| st.chat_show());
-    if ui::hover(st, hit) {
-        st.g.round(r, 18.0, C::white(0.04));
-    }
+    crate::draw::wash(st, r, 18.0, hit, 0.04);
     st.g.star(r.x + 24.0, r.y + 22.0, 16.0, tint, 0.0);
     st.g.text(&title, R::new(r.x + 42.0, r.y + 11.0, w - 76.0, 22.0), Font::Semi, 13.5, C::white(0.96), Align::Left);
     st.g.clip(R::new(r.x, r.y, r.w, r.h - 8.0));

@@ -60,6 +60,8 @@ pub struct Page {
     pub audio: u32,
     pub loading: f32,
     pub mem_mb: u32,
+    /// How long since it was last in front (s).
+    pub idle_s: f32,
     pub title: String,
     pub url: String,
     pub domain: String,
@@ -230,6 +232,7 @@ impl Core {
                 audio: p.audio,
                 loading: p.loading,
                 mem_mb: p.mem_mb,
+                idle_s: p.idle_s,
                 title: s(p.title),
                 url: s(p.url),
                 domain: s(p.domain),
@@ -608,7 +611,16 @@ impl Core {
     pub fn panel_scope(&self, scope: u32) { tsubasa_core_panel_scope(self.0, scope) }
     pub fn panel_choose(&self, row: u32, new_page: bool) { tsubasa_core_panel_choose(self.0, row, u32::from(new_page)) }
     pub fn panel_more(&self) -> bool { tsubasa_core_panel_more(self.0) != 0 }
+    /// Forgets a row's page from history, or its bookmark.
+    pub fn panel_delete(&self, row: u32) { tsubasa_core_panel_delete(self.0, row) }
     pub fn panel_peek(&self, row: u32) -> bool { tsubasa_core_panel_peek(self.0, row) != 0 }
+    /// A pinned site's name and address (at their end: a new one).
+    pub fn pin_set(&self, i: u32, name: &str, url: &str) {
+        let (n, u) = (c(name), c(url));
+        tsubasa_core_pin_set(self.0, i, n.as_ptr(), u.as_ptr())
+    }
+    pub fn pin_remove(&self, i: u32) { tsubasa_core_pin_remove(self.0, i) }
+    pub fn pin_move(&self, from: u32, to: u32) { tsubasa_core_pin_move(self.0, from, to) }
     pub fn pins(&self) -> Vec<Pin> {
         let mut buf: Vec<TsubasaPin> = Vec::with_capacity(16);
         let n = (unsafe { tsubasa_core_pins(self.0, buf.as_mut_ptr(), 16) } as usize).min(16);
@@ -650,28 +662,33 @@ impl Core {
     }
 
     /// The wallpaper for the current space at `w` × `h` device pixels: its key, and a job to render
-    /// on any thread (`None` when the key is `known`). Follows the ABI's two steps: the plan at the
-    /// full size says how much smaller to render; the job made at that size is planned again.
-    pub fn wallpaper(&self, w: u32, h: u32, known: u64) -> (u64, Option<Wallpaper>) {
+    /// on any thread (`None` when the key is `known`), for a screen of `scale` pixels a DIP. Follows
+    /// the ABI's two steps: the plan at the full size says how much smaller to render; the job made
+    /// at that size is planned again.
+    pub fn wallpaper(&self, w: u32, h: u32, scale: f32, known: u64) -> (u64, Option<Wallpaper>) {
         let mut key = 0u64;
         let full = unsafe { tsubasa_wallpaper_job(self.0, w, h, &mut key) };
+        key ^= u64::from(scale.to_bits()).rotate_left(17);
         if key == known || full.is_null() {
             tsubasa_wallpaper_free(full);
             return (key, None);
         }
         let mut plan = TsubasaWallpaperPlan::default();
+        tsubasa_wallpaper_scale(full, scale);
         tsubasa_wallpaper_plan(full, &mut plan);
         let div = plan.divide.max(1);
         let (job, jw, jh) = if div > 1 {
             tsubasa_wallpaper_free(full);
-            let (dw, dh) = ((w / div).max(2), (h / div).max(2));
+            // Rounded up: it covers the window with every cell whole (the last ones run over its edge).
+            let (dw, dh) = (w.div_ceil(div).max(2), h.div_ceil(div).max(2));
             let j = unsafe { tsubasa_wallpaper_job(self.0, dw, dh, std::ptr::null_mut()) };
+            tsubasa_wallpaper_scale(j, scale);
             tsubasa_wallpaper_plan(j, &mut plan);
             (j, dw, dh)
         } else {
             (full, w, h)
         };
-        (key, Some(Wallpaper { job, w: jw, h: jh, nearest: plan.nearest != 0, grain: plan.grain }))
+        (key, Some(Wallpaper { job, w: jw, h: jh, size: (w, h), divide: div, nearest: plan.nearest != 0, grain: plan.grain }))
     }
 }
 
@@ -680,6 +697,9 @@ pub struct Wallpaper {
     job: *mut TsubasaWallpaperJob,
     pub w: u32,
     pub h: u32,
+    /// The window's size it's for, and how many of its pixels one of the render's covers.
+    size: (u32, u32),
+    divide: u32,
     nearest: bool,
     grain: f32,
 }
@@ -694,6 +714,8 @@ pub struct Rendered {
     pub bgra: Vec<u8>,
     pub w: u32,
     pub h: u32,
+    pub size: (u32, u32),
+    pub divide: u32,
     pub nearest: bool,
     pub grain: f32,
 }
@@ -723,6 +745,6 @@ impl Wallpaper {
             px[1] = ((g * a + 127) / 255) as u8;
             px[2] = ((r * a + 127) / 255) as u8;
         }
-        Rendered { bgra: rgba, w, h, nearest: self.nearest, grain: self.grain }
+        Rendered { bgra: rgba, w, h, size: self.size, divide: self.divide, nearest: self.nearest, grain: self.grain }
     }
 }

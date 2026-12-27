@@ -1047,10 +1047,7 @@ fn card(st: &mut State, c: &Value, r: R, live: bool) {
     // Lifted while it's moved.
     let up = st.cut.held.as_ref().is_some_and(|h| h.id == id && h.moved && !h.corner);
     let lift = if live { st.ease(key_of(&format!("cut/up/{id}")), if up { 1.0 } else { 0.0 }, 16.0) } else { 0.0 };
-    for i in 1..=7 {
-        let f = i as f32 * (2.0 + 1.5 * lift);
-        st.g.round(R::new(r.x - f, r.y - f + 5.0 + 3.0 * lift, r.w + 2.0 * f, r.h + 2.0 * f), 12.0 + f, C::black(0.034 + 0.012 * lift));
-    }
+    crate::draw::lift(st, r, 12.0, 0.8 + 0.8 * lift, 1.0);
     // Its page's own colour round it; under it its own words, on a dark strip, to be read over any
     // wallpaper.
     let bg = c["edge"]["bg"].as_array().filter(|b| b.len() == 3).map(|b| C(num(&b[0]) / 255.0, num(&b[1]) / 255.0, num(&b[2]) / 255.0, 1.0));
@@ -1166,10 +1163,7 @@ pub fn draw_landing(st: &mut State) {
         }
         mix(raised, to, 1.0 - (1.0 - p).powi(4))
     };
-    for i in 1..=8 {
-        let f = i as f32 * 3.0;
-        st.g.round(R::new(r.x - f, r.y - f + 8.0, r.w + 2.0 * f, r.h + 2.0 * f), 8.0 + f, C::black(0.045));
-    }
+    crate::draw::lift(st, r, 8.0, 1.6, 1.0);
     if let Some(p) = st.cut.pictures.get(&id) {
         st.g.push_round_clip(r, 8.0);
         st.g.draw_bitmap(&p.now, r, 1.0, false);

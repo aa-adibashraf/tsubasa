@@ -197,6 +197,17 @@ pub fn calm() -> bool {
     !on.as_bool()
 }
 
+/// Windows' "Always show scrollbars" (Settings, Accessibility, Visual effects), as it was at the start.
+pub fn bars_stay() -> bool {
+    static STAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STAY.get_or_init(|| {
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+        let (mut v, mut n) = (1u32, 4u32);
+        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, windows::core::w!("Control Panel\\Accessibility"), windows::core::w!("DynamicScrollbars"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut n)) };
+        r.is_ok() && v == 0
+    })
+}
+
 /// Now, in seconds since 1970.
 pub fn now() -> f64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
 

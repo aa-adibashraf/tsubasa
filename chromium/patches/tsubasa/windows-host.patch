@@ -2,7 +2,7 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
 ===================================================================
 --- src.orig/chrome/browser/tsubasa/BUILD.gn
 +++ src/chrome/browser/tsubasa/BUILD.gn
-@@ -4,8 +4,87 @@
+@@ -4,8 +4,88 @@
  # Tsubasa's own browser-process code: Tsubasa's window over a Chrome browser window
  # (Phase 1), and Phase 0's window-less pages and surface exporter. Tsubasa's UI
  # itself is libtsubasa_mac.dylib (tsubasa/host/), loaded at run time (--tsubasa-ui).
@@ -20,6 +20,7 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
 +      "cuttings_win.cc",
 +      "cuttings_win.h",
 +      "devtools_hook.h",
++      "extension_hook_win.h",
 +      "extension_window_hook.h",
 +      "extras_win.cc",
 +      "extras_win.h",
@@ -91,7 +92,7 @@ Index: src/chrome/browser/tsubasa/BUILD.gn
  source_set("tsubasa") {
    sources = [
      "agent_input.h",
-@@ -81,3 +160,4 @@
+@@ -81,3 +161,4 @@
      "QuartzCore.framework",
    ]
  }
@@ -129,7 +130,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/page_host_win.cc
-@@ -0,0 +1,2352 @@
+@@ -0,0 +1,2412 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +//
@@ -203,6 +204,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +#include "chrome/browser/tsubasa/cuttings.h"
 +#include "chrome/browser/tsubasa/cuttings_win.h"
 +#include "chrome/browser/tsubasa/devtools_hook.h"
++#include "chrome/browser/tsubasa/extension_hook_win.h"
 +#include "chrome/browser/tsubasa/extension_window_hook.h"
 +#include "chrome/browser/tsubasa/extras_win.h"
 +#include "chrome/browser/tsubasa/file_picker_win.h"
@@ -470,6 +472,13 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +                                                 /*in_memory=*/false);
 +}
 +
++// Nothing loaded: discarded, or back from the last run and not woken yet (only an address and a
++// title). Tsubasa shows its cover over it; a page called awake while it's neither is a blank one.
++bool IsAsleep(content::WebContents* contents) {
++  return contents->WasDiscarded() || contents->GetController().NeedsReload() ||
++         !contents->GetController().GetLastCommittedEntry();
++}
++
 +uint64_t PartitionIdOf(content::WebContents* contents) {
 +  content::SiteInstance* site = contents ? contents->GetSiteInstance() : nullptr;
 +  content::StoragePartition* partition = site ? contents->GetBrowserContext()->GetStoragePartition(site) : nullptr;
@@ -635,6 +644,25 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +
 +// A tab's page: a frameless widget showing the WebContents' view, its window in Tsubasa's column.
 +class PageWindow : public web_modal::WebContentsModalDialogHost, public views::WidgetObserver {
++  // Where dialogs of the window as a whole go ("Add this extension?", "Leave site?"): they keep all
++  // of Tsubasa's window from clicks, so they're in the middle of it, wherever their page is.
++  class WholeWindow : public web_modal::ModalDialogHost {
++   public:
++    explicit WholeWindow(PageWindow* page) : page_(page) {}
++    gfx::NativeView GetHostView() const override { return page_->GetHostView(); }
++    gfx::Point GetDialogPosition(const gfx::Size& size) override {
++      const gfx::Rect all = page_->WindowInScreen();
++      const gfx::Point from = page_->widget_->GetClientAreaBoundsInScreen().origin();
++      return gfx::Point(all.x() + (all.width() - size.width()) / 2 - from.x(),
++                        all.y() + std::max((all.height() - size.height()) / 3, 0) - from.y());
++    }
++    void AddObserver(web_modal::ModalDialogHostObserver* observer) override { page_->AddObserver(observer); }
++    void RemoveObserver(web_modal::ModalDialogHostObserver* observer) override { page_->RemoveObserver(observer); }
++
++   private:
++    const raw_ptr<PageWindow> page_;
++  };
++
 + public:
 +  explicit PageWindow(content::WebContents* contents) {
 +    widget_ = std::make_unique<views::Widget>();
@@ -652,7 +680,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +    widget_->AddObserver(this);
 +    // Dialogs of the page's window as a whole ("Leave site?").
 +    widget_->GetNativeWindow()->SetProperty(constrained_window::kModalDialogHostKey,
-+                                            static_cast<web_modal::ModalDialogHost*>(this));
++                                            static_cast<web_modal::ModalDialogHost*>(&whole_window_));
 +  }
 +
 +  PageWindow(const PageWindow&) = delete;
@@ -701,6 +729,18 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  static constexpr int kDialogTop = 44;
 +  static constexpr int kDialogMargin = 8;
 +
++  // Tsubasa's window on the screen (the page itself, until it's in one).
++  gfx::Rect WindowInScreen() const {
++    const HWND top = ::GetAncestor(hwnd(), GA_ROOT);
++    RECT rc;
++    if (!top || top == hwnd() || !::IsWindowVisible(top) || !::GetWindowRect(top, &rc)) {
++      return widget_->GetClientAreaBoundsInScreen();
++    }
++    return display::win::GetScreenWin()->ScreenToDIPRect(
++        top, gfx::Rect(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top));
++  }
++
++  WholeWindow whole_window_{this};
 +  std::unique_ptr<views::Widget> widget_;
 +  raw_ptr<views::NativeViewHost> host_ = nullptr;
 +  base::ObserverList<web_modal::ModalDialogHostObserver> dialogs_;
@@ -891,7 +931,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  void Push();
 +
 +  void TitleWasSet(content::NavigationEntry*) override { Push(); }
-+  void DidStartLoading() override { Push(); }
++  void DidStartLoading() override;
 +  void DidStopLoading() override { Push(); }
 +  void LoadProgressChanged(double) override { Push(); }
 +  void PrimaryPageChanged(content::Page&) override { Push(); }
@@ -1147,6 +1187,20 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +      Host* host = HostIn(browser);
 +      return host ? host->DialogHost(contents) : nullptr;
 +    };
++    // An extension's popup at its button in the bar, and the word that one was added.
++    tsubasa::g_popup_place_hook = [](BrowserWindowInterface* browser,
++                                     const std::string& id) -> std::optional<tsubasa::PopupPlace> {
++      Host* host = HostIn(browser);
++      return host && host->extras_ ? host->extras_->TakePopupPlace(id) : std::nullopt;
++    };
++    tsubasa::g_extension_added_hook = [](Profile* profile, const std::string& id, const std::string& name) {
++      Host* host = HostFor(profile);
++      if (!host || !host->extras_) {
++        return false;
++      }
++      host->extras_->Answer("extension-added", 0, base::Value(base::DictValue().Set("id", id).Set("name", name)));
++      return true;
++    };
 +    // Permission prompts: Tsubasa's card under the page's grip (Chrome's bubble would anchor to the
 +    // hidden browser window).
 +    tsubasa::g_permission_prompt_hook = [](content::WebContents* contents,
@@ -1268,6 +1322,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +    ui.before_popup = base::BindRepeating(&Host::PrepareToolbar, base::Unretained(this));
 +    ui.ask = base::BindRepeating(&Host::Ask, base::Unretained(this));
 +    ui.move_side = base::BindRepeating(&Host::MoveSidePanel, base::Unretained(this));
++    ui.window = base::BindRepeating([](Host* host) { return host->api_.hwnd(host->win_); }, base::Unretained(this));
 +    extras_ = std::make_unique<ExtrasWin>(profile_, browser_, std::move(ui));
 +    if (!is_private()) {
 +      ServeExtras();
@@ -1981,7 +2036,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +        if (extras_) {
 +          extras_->Watch(added.contents, id);
 +        }
-+        api_.set_tab_asleep(win_, id, added.contents->WasDiscarded() || !added.contents->GetController().GetLastCommittedEntry());
++        api_.set_tab_asleep(win_, id, IsAsleep(added.contents));
 +        if (content::WebContents* real = opening_typed_ ? nullptr : RealOpenerOf(added.contents)) {
 +          // The page that really opened it (Chrome's opener is the active tab for a link from a
 +          // page in the background).
@@ -2045,7 +2100,7 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +      }
 +      watches_.erase(replace->old_contents);
 +      watches_[replace->new_contents] = std::make_unique<TabWatch>(this, replace->new_contents, id);
-+      api_.set_tab_asleep(win_, id, replace->new_contents->WasDiscarded());
++      api_.set_tab_asleep(win_, id, IsAsleep(replace->new_contents));
 +      watches_[replace->new_contents]->Push();
 +      if (extras_) {
 +        extras_->Gone(id);
@@ -2231,6 +2286,12 @@ Index: src/chrome/browser/tsubasa/page_host_win.cc
 +  if (owner_->extras()) {
 +    owner_->extras()->Changed(id_);
 +  }
++}
++
++void TabWatch::DidStartLoading() {
++  // Loading, whoever asked for it: awake.
++  owner_->api().set_tab_asleep(owner_->win(), id_, 0);
++  Push();
 +}
 +
 +void TabWatch::DidToggleFullscreenModeForTab(bool entered, bool) {
@@ -2900,7 +2961,7 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/extras_win.cc
-@@ -0,0 +1,1051 @@
+@@ -0,0 +1,1072 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +
@@ -2987,6 +3048,7 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +#include "extensions/common/manifest_handlers/icons_handler.h"
 +#include "third_party/skia/include/core/SkBitmap.h"
 +#include "ui/base/window_open_disposition.h"
++#include "ui/display/win/screen_win.h"
 +#include "ui/gfx/codec/png_codec.h"
 +#include "ui/gfx/geometry/rect.h"
 +#include "ui/gfx/geometry/size.h"
@@ -3557,6 +3619,11 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +  }
 +}
 +
++std::optional<PopupPlace> ExtrasWin::TakePopupPlace(const std::string& extension_id) {
++  auto place = std::exchange(popup_place_, std::nullopt);
++  return place && place->first == extension_id ? std::optional(place->second) : std::nullopt;
++}
++
 +void ExtrasWin::Watch(content::WebContents* contents, uint64_t tab) {
 +  MediaWatcher::Watch(contents, tab);
 +  if (auto it = awake_.find(tab); it != awake_.end()) {
@@ -3666,7 +3733,22 @@ Index: src/chrome/browser/tsubasa/extras_win.cc
 +  } else if (what == "download") {
 +    services_->DownloadAction(static_cast<uint32_t>(IntOf(q, "id")), IntOf(q, "action"));
 +  } else if (what == "extension") {
-+    services_->ExtensionAction(browser_, StringOf(q, "id"), IntOf(q, "action"));
++    const std::string id = StringOf(q, "id");
++    popup_place_.reset();
++    if (const base::ListValue* at = q.FindList("at"); at && at->size() == 4 && IntOf(q, "action") == 0) {
++      // Its popup is up and this click just closed it.
++      const PopupClosed closed = std::exchange(LastPopupClosed(), PopupClosed());
++      if (closed.extension_id == id && base::TimeTicks::Now() - closed.at < base::Milliseconds(400)) {
++        return;
++      }
++      auto n = [&](size_t i) { return static_cast<int>((*at)[i].GetIfDouble().value_or(0)); };
++      PopupPlace place;
++      place.window = ui_.window.Run();
++      place.button = display::win::GetScreenWin()->ScreenToDIPRect(place.window, gfx::Rect(n(0), n(1), n(2), n(3)));
++      place.above = q.FindBool("above").value_or(true);
++      popup_place_ = {id, place};
++    }
++    services_->ExtensionAction(browser_, id, IntOf(q, "action"));
 +  } else if (what == "engines") {
 +    Engines();
 +  } else if (what == "engine") {
@@ -3956,7 +4038,7 @@ Index: src/chrome/browser/tsubasa/extras_win.h
 ===================================================================
 --- /dev/null
 +++ src/chrome/browser/tsubasa/extras_win.h
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,123 @@
 +// Copyright 2026 The Tsubasa Authors
 +// Use of this source code is governed by a GPL-3.0 license.
 +//
@@ -3972,13 +4054,16 @@ Index: src/chrome/browser/tsubasa/extras_win.h
 +
 +#include <map>
 +#include <memory>
++#include <optional>
 +#include <string>
++#include <utility>
 +
 +#include "base/functional/callback.h"
 +#include "base/functional/callback_helpers.h"
 +#include "base/memory/raw_ptr.h"
 +#include "base/memory/weak_ptr.h"
 +#include "base/values.h"
++#include "chrome/browser/tsubasa/extension_hook_win.h"
 +#include "chrome/browser/tsubasa/importer.h"
 +
 +class BrowserWindowInterface;
@@ -4015,12 +4100,18 @@ Index: src/chrome/browser/tsubasa/extras_win.h
 +    base::RepeatingCallback<bool(const std::string& what, uint64_t tab, const base::DictValue& q)> ask;
 +    // An extension's side panel, open beside another page: over to the one in front. False: none is.
 +    base::RepeatingCallback<bool(const std::string& extension_id)> move_side;
++    // Tsubasa's window.
++    base::RepeatingCallback<HWND()> window;
 +  };
 +
 +  ExtrasWin(Profile* profile, BrowserWindowInterface* browser, Ui ui);
 +  ~ExtrasWin();
 +
 +  void Ask(const std::string& what, uint64_t tab, const std::string& json);
++
++  // Where the popup of an extension run from Tsubasa's bar opens (asked once; none: it was run some
++  // other way, its shortcut say, and opens along the top of the page).
++  std::optional<PopupPlace> TakePopupPlace(const std::string& extension_id);
 +
 +  // A tab's page: new (or swapped for another), changed (its title, sound), gone.
 +  void Watch(content::WebContents* contents, uint64_t tab);
@@ -4056,6 +4147,7 @@ Index: src/chrome/browser/tsubasa/extras_win.h
 +  raw_ptr<Profile> profile_;
 +  raw_ptr<BrowserWindowInterface> browser_;
 +  Ui ui_;
++  std::optional<std::pair<std::string, PopupPlace>> popup_place_;
 +  std::unique_ptr<Services> services_;
 +  std::map<uint64_t, std::unique_ptr<Protocol>> protocols_;
 +  std::map<uint64_t, std::unique_ptr<Developer>> developers_;
@@ -6306,3 +6398,1181 @@ Index: src/ui/shell_dialogs/base_shell_dialog_win.cc
    return (owner && GetOwners().find(owner) != GetOwners().end());
  }
  
+Index: src/chrome/browser/ui/extensions/extension_install_ui_desktop.cc
+===================================================================
+--- src.orig/chrome/browser/ui/extensions/extension_install_ui_desktop.cc
++++ src/chrome/browser/ui/extensions/extension_install_ui_desktop.cc
+@@ -52,6 +52,10 @@
+ #include "extensions/common/extension.h"
+ #include "ui/base/l10n/l10n_util.h"
+ 
++#if BUILDFLAG(IS_WIN)
++#include "chrome/browser/tsubasa/extension_hook_win.h"
++#endif
++
+ #if BUILDFLAG(IS_CHROMEOS)
+ #include "ash/constants/notifier_catalogs.h"
+ #include "ash/public/cpp/system/toast_data.h"
+@@ -131,6 +135,14 @@
+   // Extensions aren't enabled by default in incognito so we confirm
+   // the install in a normal window.
+   Profile* current_profile = profile()->GetOriginalProfile();
++#if BUILDFLAG(IS_WIN)
++  // Tsubasa says it itself.
++  if (!extension->is_app() && tsubasa::g_extension_added_hook &&
++      tsubasa::g_extension_added_hook(current_profile, extension->id(),
++                                      extension->name())) {
++    return;
++  }
++#endif
+   BrowserWindowInterface* browser_window =
+       FindOrCreateVisibleBrowser(current_profile);
+   CHECK(browser_window);
+Index: src/chrome/browser/ui/views/extensions/extension_popup.cc
+===================================================================
+--- src.orig/chrome/browser/ui/views/extensions/extension_popup.cc
++++ src/chrome/browser/ui/views/extensions/extension_popup.cc
+@@ -39,6 +39,13 @@
+ #include "ui/ozone/public/ozone_platform.h"
+ #endif
+ 
++#if BUILDFLAG(IS_WIN)
++#include <windows.h>
++
++#include "ui/display/screen.h"
++#include "ui/views/win/hwnd_util.h"
++#endif
++
+ #if BUILDFLAG(IS_MAC)
+ #include "base/message_loop/message_pump_apple.h"
+ #endif
+@@ -66,6 +73,14 @@
+   auto* popup = new ExtensionPopup(browser, std::move(host), anchor, arrow,
+                                    show_action, std::move(callback));
+   views::BubbleDialogDelegateView::CreateBubble(popup);
++#if BUILDFLAG(IS_WIN)
++  // Tsubasa: over its window, not the one nobody sees.
++  if (popup->tsubasa_place_) {
++    ::SetWindowLongPtr(views::HWNDForWidget(popup->GetWidget()),
++                       GWLP_HWNDPARENT,
++                       reinterpret_cast<LONG_PTR>(popup->tsubasa_place_->window));
++  }
++#endif
+ 
+   // Check that the preferred adjustment is set to mirror to match
+   // the assumption in the logic to calculate max bounds.
+@@ -175,6 +190,34 @@
+   }
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++gfx::Rect ExtensionPopup::GetAnchorRect() const {
++  return tsubasa_place_ ? tsubasa_place_->button
++                        : BubbleDialogDelegateView::GetAnchorRect();
++}
++
++void ExtensionPopup::OnWidgetActivationChanged(views::Widget* widget,
++                                               bool active) {
++  BubbleDialogDelegateView::OnWidgetActivationChanged(widget, active);
++  if (!tsubasa_place_ || active || widget != GetWidget() ||
++      !widget->IsVisible()) {
++    return;
++  }
++  // (Windows says what's in front once it has changed.)
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&ExtensionPopup::CloseIfTsubasaInFront,
++                                deferred_close_weak_ptr_factory_.GetWeakPtr()));
++}
++
++void ExtensionPopup::CloseIfTsubasaInFront() {
++  if (!host_ || ::GetForegroundWindow() != tsubasa_place_->window) {
++    return;
++  }
++  tsubasa::LastPopupClosed() = {host_->extension_id(), base::TimeTicks::Now()};
++  CloseUnlessBlockedByInspectionOrJSDialog();
++}
++#endif
++
+ gfx::Size ExtensionPopup::GetMinBounds() {
+   return kMinSize;
+ }
+@@ -189,6 +232,21 @@
+            ->GetPlatformProperties()
+            .supports_global_screen_coordinates) {
+     return kMaxSize;
++  }
++#endif
++
++#if BUILDFLAG(IS_WIN)
++  if (tsubasa_place_) {
++    const gfx::Rect& at = tsubasa_place_->button;
++    const gfx::Rect screen = display::Screen::Get()
++                                 ->GetDisplayNearestPoint(at.CenterPoint())
++                                 .work_area();
++    gfx::Size size(screen.width(), tsubasa_place_->above
++                                       ? at.y() - screen.y()
++                                       : screen.bottom() - at.bottom());
++    size.SetToMin(kMaxSize);
++    size.SetToMax(kMinSize);
++    return size;
+   }
+ #endif
+ 
+@@ -271,6 +329,18 @@
+   g_last_popup_for_testing = this;
+   SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
+   set_use_round_corners(false);
++#if BUILDFLAG(IS_WIN)
++  if (tsubasa::g_popup_place_hook) {
++    tsubasa_place_ =
++        tsubasa::g_popup_place_hook(browser, host_->extension_id());
++  }
++  if (tsubasa_place_) {
++    SetArrow(tsubasa_place_->above ? views::BubbleBorder::BOTTOM_CENTER
++                                   : views::BubbleBorder::TOP_CENTER);
++    set_use_round_corners(true);
++    set_corner_radius(14);
++  }
++#endif
+ 
+   set_margins(gfx::Insets());
+   SetLayoutManager(std::make_unique<views::FillLayout>());
+Index: src/chrome/browser/ui/views/extensions/extension_popup.h
+===================================================================
+--- src.orig/chrome/browser/ui/views/extensions/extension_popup.h
++++ src/chrome/browser/ui/views/extensions/extension_popup.h
+@@ -8,6 +8,7 @@
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/scoped_observation.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/extensions/extension_popup_types.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+@@ -21,6 +22,12 @@
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "ui/views/widget/widget_observer.h"
++
++#if BUILDFLAG(IS_WIN)
++#include <optional>
++
++#include "chrome/browser/tsubasa/extension_hook_win.h"
++#endif
+ 
+ class BrowserWindowInterface;
+ class ExtensionViewViews;
+@@ -78,6 +85,12 @@
+       const views::SizeBounds& available_size) const override;
+   void AddedToWidget() override;
+   views::View* GetInitiallyFocusedView() override;
++#if BUILDFLAG(IS_WIN)
++  // Tsubasa: at its button in the bar.
++  gfx::Rect GetAnchorRect() const override;
++  // Tsubasa: a click on its window closes the popup.
++  void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
++#endif
+ 
+   // views::WidgetObserver:
+   void OnWidgetDestroying(views::Widget* widget) override;
+@@ -134,10 +147,20 @@
+   // window.
+   void CloseIfSecurityDialogPresent();
+ 
++#if BUILDFLAG(IS_WIN)
++  // Tsubasa: closes the popup if Tsubasa's window is in front.
++  void CloseIfTsubasaInFront();
++#endif
++
+   // Handles a signal from the extension host to close.
+   void HandleCloseExtensionHost(extensions::ExtensionHost* host);
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
++
++#if BUILDFLAG(IS_WIN)
++  // Tsubasa: where in its window the popup opens.
++  std::optional<tsubasa::PopupPlace> tsubasa_place_;
++#endif
+ 
+   // The contained host for the view.
+   std::unique_ptr<extensions::ExtensionViewHost> host_;
+Index: src/ui/base/ime/win/input_method_win_tsf.cc
+===================================================================
+--- src.orig/ui/base/ime/win/input_method_win_tsf.cc
++++ src/ui/base/ime/win/input_method_win_tsf.cc
+@@ -71,6 +71,13 @@
+       ui::TSFBridge::GetInstance()->GetThreadManager().Get());
+   ui::TSFBridge::GetInstance()->SetImeKeyEventDispatcher(
+       InputMethodBase::ime_key_event_dispatcher());
++  // Tsubasa: a click focuses a page before its window has the keyboard, when
++  // OnDidChangeFocusedClient() leaves the text service on the page before.
++  if (TextInputClient* client = GetTextInputClient();
++      client && IsWindowFocused(client) &&
++      ui::TSFBridge::GetInstance()->GetFocusedTextInputClient() != client) {
++    OnDidChangeFocusedClient(client, client);
++  }
+ }
+ 
+ void InputMethodWinTSF::OnBlur() {
+Index: src/ui/color/fluent_ui_color_mixer.cc
+===================================================================
+--- src.orig/ui/color/fluent_ui_color_mixer.cc
++++ src/ui/color/fluent_ui_color_mixer.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "ui/color/fluent_ui_color_mixer.h"
+ 
++#include "build/build_config.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_mixer.h"
+ #include "ui/color/color_provider.h"
+@@ -34,6 +35,16 @@
+                   : SkColorSetRGB(0xFC, 0xFC, 0xFC)};
+   }
+   CompleteFluentScrollbarColorsDefinition(mixer);
++#if BUILDFLAG(IS_WIN)
++  if (key.contrast_mode == ColorProviderKey::ContrastMode::kNormal) {
++    // Tsubasa: an overlay thumb lets the page through until it's under the
++    // pointer.
++    mixer[kColorWebNativeControlScrollbarThumbOverlayMinimalMode] = {
++        key.color_mode == ColorProviderKey::ColorMode::kDark
++            ? SkColorSetARGB(0x80, 0xFF, 0xFF, 0xFF)
++            : SkColorSetARGB(0x73, 0x00, 0x00, 0x00)};
++  }
++#endif
+ }
+ 
+ }  // namespace ui
+Index: src/ui/native_theme/features/native_theme_features.cc
+===================================================================
+--- src.orig/ui/native_theme/features/native_theme_features.cc
++++ src/ui/native_theme/features/native_theme_features.cc
+@@ -16,8 +16,11 @@
+     {ScrollbarMode::kClassic, "classic"},
+ };
+ 
++// Tsubasa: Windows too. Thin scrollbars over the page, shown while it scrolls
++// (unless Windows' "Always show scrollbars" is on).
+ #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS) || \
+-    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_IOS) || BUILDFLAG(IS_MAC)
++    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_IOS) || BUILDFLAG(IS_MAC) || \
++    BUILDFLAG(IS_WIN)
+ constexpr base::FeatureState kOverlayScrollbarFeatureState =
+     base::FEATURE_ENABLED_BY_DEFAULT;
+ #else
+Index: src/ui/native_theme/native_theme_fluent.cc
+===================================================================
+--- src.orig/ui/native_theme/native_theme_fluent.cc
++++ src/ui/native_theme/native_theme_fluent.cc
+@@ -10,6 +10,7 @@
+ 
+ #include "base/containers/fixed_flat_map.h"
+ #include "base/numerics/safe_conversions.h"
++#include "build/build_config.h"
+ #include "cc/paint/paint_canvas.h"
+ #include "cc/paint/paint_flags.h"
+ #include "skia/ext/font_utils.h"
+@@ -47,6 +48,13 @@
+ // the scrollbar thumb and overlay buttons.
+ constexpr int kScrollbarPartsRadius = 999;
+ 
++#if BUILDFLAG(IS_WIN)
++// Tsubasa: an overlay scrollbar is only its thumb. Where its arrows would be is
++// the room that keeps it out of the page's round corners.
++constexpr int kOverlayScrollbarEndLength = 4;
++constexpr int kOverlayScrollbarThumbMinLength = 32;
++#endif
++
+ // The outline width used to paint track and buttons in High Contrast mode.
+ constexpr float kScrollbarTrackOutlineWidth = 1.0f;
+ 
+@@ -82,10 +90,20 @@
+ NativeThemeFluent::~NativeThemeFluent() = default;
+ 
+ gfx::Size NativeThemeFluent::GetVerticalScrollbarButtonSize() const {
++#if BUILDFLAG(IS_WIN)
++  if (use_overlay_scrollbar()) {
++    return gfx::Size(kScrollbarThickness, kOverlayScrollbarEndLength);
++  }
++#endif
+   return gfx::Size(kScrollbarThickness, kScrollbarButtonSideLength);
+ }
+ 
+ gfx::Size NativeThemeFluent::GetVerticalScrollbarThumbSize() const {
++#if BUILDFLAG(IS_WIN)
++  if (use_overlay_scrollbar()) {
++    return gfx::Size(9, kOverlayScrollbarThumbMinLength);
++  }
++#endif
+   return gfx::Size(9, 17);
+ }
+ 
+@@ -170,6 +188,11 @@
+     bool dark_mode,
+     PreferredContrast contrast,
+     const ScrollbarArrowExtraParams& extra_params) const {
++#if BUILDFLAG(IS_WIN)
++  if (use_overlay_scrollbar()) {
++    return;
++  }
++#endif
+   const auto paint_button = [this, canvas, part](const gfx::RectF& paint_rect,
+                                                  cc::PaintFlags paint_flags) {
+     if (!use_overlay_scrollbar()) {
+@@ -292,6 +315,11 @@
+     const gfx::Rect& rect,
+     bool forced_colors,
+     PreferredContrast contrast) const {
++#if BUILDFLAG(IS_WIN)
++  if (use_overlay_scrollbar()) {
++    return;
++  }
++#endif
+   gfx::Rect track_fill_rect = rect;
+   // See comments in `PaintArrowButton()` re: the condition here.
+   if (forced_colors || contrast == PreferredContrast::kMore) {
+@@ -332,6 +360,11 @@
+     State state,
+     const gfx::Rect& rect,
+     const ScrollbarTrackExtraParams& extra_params) const {
++#if BUILDFLAG(IS_WIN)
++  if (use_overlay_scrollbar()) {
++    return;
++  }
++#endif
+   cc::PaintFlags flags;
+   flags.setColor(extra_params.track_color.value_or(
+       color_provider->GetColor(kColorWebNativeControlScrollbarCorner)));
+Index: src/ui/native_theme/overlay_scrollbar_constants.cc
+===================================================================
+--- src.orig/ui/native_theme/overlay_scrollbar_constants.cc
++++ src/ui/native_theme/overlay_scrollbar_constants.cc
+@@ -5,6 +5,7 @@
+ #include "ui/native_theme/overlay_scrollbar_constants.h"
+ 
+ #include "base/time/time.h"
++#include "build/build_config.h"
+ #include "ui/native_theme/features/native_theme_features.h"
+ 
+ namespace ui {
+@@ -15,8 +16,13 @@
+ }
+ 
+ base::TimeDelta GetOverlayScrollbarFadeDuration() {
++#if BUILDFLAG(IS_WIN)
++  // Tsubasa: fades, rather than blinks out.
++  return base::Milliseconds(250);
++#else
+   return IsFluentOverlayScrollbarEnabled() ? base::Milliseconds(100)
+                                            : base::Milliseconds(200);
++#endif
+ }
+ 
+ }  // namespace ui
+Index: src/ui/native_theme/overlay_scrollbar_constants.h
+===================================================================
+--- src.orig/ui/native_theme/overlay_scrollbar_constants.h
++++ src/ui/native_theme/overlay_scrollbar_constants.h
+@@ -7,12 +7,18 @@
+ 
+ #include "base/component_export.h"
+ #include "base/time/time.h"
++#include "build/build_config.h"
+ 
+ namespace ui {
+ 
+ inline constexpr int kOverlayScrollbarStrokeWidth = 1;
+ inline constexpr int kOverlayScrollbarThumbWidthPressed = 10;
++#if BUILDFLAG(IS_WIN)
++// Tsubasa: 6 of the thumb's 9 until the pointer is on it.
++inline constexpr float kOverlayScrollbarIdleThicknessScale = 0.66f;
++#else
+ inline constexpr float kOverlayScrollbarIdleThicknessScale = 0.4f;
++#endif
+ 
+ COMPONENT_EXPORT(NATIVE_THEME) base::TimeDelta GetOverlayScrollbarFadeDelay();
+ COMPONENT_EXPORT(NATIVE_THEME)
+Index: src/ui/views/widget/desktop_aura/desktop_window_tree_host_win.cc
+===================================================================
+--- src.orig/ui/views/widget/desktop_aura/desktop_window_tree_host_win.cc
++++ src/ui/views/widget/desktop_aura/desktop_window_tree_host_win.cc
+@@ -1429,10 +1429,43 @@
+ 
+ void DesktopWindowTreeHostWin::HandleNativeFocus(HWND last_focused_window) {
+   // TODO(beng): inform the native_widget_delegate_.
++
++  // Tsubasa: a page's window is inside Tsubasa's, and Windows activates only
++  // the outermost one: HandleActivationChanged() never runs for it. Its page
++  // has the keyboard while its window has. (Without this the last page kept it
++  // too, and Windows' text service stayed on that one.)
++  aura::client::FocusClient* const focus_client = EmbeddedFocusClient();
++  if (!focus_client) {
++    return;
++  }
++  aura::Window* const last = embedded_focus_.get();
++  embedded_focus_.reset();
++  if (!focus_client->GetFocusedWindow() && last && window()->Contains(last)) {
++    focus_client->FocusWindow(last);
++  }
++  GetInputMethod()->OnFocus();
+ }
+ 
+ void DesktopWindowTreeHostWin::HandleNativeBlur(HWND focused_window) {
+   // TODO(beng): inform the native_widget_delegate_.
++
++  // Tsubasa: see HandleNativeFocus().
++  aura::client::FocusClient* const focus_client = EmbeddedFocusClient();
++  if (!focus_client) {
++    return;
++  }
++  if (aura::Window* const focused = focus_client->GetFocusedWindow()) {
++    embedded_focus_ = focused->GetWeakPtrAsWindow();
++    focus_client->FocusWindow(nullptr);
++  }
++  GetInputMethod()->OnBlur();
++}
++
++aura::client::FocusClient* DesktopWindowTreeHostWin::EmbeddedFocusClient() {
++  if (!dispatcher() || !(::GetWindowLong(GetHWND(), GWL_STYLE) & WS_CHILD)) {
++    return nullptr;
++  }
++  return aura::client::GetFocusClient(window());
+ }
+ 
+ bool DesktopWindowTreeHostWin::HandleMouseEvent(ui::MouseEvent* event) {
+Index: src/ui/views/widget/desktop_aura/desktop_window_tree_host_win.h
+===================================================================
+--- src.orig/ui/views/widget/desktop_aura/desktop_window_tree_host_win.h
++++ src/ui/views/widget/desktop_aura/desktop_window_tree_host_win.h
+@@ -338,6 +338,11 @@
+   //             instead of providing this route back to Widget.
+   base::WeakPtr<internal::NativeWidgetDelegate> native_widget_delegate_;
+ 
++  // Tsubasa: for a page's window, inside Tsubasa's (null for any other): what
++  // moves its focus, and what had it when the keyboard went elsewhere.
++  aura::client::FocusClient* EmbeddedFocusClient();
++  base::WeakPtr<aura::Window> embedded_focus_;
++
+   raw_ptr<DesktopNativeWidgetAura> desktop_native_widget_aura_;
+ 
+   // Owned by DesktopNativeWidgetAura.
+Index: src/chrome/browser/tsubasa/extension_hook_win.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/extension_hook_win.h
+@@ -0,0 +1,53 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++//
++// Extensions' own surfaces on Windows, where Chrome would hang them from the toolbar of a window
++// nobody sees: an extension's popup opens at its button in Tsubasa's bar, and Tsubasa says itself
++// that one was added (Chrome's box for it had no button and kept the whole window from clicks).
++
++#ifndef CHROME_BROWSER_TSUBASA_EXTENSION_HOOK_WIN_H_
++#define CHROME_BROWSER_TSUBASA_EXTENSION_HOOK_WIN_H_
++
++#include <optional>
++#include <string>
++
++#include "base/time/time.h"
++#include "base/win/windows_types.h"
++#include "ui/gfx/geometry/rect.h"
++
++class BrowserWindowInterface;
++class Profile;
++
++namespace tsubasa {
++
++struct PopupPlace {
++  // What the popup hangs from, on the screen, and whether it goes above that (the bar's at the
++  // bottom) or below.
++  gfx::Rect button;
++  bool above = false;
++  // Tsubasa's window: the popup stays over it, and closes when it's clicked.
++  HWND window = nullptr;
++};
++
++// Where a popup that's about to open goes; none: at Chrome's own button.
++using PopupPlaceHook = std::optional<PopupPlace> (*)(BrowserWindowInterface* browser, const std::string& extension_id);
++inline PopupPlaceHook g_popup_place_hook = nullptr;
++
++// The popup that a click on Tsubasa's window closed last: a click on its button closes it, and
++// doesn't open it again.
++struct PopupClosed {
++  std::string extension_id;
++  base::TimeTicks at;
++};
++inline PopupClosed& LastPopupClosed() {
++  static PopupClosed* last = new PopupClosed;
++  return *last;
++}
++
++// An extension was added. True: Tsubasa said so.
++using ExtensionAddedHook = bool (*)(Profile* profile, const std::string& extension_id, const std::string& name);
++inline ExtensionAddedHook g_extension_added_hook = nullptr;
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_EXTENSION_HOOK_WIN_H_
+Index: src/chrome/installer/mini_installer/mini_installer_exe_main.cc
+===================================================================
+--- src.orig/chrome/installer/mini_installer/mini_installer_exe_main.cc
++++ src/chrome/installer/mini_installer/mini_installer_exe_main.cc
+@@ -7,14 +7,49 @@
+ #include "base/clang_profiling_buildflags.h"
+ #include "base/compiler_specific.h"
+ #include "build/build_config.h"
++#include "chrome/installer/mini_installer/exit_code.h"
+ #include "chrome/installer/mini_installer/mini_installer.h"
++#include "chrome/installer/mini_installer/mini_string.h"
+ 
+ // http://blogs.msdn.com/oldnewthing/archive/2004/10/25/247180.aspx
+ extern "C" IMAGE_DOS_HEADER __ImageBase;
+ 
++namespace {
++
++// Tsubasa: setup.exe has a window that says what went wrong (setup_window_win.cc), but only once
++// it's running. What stops it before that, or ends it halfway, is said here.
++void SayWhatWentWrong(DWORD code) {
++  using namespace mini_installer;
++  const bool unpacking =
++      code >= GENERIC_INITIALIZATION_FAILURE &&
++      code <= RUN_SETUP_FAILED_COULD_NOT_CREATE_PROCESS && code != INVALID_OPTION;
++  if (!unpacking && code < 0x80000000) {
++    return;
++  }
++  for (const wchar_t* c = ::GetCommandLineW(); *c; UNSAFE_TODO(++c)) {
++    if (StrStartsWith(c, L"--do-not-launch-chrome")) {
++      return;
++    }
++  }
++  const wchar_t* why =
++      code == UNABLE_TO_GET_WORK_DIRECTORY || code == UNABLE_TO_SET_DIRECTORY_ACL
++          ? L"The installer can't write to the folder it's in. Copy it to another one, "
++            L"Downloads for example, and run it from there."
++      : unpacking ? L"The installer couldn't unpack itself. Check that the disk it's on has "
++                    L"room, or get it again."
++                  : L"The installer stopped halfway. Close Tsubasa if it's open, then run the "
++                    L"installer again.";
++  wchar_t text[512];
++  ::wsprintfW(text, L"Tsubasa wasn't installed.\n\n%s\n\nError %lu.", why, code);
++  ::MessageBoxW(nullptr, text, L"Tsubasa Setup", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
++}
++
++}  // namespace
++
+ extern "C" int __stdcall MainEntryPoint() {
+   mini_installer::ProcessExitResult result =
+       mini_installer::WMain(reinterpret_cast<HMODULE>(&__ImageBase));
++  SayWhatWentWrong(result.exit_code);
+   ::ExitProcess(result.exit_code);
+ }
+ 
+Index: src/chrome/installer/setup/BUILD.gn
+===================================================================
+--- src.orig/chrome/installer/setup/BUILD.gn
++++ src/chrome/installer/setup/BUILD.gn
+@@ -11,6 +11,8 @@
+ if (is_win) {
+   executable("setup") {
+     sources = [
++      "//chrome/browser/tsubasa/setup_window_win.cc",
++      "//chrome/browser/tsubasa/setup_window_win.h",
+       "setup.rc",
+       "setup_main.cc",
+       "setup_main.h",
+@@ -47,7 +49,10 @@
+       "//url",
+     ]
+ 
+-    libs = [ "netapi32.lib" ]
++    libs = [
++      "comctl32.lib",
++      "netapi32.lib",
++    ]
+   }
+ 
+   static_library("lib") {
+Index: src/chrome/installer/setup/setup_main.cc
+===================================================================
+--- src.orig/chrome/installer/setup/setup_main.cc
++++ src/chrome/installer/setup/setup_main.cc
+@@ -66,6 +66,7 @@
+ #include "chrome/browser/enterprise/connectors/device_trust/key_management/installer/key_rotation_manager.h"
+ #include "chrome/browser/enterprise/connectors/device_trust/key_management/installer/key_rotation_types.h"
+ #include "chrome/browser/enterprise/connectors/device_trust/key_management/installer/management_service/rotate_util.h"
++#include "chrome/browser/tsubasa/setup_window_win.h"
+ #include "chrome/common/chrome_constants.h"
+ #include "chrome/common/chrome_paths.h"
+ #include "chrome/common/chrome_switches.h"
+@@ -1557,6 +1558,17 @@
+   prefs.GetBool(installer::initial_preferences::kSystemLevel, &system_install);
+   VLOG(1) << "system install is " << system_install;
+ 
++  // Tsubasa: somebody ran TsubasaSetup.exe, so tell them how it goes.
++  bool quiet = system_install;
++  if (!quiet) {
++    prefs.GetBool(installer::initial_preferences::kDoNotLaunchChrome, &quiet);
++  }
++  tsubasa::PrepareSetupWindow(
++      !quiet && InstallUtil::IsRunningAsInteractiveUser() &&
++          cmd_line.HasSwitch(installer::switches::kMiniInstallerPath) &&
++          !cmd_line.HasSwitch(installer::switches::kUninstall),
++      installer::GetLogFilePath(prefs));
++
+   InstallationState original_state;
+   original_state.Initialize();
+ 
+@@ -1723,9 +1735,20 @@
+         UninstallProducts(original_state, installer_state, setup_exe, cmd_line);
+   } else {
+     // If --uninstall option is not specified, we assume it is install case.
++    // Tsubasa: the version that's there can't be replaced while it's open.
++    if (!tsubasa::StartSetupWindow(
++            installer_state.target_path(),
++            original_state.GetProductState(system_install) != nullptr)) {
++      return installer::CHROME_RUNNING;
++    }
+     install_status = InstallProducts(original_state, setup_exe, cmd_line, prefs,
+                                      &installer_state);
+     DoLegacyCleanups(installer_state, install_status);
++    if (InstallUtil::GetInstallReturnCode(install_status) == 0) {
++      tsubasa::FinishSetupWindow(
++          installer_state.target_path(),
++          /*started=*/install_status == installer::FIRST_INSTALL_SUCCESS);
++    }
+   }
+ 
+   UMA_HISTOGRAM_ENUMERATION("Setup.Install.Result", install_status,
+@@ -1765,6 +1788,7 @@
+                     wchar_t* command_line,
+                     int show_command) {
+   const auto process_exit_code = SetupMain();
++  tsubasa::EndSetupWindow(process_exit_code);
+ 
+   // https://crbug.com/40092754: Graceful shutdown sometimes fails for reasons
+   // out of the installer's control. Crashes from such failures are
+Index: src/chrome/installer/util/duplicate_tree_detector.cc
+===================================================================
+--- src.orig/chrome/installer/util/duplicate_tree_detector.cc
++++ src/chrome/installer/util/duplicate_tree_detector.cc
+@@ -37,24 +37,18 @@
+   }
+ 
+   if (!src_info.is_directory) {
+-    // Two files are "identical" if the file sizes are equivalent.
++    // Tsubasa: two files are identical if what's in them is. Chromium compares sizes only, as every
++    // build of Chrome has a version of its own; Tsubasa is built many times over on one, and an
++    // update whose files happened to be as long as the old ones was skipped.
+     if (src_info.size != dest_info.size) {
+       VLOG(1) << "Files differ in size: " << src_path << "(" << src_info.size
+               << ") vs " << dest_path << "(" << dest_info.size << ")";
+       return false;
+     }
+-#if !defined(OFFICIAL_BUILD)
+-    // For developer builds, also check last modification time (to make sure
+-    // version dir DLLs are replaced on over-install even if the tested change
+-    // doesn't happen to change a given DLL's size).
+-    if (src_info.last_modified != dest_info.last_modified) {
+-      VLOG(1) << "Files differ in modification time: " << src_path << "("
+-              << src_info.last_modified << ")  vs " << dest_path << "("
+-              << dest_info.last_modified << ")";
++    if (!base::ContentsEqual(src_path, dest_path)) {
++      VLOG(1) << "Files differ: " << src_path << " vs " << dest_path;
+       return false;
+     }
+-#endif
+-    // The files are identical.
+     return true;
+   }
+ 
+Index: src/chrome/browser/tsubasa/setup_window_win.cc
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/setup_window_win.cc
+@@ -0,0 +1,448 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#include "chrome/browser/tsubasa/setup_window_win.h"
++
++#include <windows.h>
++
++#include <commctrl.h>
++#include <objbase.h>
++#include <psapi.h>
++
++#include <algorithm>
++#include <atomic>
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/process/launch.h"
++#include "base/strings/string_number_conversions_win.h"
++#include "base/strings/string_util.h"
++#include "base/synchronization/waitable_event.h"
++#include "base/threading/platform_thread.h"
++#include "base/time/time.h"
++#include "base/win/scoped_handle.h"
++#include "chrome/installer/setup/setup_resource.h"
++#include "chrome/installer/util/util_constants.h"
++
++namespace tsubasa {
++namespace {
++
++enum class Page {
++  kWaiting,  // For Tsubasa to be closed. Cancel.
++  kWorking,  // A moving bar; nothing to press.
++  kDone,     // Close.
++  kFailed,   // Close.
++};
++
++// One face of the window. The dialog keeps pointers into it.
++struct Face {
++  Page page;
++  std::wstring title;
++  std::wstring words;
++  std::wstring more;
++  TASKDIALOGCONFIG config = {};
++};
++
++class Window : public base::PlatformThread::Delegate {
++ public:
++  Window() = default;
++  Window(const Window&) = delete;
++  Window& operator=(const Window&) = delete;
++
++  bool open() const { return hwnd_.load() != nullptr; }
++  bool cancelled() const { return cancelled_; }
++
++  // Shows a page: in the window that's there, or in a new one.
++  void Show(Page page, std::wstring title, std::wstring words, std::wstring more = {}) {
++    auto face = std::make_unique<Face>();
++    face->page = page;
++    face->title = std::move(title);
++    face->words = std::move(words);
++    face->more = std::move(more);
++    Fill(*face);
++    faces_.push_back(std::move(face));
++    if (HWND hwnd = hwnd_) {
++      page_ = page;
++      ::SendMessageW(hwnd, TDM_NAVIGATE_PAGE, 0,
++                     reinterpret_cast<LPARAM>(&faces_.back()->config));
++      return;
++    }
++    Join();
++    page_ = page;
++    ready_.Reset();
++    if (base::PlatformThread::Create(0, this, &thread_)) {
++      ready_.Wait();
++    }
++  }
++
++  void Say(const std::wstring& words) { Set(TDE_CONTENT, words); }
++  void Title(const std::wstring& title) { Set(TDE_MAIN_INSTRUCTION, title); }
++
++  void Close() {
++    if (HWND hwnd = hwnd_) {
++      closing_ = true;
++      ::SendMessageW(hwnd, TDM_ENABLE_BUTTON, IDCANCEL, TRUE);
++      ::SendMessageW(hwnd, TDM_CLICK_BUTTON, IDCANCEL, 0);
++    }
++    Join();
++  }
++
++  // Until the person closes it.
++  void Join() {
++    if (!thread_.is_null()) {
++      base::PlatformThread::Join(thread_);
++      thread_ = base::PlatformThreadHandle();
++    }
++  }
++
++  // base::PlatformThread::Delegate:
++  void ThreadMain() override {
++    // setup.exe's manifest says nothing of displays: without this it's drawn small and stretched.
++    ::SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
++    const HRESULT com = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
++    const HRESULT shown =
++        ::TaskDialogIndirect(&faces_.back()->config, nullptr, nullptr, nullptr);
++    LOG_IF(ERROR, FAILED(shown)) << "Tsubasa's window didn't open: " << shown;
++    hwnd_ = nullptr;
++    if (SUCCEEDED(com)) {
++      ::CoUninitialize();
++    }
++    ready_.Signal();
++  }
++
++ private:
++  void Set(TASKDIALOG_ELEMENTS what, const std::wstring& text) {
++    if (HWND hwnd = hwnd_) {
++      ::SendMessageW(hwnd, TDM_SET_ELEMENT_TEXT, what, reinterpret_cast<LPARAM>(text.c_str()));
++    }
++  }
++
++  void Fill(Face& face) {
++    HINSTANCE self = ::GetModuleHandleW(nullptr);
++    if (!icon_) {
++      ::LoadIconMetric(self, MAKEINTRESOURCEW(IDI_SETUP), LIM_LARGE, &icon_);
++    }
++    TASKDIALOGCONFIG& c = face.config;
++    c.cbSize = sizeof(c);
++    c.hInstance = self;
++    c.cxWidth = 240;  // The same on every page, so it only grows downwards.
++    c.pszWindowTitle = L"Tsubasa Setup";
++    c.pszMainInstruction = face.title.c_str();
++    c.pszContent = face.words.c_str();
++    c.pszExpandedInformation = face.more.empty() ? nullptr : face.more.c_str();
++    c.pszCollapsedControlText = L"Details";
++    c.pszExpandedControlText = L"Details";
++    c.pfCallback = &Window::Told;
++    c.lpCallbackData = reinterpret_cast<LONG_PTR>(this);
++    if (face.page == Page::kFailed) {
++      c.pszMainIcon = TD_ERROR_ICON;
++    } else if (icon_) {
++      c.dwFlags |= TDF_USE_HICON_MAIN;
++      c.hMainIcon = icon_;
++    }
++    if (face.page == Page::kWaiting || face.page == Page::kWorking) {
++      c.dwCommonButtons = TDCBF_CANCEL_BUTTON;
++    } else {
++      c.dwCommonButtons = TDCBF_CLOSE_BUTTON;
++      c.dwFlags |= TDF_ALLOW_DIALOG_CANCELLATION;
++    }
++    if (face.page == Page::kWorking) {
++      c.dwFlags |= TDF_SHOW_MARQUEE_PROGRESS_BAR;
++    }
++  }
++
++  static HRESULT CALLBACK Told(HWND hwnd, UINT what, WPARAM, LPARAM, LONG_PTR data) {
++    Window& w = *reinterpret_cast<Window*>(data);
++    switch (what) {
++      case TDN_CREATED: {
++        ::SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(w.icon_));
++        ::SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(w.icon_));
++        // On top of what's there even when Windows won't hand over the keyboard.
++        constexpr UINT kKeep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
++        ::SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, kKeep);
++        ::SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, kKeep);
++        w.Dress(hwnd);
++        w.hwnd_ = hwnd;
++        w.ready_.Signal();
++        break;
++      }
++      case TDN_NAVIGATED:
++        w.Dress(hwnd);
++        break;
++      case TDN_BUTTON_CLICKED:
++        if (w.closing_) {
++          return S_OK;
++        }
++        if (w.page_ == Page::kWorking) {
++          return S_FALSE;
++        }
++        if (w.page_ == Page::kWaiting) {
++          w.cancelled_ = true;
++        }
++        return S_OK;
++      case TDN_DESTROYED:
++        w.hwnd_ = nullptr;
++        break;
++    }
++    return S_OK;
++  }
++
++  void Dress(HWND hwnd) {
++    if (page_ == Page::kWorking) {
++      ::SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_MARQUEE, TRUE, 0);
++      ::SendMessageW(hwnd, TDM_ENABLE_BUTTON, IDCANCEL, FALSE);
++    }
++  }
++
++  HICON icon_ = nullptr;
++  std::vector<std::unique_ptr<Face>> faces_;
++  base::PlatformThreadHandle thread_;
++  base::WaitableEvent ready_{base::WaitableEvent::ResetPolicy::MANUAL,
++                             base::WaitableEvent::InitialState::NOT_SIGNALED};
++  std::atomic<HWND> hwnd_ = nullptr;
++  std::atomic<Page> page_ = Page::kWorking;
++  std::atomic<bool> cancelled_ = false;
++  std::atomic<bool> closing_ = false;
++};
++
++struct Setup {
++  bool wanted = false;
++  bool updating = false;
++  base::FilePath log;
++  base::FilePath app;
++  Window window;
++};
++
++Setup& It() {
++  static base::NoDestructor<Setup> it;
++  return *it;
++}
++
++// The programs running from a folder: Tsubasa, and its command line tool, which agents keep open.
++struct Running {
++  std::vector<DWORD> ids;
++  std::vector<std::wstring> others;  // Not the browser.
++  bool browser = false;
++  bool window = false;  // One of them has a window on screen.
++};
++
++BOOL CALLBACK SeesWindow(HWND hwnd, LPARAM data) {
++  Running& r = *reinterpret_cast<Running*>(data);
++  DWORD id = 0;
++  ::GetWindowThreadProcessId(hwnd, &id);
++  RECT box = {};
++  if (std::ranges::contains(r.ids, id) && ::IsWindowVisible(hwnd) &&
++      ::GetWindowRect(hwnd, &box) &&
++      (::IsIconic(hwnd) || (box.right - box.left > 200 && box.bottom - box.top > 100))) {
++    r.window = true;
++    return FALSE;
++  }
++  return TRUE;
++}
++
++// Where a folder really is, when AppData was moved elsewhere with a link: a program's path is the
++// real one.
++base::FilePath RealFolder(const base::FilePath& folder) {
++  base::win::ScopedHandle handle(::CreateFileW(
++      folder.value().c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
++      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
++  std::vector<wchar_t> room(32768);
++  const DWORD length =
++      handle.is_valid() ? ::GetFinalPathNameByHandleW(handle.get(), room.data(),
++                                                      static_cast<DWORD>(room.size()), 0)
++                        : 0;
++  std::wstring path(room.data(), length < room.size() ? length : 0);
++  if (path.starts_with(L"\\\\?\\")) {
++    path.erase(0, 4);
++  }
++  return path.empty() ? folder : base::FilePath(path);
++}
++
++Running RunningFrom(const base::FilePath& app) {
++  Running r;
++  if (app.empty()) {
++    return r;
++  }
++  const std::wstring folder = app.AsEndingWithSeparator().value();
++  const std::wstring real = RealFolder(app).AsEndingWithSeparator().value();
++  std::vector<DWORD> ids(4096);
++  DWORD bytes = 0;
++  if (!::EnumProcesses(ids.data(), static_cast<DWORD>(ids.size() * sizeof(DWORD)), &bytes)) {
++    return r;
++  }
++  ids.resize(bytes / sizeof(DWORD));
++  std::vector<wchar_t> room(32768);
++  for (DWORD id : ids) {
++    base::win::ScopedHandle process(
++        ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id));
++    DWORD ended = 0;
++    if (id == ::GetCurrentProcessId() || !process.is_valid() ||
++        !::GetExitCodeProcess(process.get(), &ended) || ended != STILL_ACTIVE) {
++      continue;
++    }
++    DWORD length = static_cast<DWORD>(room.size());
++    if (!::QueryFullProcessImageNameW(process.get(), 0, room.data(), &length)) {
++      continue;
++    }
++    const std::wstring path(room.data(), length);
++    if (!base::StartsWith(path, folder, base::CompareCase::INSENSITIVE_ASCII) &&
++        !base::StartsWith(path, real, base::CompareCase::INSENSITIVE_ASCII)) {
++      continue;
++    }
++    r.ids.push_back(id);
++    const std::wstring name = base::FilePath(path).BaseName().value();
++    if (base::EqualsCaseInsensitiveASCII(name, installer::kChromeExe)) {
++      r.browser = true;
++    } else if (!std::ranges::contains(r.others, name)) {
++      r.others.push_back(name);
++    }
++  }
++  if (!r.ids.empty()) {
++    ::EnumWindows(&SeesWindow, reinterpret_cast<LPARAM>(&r));
++  }
++  return r;
++}
++
++std::wstring WaitingFor(const Running& r, base::TimeDelta windowless) {
++  if (r.browser && (r.window || windowless < base::Seconds(8))) {
++    return L"This goes on by itself once Tsubasa is closed. Your pages are still there when it "
++           L"opens again.";
++  }
++  if (r.browser) {
++    return L"Its windows are closed, but it's still running in the background. If it has an icon "
++           L"by the clock, right-click that and choose Exit.";
++  }
++  return L"Tsubasa is closed, but a part of it is still in use (" +
++         base::JoinString(r.others, L", ") +
++         L"). Close the app that uses it, an AI agent for example, and this goes on by itself.";
++}
++
++void Fail(int code) {
++  Setup& it = It();
++  std::wstring title = it.updating ? L"Tsubasa wasn't updated" : L"Tsubasa wasn't installed";
++  std::wstring words;
++  switch (code) {
++    case installer::HIGHER_VERSION_EXISTS:
++      title = L"You already have a newer Tsubasa";
++      words = L"This installer has an older one, so nothing was changed.";
++      break;
++    case installer::SETUP_SINGLETON_ACQUISITION_FAILED:
++      title = L"Tsubasa's installer is already open";
++      words = L"Finish with the one that's open first.";
++      break;
++    case installer::TEMP_DIR_FAILED:
++    case installer::UNCOMPRESSION_FAILED:
++    case installer::UNPACKING_FAILED:
++      words = L"Its files couldn't be unpacked. Check that the disk Windows is on has about 2 GB "
++              L"free, then run the installer again.";
++      break;
++    case installer::INVALID_ARCHIVE:
++      words = L"The installer is damaged. Get it again, then run it again.";
++      break;
++    default: {
++      const Running r = RunningFrom(it.app);
++      words = r.browser ? L"Tsubasa was opened while its files were being replaced. Close it, then "
++                          L"run the installer again."
++              : r.ids.empty()
++                  ? L"Its files couldn't be put in place. Run the installer again; if that doesn't "
++                    L"help, restart the PC first."
++                  : L"Another app was using a part of it (" + base::JoinString(r.others, L", ") +
++                        L"). Close that app, then run the installer again.";
++      if (it.updating) {
++        words += L" The version you had is still there.";
++      }
++    }
++  }
++  std::wstring more = L"Error " + base::NumberToWString(code) + L".";
++  if (!it.log.empty()) {
++    more += L" What happened is in " + it.log.value();
++  }
++  it.window.Show(Page::kFailed, std::move(title), std::move(words), std::move(more));
++}
++
++}  // namespace
++
++void PrepareSetupWindow(bool wanted, const base::FilePath& log) {
++  It().wanted = wanted;
++  It().log = log;
++}
++
++bool StartSetupWindow(const base::FilePath& app, bool updating) {
++  Setup& it = It();
++  it.app = app;
++  it.updating = updating;
++  if (!it.wanted) {
++    return true;
++  }
++  Running r = RunningFrom(app);
++  if (!r.ids.empty()) {
++    const std::wstring close =
++        updating ? L"Close Tsubasa to update it" : L"Close Tsubasa to install it";
++    const std::wstring used = L"An app is still using Tsubasa";
++    std::wstring words = WaitingFor(r, base::TimeDelta());
++    it.window.Show(Page::kWaiting, r.browser ? close : used, words);
++    base::TimeTicks seen = base::TimeTicks::Now();
++    // (Without a window there's nobody to ask: as Chromium does, it's tried anyway.)
++    while (!r.ids.empty() && it.window.open()) {
++      base::PlatformThread::Sleep(base::Milliseconds(300));
++      r = RunningFrom(app);
++      if (r.window) {
++        seen = base::TimeTicks::Now();
++      }
++      if (std::wstring now = WaitingFor(r, base::TimeTicks::Now() - seen);
++          !r.ids.empty() && now != words) {
++        words = std::move(now);
++        it.window.Title(r.browser ? close : used);
++        it.window.Say(words);
++      }
++    }
++  }
++  if (!it.window.cancelled()) {
++    it.window.Show(Page::kWorking, updating ? L"Updating Tsubasa" : L"Installing Tsubasa",
++                   L"It opens when this is done.");
++  }
++  return !it.window.cancelled();
++}
++
++void FinishSetupWindow(const base::FilePath& app, bool started) {
++  Setup& it = It();
++  if (!it.wanted) {
++    return;
++  }
++  it.window.Title(L"Opening Tsubasa");
++  it.window.Say(L"Everything is in place.");
++  ::AllowSetForegroundWindow(ASFW_ANY);
++  if (!started) {
++    base::LaunchOptions options;
++    options.current_directory = app;
++    started =
++        base::LaunchProcess(base::CommandLine(app.Append(installer::kChromeExe)), options)
++            .IsValid();
++  }
++  const base::TimeTicks until = base::TimeTicks::Now() + base::Seconds(45);
++  while (started && base::TimeTicks::Now() < until) {
++    if (RunningFrom(app).window) {
++      it.window.Close();
++      return;
++    }
++    base::PlatformThread::Sleep(base::Milliseconds(200));
++  }
++  it.window.Show(Page::kDone, it.updating ? L"Tsubasa is updated" : L"Tsubasa is installed",
++                 L"It didn't open by itself. Open it from the Start menu.");
++  it.window.Join();
++}
++
++void EndSetupWindow(int code) {
++  Setup& it = It();
++  if (!it.wanted || code == 0 || it.window.cancelled()) {
++    return;
++  }
++  Fail(code);
++  it.window.Join();
++}
++
++}  // namespace tsubasa
+Index: src/chrome/browser/tsubasa/setup_window_win.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/setup_window_win.h
+@@ -0,0 +1,32 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#ifndef CHROME_BROWSER_TSUBASA_SETUP_WINDOW_WIN_H_
++#define CHROME_BROWSER_TSUBASA_SETUP_WINDOW_WIN_H_
++
++#include "base/files/file_path.h"
++
++// The installer's window. Chromium's setup.exe says nothing, whether it works or fails, and can't
++// replace the version it's at while that's open: this asks for Tsubasa to be closed and waits for
++// it, shows that it's working, opens Tsubasa when it's done, and says what went wrong.
++//
++// Only setup.exe uses it (setup_main.cc), from its main thread.
++namespace tsubasa {
++
++// First. `wanted`: somebody ran TsubasaSetup.exe; without it everything below does nothing.
++// (--do-not-launch-chrome keeps it quiet.) `log`: where the details of a failure are.
++void PrepareSetupWindow(bool wanted, const base::FilePath& log);
++
++// Before anything is changed: comes back when nothing under `app` is running. False: they'd
++// rather not close it.
++bool StartSetupWindow(const base::FilePath& app, bool updating);
++
++// It's in. Opens Tsubasa, unless `started` already, and goes away once that has a window.
++void FinishSetupWindow(const base::FilePath& app, bool started);
++
++// Last, with setup.exe's exit code: a failure stays on screen until it's closed.
++void EndSetupWindow(int code);
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_SETUP_WINDOW_WIN_H_

@@ -82,15 +82,40 @@ pub struct Gfx {
     formats: RefCell<HashMap<(Font, u32), IDWriteTextFormat>>,
     ellipsis: RefCell<HashMap<(Font, u32), IDWriteInlineObject>>,
     layouts: RefCell<HashMap<(String, Font, u32, u32), IDWriteTextLayout>>,
+    /// Shadows' corners by radius and blur: the mask, how many of its pixels a corner is, and their size.
+    shades: RefCell<HashMap<(u32, u32), (ID2D1Bitmap1, usize, f32)>>,
     brush: ID2D1SolidColorBrush,
     /// The words drawn and where, while something reads them (access.rs).
     pub said: RefCell<Option<Vec<(R, String)>>>,
+    hushed: std::cell::Cell<bool>,
     clips: RefCell<Vec<R>>,
     pub ui_family: Vec<u16>,
     pub icon_family: Vec<u16>,
 }
 
 fn w(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
+
+/// How dark a blurred rounded rectangle is round its top left corner, 0-1: `n` rows of `n`, `step`
+/// DIPs apart, from 3 `sigma` outside it to where it's even.
+fn corner_shade(rad: f32, sigma: f32) -> (Vec<f32>, usize, f32) {
+    let step = (sigma / 5.0).max(0.5);
+    let reach = 3.0 * sigma;
+    let n = ((2.0 * reach + rad) / step).ceil() as usize;
+    let k = (reach / step).ceil() as i32;
+    let mut weights: Vec<f32> = (-k..=k).map(|i| (-(i as f32 * step).powi(2) / (2.0 * sigma * sigma)).exp()).collect();
+    let sum: f32 = weights.iter().sum();
+    weights.iter_mut().for_each(|w| *w /= sum);
+    // How much of the shape covers a place (its edge a step wide).
+    let at = |i: i32| (i as f32 + 0.5) * step - reach;
+    let covers = |x: f32, y: f32| {
+        let out = if x < rad && y < rad { ((rad - x).powi(2) + (rad - y).powi(2)).sqrt() - rad } else { -x.min(y) };
+        (0.5 - out / step).clamp(0.0, 1.0)
+    };
+    // Across, for every row the ones wanted take from; then down.
+    let across: Vec<Vec<f32>> = (-k..n as i32 + k).map(|j| (0..n as i32).map(|i| weights.iter().zip(-k..).map(|(w, d)| w * covers(at(i + d), at(j))).sum()).collect()).collect();
+    let rows = (0..n).flat_map(|j| { let (across, weights) = (&across, &weights); (0..n).map(move |i| weights.iter().enumerate().map(|(d, w)| w * across[j + d][i]).sum::<f32>()) }).collect();
+    (rows, n, step)
+}
 
 impl Gfx {
     pub fn new() -> Result<Gfx> {
@@ -129,6 +154,7 @@ impl Gfx {
             let icon_family = w(if has("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" });
             Ok(Gfx {
                 said: RefCell::new(None),
+                hushed: std::cell::Cell::new(false),
                 clips: RefCell::new(vec![]),
                 d3d,
                 dxgi_factory,
@@ -139,6 +165,7 @@ impl Gfx {
                 formats: RefCell::default(),
                 ellipsis: RefCell::default(),
                 layouts: RefCell::default(),
+                shades: RefCell::default(),
                 brush,
                 ui_family,
                 icon_family,
@@ -261,14 +288,17 @@ impl Gfx {
     }
 
     /// A rounded rectangle filled top to bottom through `stops` (position 0-1, colour).
-    pub fn round_vgrad(&self, r: R, radius: f32, stops: &[(f32, C)]) {
+    pub fn round_vgrad(&self, r: R, radius: f32, stops: &[(f32, C)]) { self.round_grad(r, radius, (r.x, r.y), (r.x, r.bottom()), stops) }
+
+    /// The same, from one point to another.
+    pub fn round_grad(&self, r: R, radius: f32, from: (f32, f32), to: (f32, f32), stops: &[(f32, C)]) {
         if r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
         let Some(sc) = self.stops(stops) else { return };
         let rad = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
         unsafe {
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.x, Y: r.y }, endPoint: Vector2 { X: r.x, Y: r.bottom() } };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: from.0, Y: from.1 }, endPoint: Vector2 { X: to.0, Y: to.1 } };
             let Ok(b) = self.ctx.CreateLinearGradientBrush(&props, None, &sc) else { return };
             self.ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: rad, radiusY: rad }, &b);
         }
@@ -353,6 +383,25 @@ impl Gfx {
         }
     }
 
+    /// A paragraph from `y` down over at most so many lines (the last ends in "…"); how tall it came.
+    pub fn text_lines(&self, text: &str, x: f32, y: f32, w: f32, most: u32, font: Font, size: f32, c: C) -> f32 {
+        let Some(l) = self.wrapped(text, font, size, w).filter(|_| !text.is_empty()) else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = l.GetMetrics(&mut m);
+            let h = (m.height / m.lineCount.max(1) as f32 * m.lineCount.min(most) as f32).ceil();
+            if m.lineCount > most {
+                let _ = l.SetMaxHeight(h);
+                if let Some(sign) = self.ellipsis.borrow().get(&(font, (size * 10.0) as u32)) {
+                    let _ = l.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, sign);
+                }
+            }
+            self.say(text, R::new(x, y, w, h));
+            self.ctx.DrawTextLayout(Vector2 { X: x, Y: y }, &l, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            h
+        }
+    }
+
     /// How tall a paragraph is at width `w`.
     pub fn wrap_h(&self, text: &str, w: f32, font: Font, size: f32) -> f32 {
         if text.is_empty() {
@@ -368,16 +417,20 @@ impl Gfx {
     }
 
     /// Part of a circle, clockwise from the top: `part` 0-1 of it.
-    pub fn arc(&self, x: f32, y: f32, rad: f32, part: f32, c: C, width: f32) {
+    pub fn arc(&self, x: f32, y: f32, rad: f32, part: f32, c: C, width: f32) { self.arc_from(x, y, rad, 0.0, part, c, width) }
+
+    /// The same, from `from` (0-1, clockwise from the top).
+    pub fn arc_from(&self, x: f32, y: f32, rad: f32, from: f32, part: f32, c: C, width: f32) {
         let part = part.clamp(0.0, 0.9999);
         if part <= 0.0 {
             return;
         }
-        let a = part * std::f32::consts::TAU;
+        let a0 = from * std::f32::consts::TAU;
+        let a = a0 + part * std::f32::consts::TAU;
         unsafe {
             let Ok(path) = self.d2d_factory.CreatePathGeometry() else { return };
             let Ok(sink) = path.Open() else { return };
-            sink.BeginFigure(Vector2 { X: x, Y: y - rad }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.BeginFigure(Vector2 { X: x + rad * a0.sin(), Y: y - rad * a0.cos() }, D2D1_FIGURE_BEGIN_HOLLOW);
             sink.AddArc(&D2D1_ARC_SEGMENT {
                 point: Vector2 { X: x + rad * a.sin(), Y: y - rad * a.cos() },
                 size: D2D_SIZE_F { width: rad, height: rad },
@@ -394,7 +447,8 @@ impl Gfx {
     /// An icon from Segoe Fluent Icons, centred in `r`.
     pub fn icon(&self, glyph: char, r: R, size: f32, c: C) {
         let mut buf = [0u8; 4];
-        self.text(glyph.encode_utf8(&mut buf), r, Font::Icon, size, c, Align::Center);
+        let font = if glyph < '\u{E000}' { Font::Semi } else { Font::Icon };
+        self.text(glyph.encode_utf8(&mut buf), r, font, if font == Font::Icon { size } else { size * 1.2 }, c, Align::Center);
     }
 
     pub fn clip(&self, r: R) {
@@ -407,7 +461,13 @@ impl Gfx {
     }
 
     /// Words drawn, for who reads them; not ones scrolled out of sight.
+    /// What's drawn from here isn't said to a screen reader (it's drawn twice), until it's off again.
+    pub fn hush(&self, on: bool) { self.hushed.set(on) }
+
     fn say(&self, text: &str, r: R) {
+        if self.hushed.get() {
+            return;
+        }
         if let Some(said) = self.said.borrow_mut().as_mut() {
             if self.clips.borrow().iter().all(|c| r.cy() >= c.y && r.cy() < c.y + c.h) {
                 said.push((r, text.into()));
@@ -420,9 +480,15 @@ impl Gfx {
         unsafe {
             let rad = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
             let Ok(g) = self.d2d_factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: rad, radiusY: rad }) else { return };
+            self.push_clip(&g.cast().unwrap(), r);
+        }
+    }
+    /// A clip to what of a shape is in `r` (a layer the same way).
+    pub fn push_clip(&self, shape: &ID2D1Geometry, r: R) {
+        unsafe {
             let params = D2D1_LAYER_PARAMETERS1 {
                 contentBounds: r.d2d(),
-                geometricMask: std::mem::ManuallyDrop::new(Some(g.cast().unwrap())),
+                geometricMask: std::mem::ManuallyDrop::new(Some(shape.clone())),
                 maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                 maskTransform: Matrix3x2::identity(),
                 opacity: 1.0,
@@ -455,6 +521,43 @@ impl Gfx {
     pub fn zoom(&self, k: f32, cx: f32, cy: f32) {
         unsafe { self.ctx.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx * (1.0 - k), M32: cy * (1.0 - k) }) }
     }
+
+    /// The same within whatever already is: gives back what was, for `unscale`.
+    pub fn scale_about(&self, k: f32, cx: f32, cy: f32) -> Matrix3x2 {
+        let mut o = Matrix3x2::identity();
+        let (tx, ty) = (cx * (1.0 - k), cy * (1.0 - k));
+        unsafe {
+            self.ctx.GetTransform(&mut o);
+            self.ctx.SetTransform(&Matrix3x2 {
+                M11: k * o.M11,
+                M12: k * o.M12,
+                M21: k * o.M21,
+                M22: k * o.M22,
+                M31: tx * o.M11 + ty * o.M21 + o.M31,
+                M32: tx * o.M12 + ty * o.M22 + o.M32,
+            });
+        }
+        o
+    }
+    /// Turned a quarter to the left about a point: words that read up a column. `unscale` undoes it.
+    pub fn turn_up(&self, cx: f32, cy: f32) -> Matrix3x2 {
+        let mut o = Matrix3x2::identity();
+        // (x, y) goes to (cx + (y - cy), cy - (x - cx)).
+        let (tx, ty) = (cx - cy, cy + cx);
+        unsafe {
+            self.ctx.GetTransform(&mut o);
+            self.ctx.SetTransform(&Matrix3x2 {
+                M11: -o.M21,
+                M12: -o.M22,
+                M21: o.M11,
+                M22: o.M12,
+                M31: tx * o.M11 + ty * o.M21 + o.M31,
+                M32: tx * o.M12 + ty * o.M22 + o.M32,
+            });
+        }
+        o
+    }
+    pub fn unscale(&self, was: Matrix3x2) { unsafe { self.ctx.SetTransform(&was) } }
 
     /// A picture made smaller with care (words in it stay readable).
     pub fn draw_fine(&self, b: &ID2D1Bitmap1, r: R, opacity: f32) {
@@ -586,6 +689,28 @@ impl Gfx {
         }
     }
 
+    /// A shape through `points`: filled, its edge drawn with round joins.
+    pub fn shape(&self, points: &[(f32, f32)], fill: Option<C>, edge: C, width: f32) {
+        let at = |p: &(f32, f32)| Vector2 { X: p.0, Y: p.1 };
+        let Some((first, rest)) = points.split_first() else { return };
+        unsafe {
+            let Ok(path) = self.d2d_factory.CreatePathGeometry() else { return };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(at(first), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&rest.iter().map(at).collect::<Vec<_>>());
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            if let Some(c) = fill {
+                self.ctx.FillGeometry(&path, self.brush(c), None);
+            }
+            let props = D2D1_STROKE_STYLE_PROPERTIES { lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
+            let style = ID2D1Factory::CreateStrokeStyle(&self.d2d_factory, &props, None).ok();
+            self.ctx.DrawGeometry(&path, self.brush(edge), width, style.as_ref());
+        }
+    }
+
     pub fn round_geometry(&self, r: R, radius: f32) -> Option<ID2D1Geometry> {
         let rad = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
         unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: rad, radiusY: rad }).ok()?.cast().ok() }
@@ -628,6 +753,130 @@ impl Gfx {
         }
     }
 
+    /// The shadow of a rounded rectangle, as the Mac's layers cast them: `sigma` is its
+    /// shadowRadius, `dy` how far down it falls. Drawn under what casts it. Its corners are made once
+    /// for a radius and a blur and kept; the sides are their edges, stretched.
+    pub fn shadow(&self, r: R, radius: f32, sigma: f32, dy: f32, c: C) {
+        if c.3 <= 0.0 || r.w <= 0.0 || r.h <= 0.0 || sigma <= 0.0 {
+            return;
+        }
+        let rad = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+        let key = ((rad * 4.0).round() as u32, (sigma * 4.0).round() as u32);
+        let kept = self.shades.borrow().get(&key).cloned();
+        let (mask, n, step) = match kept {
+            Some(k) => k,
+            None => {
+                let (rows, n, step) = corner_shade(rad, sigma);
+                // The four corners, mirrored.
+                let mut px = vec![0u8; 4 * n * n * 4];
+                for y in 0..2 * n {
+                    for x in 0..2 * n {
+                        let v = rows[y.min(2 * n - 1 - y) * n + x.min(2 * n - 1 - x)];
+                        px[(y * 2 * n + x) * 4..][..4].fill((v * 255.0 + 0.5) as u8);
+                    }
+                }
+                let Some(b) = self.bitmap(&px, 2 * n as u32, 2 * n as u32) else { return };
+                let mut shades = self.shades.borrow_mut();
+                if shades.len() > 64 {
+                    shades.clear();
+                }
+                shades.insert(key, (b.clone(), n, step));
+                (b, n, step)
+            }
+        };
+        let out = r.inset(-3.0 * sigma, -3.0 * sigma);
+        let corner = n as f32 * step;
+        let (cw, ch) = (corner.min(out.w / 2.0), corner.min(out.h / 2.0));
+        let (n, all) = (n as f32, 2.0 * n as f32);
+        unsafe {
+            let (mut dx, mut dpi) = (0.0f32, 0.0f32);
+            self.ctx.GetDpi(&mut dx, &mut dpi);
+            // On whole pixels, so its nine parts meet with no seam.
+            let snap = |v: f32| (v * dpi / 96.0).round() * 96.0 / dpi;
+            let xs = [out.x, out.x + cw, out.right() - cw, out.right()].map(snap);
+            let ys = [out.y + dy, out.y + dy + ch, out.bottom() + dy - ch, out.bottom() + dy].map(snap);
+            let us = [(0.0, cw / step), (n - 0.5, n + 0.5), (all - cw / step, all)];
+            let vs = [(0.0, ch / step), (n - 0.5, n + 0.5), (all - ch / step, all)];
+            let was = self.ctx.GetAntialiasMode();
+            self.ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            for (j, (v0, v1)) in vs.into_iter().enumerate() {
+                for (i, (u0, u1)) in us.into_iter().enumerate() {
+                    let to = D2D_RECT_F { left: xs[i], top: ys[j], right: xs[i + 1], bottom: ys[j + 1] };
+                    if to.right > to.left && to.bottom > to.top {
+                        self.ctx.FillOpacityMask(&mask, self.brush(c), Some(&to), Some(&D2D_RECT_F { left: u0, top: v0, right: u1, bottom: v1 }));
+                    }
+                }
+            }
+            self.ctx.SetAntialiasMode(was);
+        }
+    }
+
+    /// What's drawn from here until `recorded` is kept, to be drawn (again) by `replay`.
+    pub fn record(&self) -> Option<Recording> {
+        unsafe {
+            let list = self.ctx.CreateCommandList().ok()?;
+            let old = self.ctx.GetTarget().ok();
+            self.ctx.SetTarget(&list);
+            Some(Recording { list, old })
+        }
+    }
+
+    pub fn recorded(&self, r: Recording) -> Option<ID2D1CommandList> {
+        unsafe {
+            self.ctx.SetTarget(r.old.as_ref());
+            r.list.Close().ok()?;
+        }
+        Some(r.list)
+    }
+
+    /// Draws what was recorded, showing through this much, this much larger about a point, and moved down.
+    pub fn replay(&self, list: &ID2D1CommandList, all: R, opacity: f32, scale: (f32, f32), about: (f32, f32), down: f32) {
+        if opacity <= 0.0 {
+            return;
+        }
+        let mut was = Matrix3x2::identity();
+        let (tx, ty) = (about.0 * (1.0 - scale.0), about.1 * (1.0 - scale.1) + down);
+        unsafe {
+            self.ctx.GetTransform(&mut was);
+            self.ctx.SetTransform(&Matrix3x2 { M11: scale.0 * was.M11, M12: 0.0, M21: 0.0, M22: scale.1 * was.M22, M31: tx * was.M11 + was.M31, M32: ty * was.M22 + was.M32 });
+        }
+        let fade = opacity < 1.0;
+        unsafe {
+            if fade {
+                self.push_fade(all, opacity);
+            }
+            self.ctx.DrawImage(list, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            if fade {
+                self.pop_layer();
+            }
+        }
+        self.unscale(was);
+    }
+
+    /// A bitmap of its own, `w` × `h` pixels, drawn by `f` in its pixels. Not while a layer is drawn.
+    pub fn picture(&self, w: u32, h: u32, f: impl FnOnce()) -> Option<ID2D1Bitmap1> {
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let out = self.ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props).ok()?;
+            let old = self.ctx.GetTarget().ok();
+            self.ctx.SetTarget(&out);
+            self.ctx.SetDpi(96.0, 96.0);
+            self.ctx.BeginDraw();
+            self.ctx.SetTransform(&Matrix3x2::identity());
+            self.ctx.Clear(Some(&C::BLACK.d2d()));
+            f();
+            let drawn = self.ctx.EndDraw(None, None);
+            self.ctx.SetTarget(old.as_ref());
+            drawn.ok().map(|_| out)
+        }
+    }
+
     /// A blurred copy of a bitmap, a quarter of its size (the glass's backdrop).
     pub fn blurred(&self, b: &ID2D1Bitmap1, sigma: f32) -> Option<ID2D1Bitmap1> {
         unsafe {
@@ -649,6 +898,8 @@ impl Gfx {
             effect.SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &border).ok()?;
             let old = self.ctx.GetTarget().ok();
             self.ctx.SetTarget(&out);
+            // (In its pixels: what was drawn last may have been at the screen's scale.)
+            self.ctx.SetDpi(96.0, 96.0);
             self.ctx.BeginDraw();
             self.ctx.SetTransform(&Matrix3x2 { M11: 0.25, M12: 0.0, M21: 0.0, M22: 0.25, M31: 0.0, M32: 0.0 });
             self.ctx.Clear(Some(&C::BLACK.d2d()));
@@ -661,6 +912,12 @@ impl Gfx {
             Some(out)
         }
     }
+}
+
+/// Drawing being kept (`Gfx::record`): what to, and where it went before.
+pub struct Recording {
+    list: ID2D1CommandList,
+    old: Option<ID2D1Image>,
 }
 
 /// A DirectComposition swap chain covering a window's client area, under or over its children.

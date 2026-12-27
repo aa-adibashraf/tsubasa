@@ -13,6 +13,13 @@ use std::result::Result;
 
 use super::*;
 
+/// Whether the popover that's open is over (or as far under the window's edge as it goes) the button that opens it.
+fn over(button: Hit) -> bool {
+    let (Some(b), Some(card)) = (hit_rect(|h| *h == button), hit_rect(|h| *h == Hit::PopBody)) else { return false };
+    let w = win().map_or(0.0, |w| w.size_dip().0);
+    (card.cx() - b.cx()).abs() < 2.0 || (card.right() - (w - 10.0)).abs() < 2.0
+}
+
 /// The local pages: a shop whose price drops after a few visits, a form, things that ask.
 pub fn serve() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
@@ -110,7 +117,7 @@ pub fn step(t: &SelfTest, step: u32) -> Option<u32> {
     let w = win()?;
     let log = |s: String| t.log.borrow_mut().push(s);
     let shot = |name: &str| {
-        w.frame_now();
+        if name.ends_with("flying") { w.frame_now() } else { w.settle() }
         let ok = save_window_png(w.hwnd, &format!("{}\\{name}.png", t.out));
         log(format!("shot {name}: {}", if ok { "ok" } else { "failed" }));
     };
@@ -168,6 +175,7 @@ pub fn step(t: &SelfTest, step: u32) -> Option<u32> {
         }
         104 => {
             shot("32-downloads");
+            log(format!("downloads: over its button {}", over(Hit::Downloads)));
             press(VK_ESCAPE, false, false, false);
             let r = hit_rect(|h| *h == Hit::Extensions)?;
             w.test_click(r.cx(), r.cy());
@@ -175,6 +183,7 @@ pub fn step(t: &SelfTest, step: u32) -> Option<u32> {
         }
         105 => {
             shot("33-extensions");
+            log(format!("extensions: over its button {}", over(Hit::Extensions)));
             press(VK_ESCAPE, false, false, false);
             let k = tsubasa_win::ui::key("player/go");
             if let Some(r) = hit_rect(|h| *h == Hit::Act(k)) {

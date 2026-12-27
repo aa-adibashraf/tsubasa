@@ -428,6 +428,16 @@ impl State {
 
     // --- The page's menu ---
 
+    /// A watch on this address: whether it has happened yet.
+    pub fn watch_on(&self, url: &str) -> Option<bool> {
+        if !url.starts_with("http") {
+            return None;
+        }
+        fn plain(u: &str) -> &str { u.split('#').next().unwrap_or("").trim_end_matches('/') }
+        let on = self.watches.all.iter().filter(|w| plain(text(w, "url")) == plain(url));
+        on.map(|w| text(w, "state")).filter(|s| matches!(*s, "fired" | "watching")).map(|s| s == "fired").reduce(|a, b| a || b)
+    }
+
     pub fn watch_items(&mut self, p: &Page) -> Vec<Item> {
         let mut m = vec![];
         let tab = p.id;

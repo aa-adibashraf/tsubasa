@@ -23,7 +23,7 @@ use crate::win::{Find, Focus, Hit, Out, State, Win};
 
 const HEADER: f32 = 44.0;
 const INSET: f32 = 6.0;
-const RADIUS: f32 = 9.0;
+const RADIUS: f32 = 11.0;
 
 pub struct Mini {
     pub pane: Pane,
@@ -59,6 +59,13 @@ impl State {
         match (&self.find, self.mini_hwnd()) {
             (Some(f), Some(m)) if self.focus == Focus::Find && f.tab == self.mini_tab() => m,
             _ => self.hwnd,
+        }
+    }
+
+    /// A field of Tsubasa's was clicked: from a page, the keyboard comes to the window it's in.
+    pub fn take_keyboard(&self) {
+        unsafe {
+            let _ = SetFocus(Some(self.key_window()));
         }
     }
 
@@ -358,9 +365,9 @@ fn draw(st: &mut State) {
         let h = ui::act(st, r, name, move |st| f(st));
         ui::tip(st, h, tip);
         if st.hover == h {
-            st.g.round(r, 14.0, C::white(0.14));
+            st.g.round(r, 14.0, C::white(0.12));
         }
-        st.g.icon(glyph, r, 11.0, C::white(0.85));
+        st.g.icon(glyph, r, 11.0, C::white(0.8));
     };
     circle(st, x, I_CLOSE, "mini/close", "Close", Box::new(move |st| st.core.page(tab, 3)));
 
@@ -377,6 +384,7 @@ fn draw(st: &mut State) {
     let into = ui::act(st, whole, "mini/open", move |st| st.mini_open(cur as u32));
     ui::tip(st, into, "Open as a page in this space");
     let mut lit = st.hover == into;
+    // (White on the Mac on every space: dark on the few it can't be read on.)
     let ink = if is_light(space) { C::black(0.85) } else { C::WHITE };
     let mut other = Hit::None;
     if many {
@@ -397,7 +405,7 @@ fn draw(st: &mut State) {
     st.g.icon('\u{E8A7}', R::new(open.x + 10.0, open.y, 14.0, open.h), 10.0, ink);
     st.g.text(&label, R::new(open.x + 28.0, open.y, lw, open.h), Font::Semi, 12.0, ink, Align::Left);
     if other != Hit::None {
-        st.g.icon('\u{E70D}', R::new(open.right() - 20.0, open.y, 14.0, open.h), 8.0, ink);
+        st.g.icon('\u{E70D}', R::new(open.right() - 24.0, open.y, 12.0, open.h), 8.0, C(ink.0, ink.1, ink.2, ink.3 * 0.8));
     }
 
     if !p.url.is_empty() && !finding {
@@ -412,10 +420,10 @@ fn draw(st: &mut State) {
     // Left: the find bar while finding, else the icon, and the title over the site.
     if finding {
         let r = R::new(10.0, 8.0, (x - 18.0).max(120.0), 28.0);
-        st.g.round(r, 9.0, C::white(0.09));
+        st.g.round(r, 9.0, C::white(0.08));
         find_bar(st, r, 1.0);
     } else {
-        let fav = st.tabs.get(&tab).and_then(|t| t.favicon.clone());
+        let fav = st.fav(tab);
         fav_tile(st, R::new(14.0, 13.0, 18.0, 18.0), &p.fav_letter, p.fav_rgb, fav.as_ref(), 1.0);
         let (tx, tw) = (40.0, (x - 8.0 - 40.0).max(40.0));
         let site = p.domain.strip_prefix("www.").unwrap_or(&p.domain);

@@ -61,6 +61,18 @@ pub fn note(s: impl FnOnce() -> String) {
     });
 }
 
+thread_local! {
+    /// The wheels over a page that came on to Tsubasa's window, and were left alone.
+    static LEFT: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Over every other window or not, without the keyboard.
+fn on_top(hwnd: HWND, on: bool) {
+    let _ = unsafe { SetWindowPos(hwnd, Some(if on { HWND_TOPMOST } else { HWND_NOTOPMOST }), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+}
+
+pub fn left_to_page() { LEFT.with(|n| n.set(n.get() + 1)); }
+
 fn later(hwnd: HWND, ms: u32) {
     let h = hwnd.0 as isize;
     std::thread::spawn(move || {
@@ -442,7 +454,8 @@ fn geometry(w: &Win, p: &Probe) -> bool {
 /// `mini <url>`, `minikey [ctrl+]<vk>`, `minitype <text>`, `minishot <name>` (the mini window's),
 /// `grab <x>`, `hold <x>`, `drop` (the front page along the strip), `drawers` (beside it), `crash`, `crashed` (its report, the next time), `type <text>`, `reader`, `translate`, `show <n>` (the core's Show), `pages`, `rows` (the panel's), `note` (words in
 /// a grip), `cut <css selector>` (out of the front page), `cuttings [open, update, remove, undo]` (and how they are), `rewind` (how
-/// it is), `news` (on the front page), `close`, `private <step>` (in the private window), `extensions`, `settings [page]`, `import`, `developer <n>`, `said` (what the browser last told).
+/// it is), `news` (on the front page), `close`, `private <step>` (in the private window), `extensions`, `over <hit>` and `press <hit>` (a control by its `Hit`), `theme [source dither two-tone grain darkness]`,
+/// `pin [n]` (a pinned site's card, in the panel), `pagewheel <notches> [ms]` (over the front page, and how long to wait), `pagepoint <from the right> <down>` (the pointer on it), `pageclick <x> <y> [n]`, `tab <n>`, `keys <letters>`, `keyboard` (whose it is), `strip` (where that has it), `settings [page]`, `import`, `developer <n>`, `said` (what the browser last told).
 fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&Win, &str), log: &dyn Fn(String)) -> Option<u32> {
     let text = std::fs::read_to_string(file).unwrap_or_default();
     let line = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).nth(n as usize)?;
@@ -471,6 +484,17 @@ fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&Win, &str), log: &dyn 
             w.with(|st| st.core.open_mini(rest));
             wait = 3000;
         }
+        // The front page in Peek; `now` a picture without waiting for what moves.
+        "peek" => drop(w.with(|st| st.core.tab_float(front, 1))),
+        "now" => {
+            w.frame_now();
+            let dir = std::env::var("TSUBASA_SELFTEST").unwrap_or_default();
+            log(format!("  now: {}", save_window_png(w.hwnd, &format!("{dir}\\{rest}.png"))));
+        }
+        "prompt" => w.show_permission(front, crate::win::Prompt { site: "maps.example.com".into(), items: rest.split(',').map(String::from).collect(), once: true, quiet: false, app: None }),
+        "said-note" => drop(w.with(|st| st.note(front, '\u{E73E}', rest))),
+        // As an agent at work on the front page, pointing at the middle of it.
+        "agent" => drop(w.with(|st| st.agent_seem(front, rest))),
         "minikey" => log(format!("  taken: {}", u16::from_str_radix(rest.trim_start_matches("ctrl+"), 16).is_ok_and(|vk| w.test_mini_key(vk, rest.starts_with("ctrl+"), false, false)))),
         "minitype" => {
             w.with(|st| rest.encode_utf16().for_each(|c| st.wm_char(c)));
@@ -532,6 +556,138 @@ fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&Win, &str), log: &dyn 
             }
         }
         "note" => log(format!("  note: {:?}", w.test_with(|st| st.ev.note.as_ref().map(|n| n.text.clone())).flatten())),
+        "pagewheel" => {
+            // `pagewheel <notches>`: the wheel over the middle of the front page, as Windows gives it
+            // to the page's own window; then where the strip is, and what came back from the page.
+            let front = w.test_pages().into_iter().find(|p| p.flags & crate::core::PAGE_FOCUSED != 0);
+            if let Some(p) = front {
+                let at = screen_point(w, p.rect.x + p.rect.w / 2.0, p.rect.y + p.rect.h / 2.0);
+                let to = own_window_at(w.hwnd, at);
+                // Chromium gives a wheel to whatever is on the screen there, which may be another
+                // program's window: this one goes on top (not in front) until `strip`.
+                let covered = |w: &Win| unsafe { GetAncestor(WindowFromPoint(at), GA_ROOT) } != w.hwnd;
+                let was = covered(w);
+                on_top(w.hwnd, true);
+                if covered(w) {
+                    log(format!("  not sent: another window is over the page ({was} before)"));
+                    on_top(w.hwnd, false);
+                    return Some(50);
+                }
+                let n: i32 = rest.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(-3);
+                for _ in 0..n.abs() {
+                    let turn = (120 * n.signum()) as i16 as u16 as usize;
+                    let _ = unsafe { PostMessageW(Some(to), WM_MOUSEWHEEL, WPARAM(turn << 16), LPARAM(((at.y & 0xffff) << 16 | (at.x & 0xffff)) as isize)) };
+                }
+                log(format!("  {n} to {}{}", class_of(to), if was { ", which was covered" } else { "" }));
+            }
+            wait = rest.split(' ').nth(1).and_then(|ms| ms.parse().ok()).unwrap_or(900);
+        }
+        // `pagepoint <from its right edge> <down>`: the pointer there on the front page. (The real one is
+        // elsewhere, so Windows soon says it left: once more for each picture.)
+        "pagepoint" => {
+            let front = w.test_pages().into_iter().find(|p| p.flags & crate::core::PAGE_FOCUSED != 0);
+            let mut to = rest.split(' ').filter_map(|n| n.parse::<f32>().ok());
+            if let (Some(p), Some(dx), Some(dy)) = (front, to.next(), to.next()) {
+                let at = screen_point(w, p.rect.x + p.rect.w - dx, p.rect.y + dy);
+                let to = own_window_at(w.hwnd, at);
+                let mut c = at;
+                unsafe {
+                    let _ = ScreenToClient(to, &mut c);
+                    let _ = PostMessageW(Some(to), WM_MOUSEMOVE, WPARAM(0), LPARAM(((c.y & 0xffff) << 16 | (c.x & 0xffff)) as isize));
+                }
+            }
+            wait = 30;
+        }
+        // `pageclick <x> <y> [n]`: a click there on the front page (or the nth), as Windows gives it to
+        // the page's window. `tab <n>`: the nth's, in the bar.
+        "tab" => {
+            if let Some(p) = rest.parse::<usize>().ok().and_then(|n| w.test_pages().get(n).cloned()) {
+                if let Some(r) = hit_rect(w, |h| *h == Hit::Dock(p.id)) {
+                    w.test_click(r.cx(), r.cy());
+                }
+            }
+        }
+        "pageclick" => {
+            let mut to = rest.split(' ').filter_map(|n| n.parse::<f32>().ok());
+            let (x, y, n) = (to.next(), to.next(), to.next());
+            let page = match n {
+                Some(n) => w.test_pages().get(n as usize).cloned(),
+                None => w.test_pages().into_iter().find(|p| p.flags & crate::core::PAGE_FOCUSED != 0),
+            };
+            if let (Some(p), Some(x), Some(y)) = (page, x, y) {
+                let at = screen_point(w, p.rect.x + x, p.rect.y + y);
+                let to = own_window_at(w.hwnd, at);
+                unsafe {
+                    let _ = SendMessageW(to, WM_MOUSEACTIVATE, Some(WPARAM(GetAncestor(to, GA_ROOT).0 as usize)), Some(LPARAM((WM_LBUTTONDOWN as isize) << 16 | HTCLIENT as isize)));
+                }
+                post_mouse(w.hwnd, at, WM_MOUSEMOVE, 0);
+                post_mouse(w.hwnd, at, WM_LBUTTONDOWN, 1);
+                post_mouse(w.hwnd, at, WM_LBUTTONUP, 0);
+            }
+            wait = 400;
+        }
+        // `keys <letters>`: to the window with the keyboard. `keyboard`: which page's window that is, and
+        // which one Windows' text service is on (they're to be the same).
+        "keys" => {
+            for c in rest.to_uppercase().bytes() {
+                real_keys(w, &[(VIRTUAL_KEY(c as u16), true), (VIRTUAL_KEY(c as u16), false)]);
+            }
+            wait = 400;
+        }
+        "keyboard" => {
+            let whose = |h: HWND| {
+                let page = w.test_with(|st| st.tabs.iter().find(|(_, t)| t.page == h || unsafe { IsChild(t.page, h) }.as_bool()).map(|(id, _)| *id)).flatten();
+                match page {
+                    Some(id) => format!("page {id}"),
+                    None if h == w.hwnd => "Tsubasa".into(),
+                    None => format!("{h:?} {}", class_of(h)),
+                }
+            };
+            let text = unsafe {
+                use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+                use windows::Win32::UI::TextServices::{CLSID_TF_ThreadMgr, ITfThreadMgr};
+                CoCreateInstance::<_, ITfThreadMgr>(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)
+                    .and_then(|m| m.GetFocus())
+                    .and_then(|d| d.GetTop())
+                    .and_then(|c| c.GetActiveView())
+                    .and_then(|v| v.GetWnd())
+            };
+            log(format!("  keyboard: {}; text: {}", whose(unsafe { GetFocus() }), text.map_or_else(|e| format!("none ({e})"), whose)));
+            for p in w.test_pages() {
+                log(format!("  page {} '{}' {}{}", p.id, p.title, if p.flags & crate::core::PAGE_FOCUSED != 0 { "in front" } else { "" }, if p.flags & crate::core::PAGE_ASLEEP != 0 { " asleep" } else { "" }));
+            }
+            wait = 30;
+        }
+        "strip" => {
+            let at = w.test_pages().iter().find(|p| p.flags & crate::core::PAGE_FOCUSED != 0).map(|p| p.rect.x.round());
+            on_top(w.hwnd, false);
+            log(format!("  the front page at {at:?}; {} wheels came back from pages", LEFT.with(|n| n.replace(0))));
+            wait = 50;
+        }
+        "over" | "press" => {
+            // By how a `Hit` is written: `over Close`, `press PanelPin(0)`.
+            let r = w.test_with(|st| st.hits.iter().rev().find(|(_, h)| format!("{h:?}") == rest).map(|(r, _)| *r)).flatten();
+            match r {
+                Some(r) if verb == "over" => w.test_hover(r.cx(), r.cy()),
+                Some(r) => w.test_click(r.cx(), r.cy()),
+                None => log("  not there".into()),
+            }
+        }
+        "theme" => {
+            // `theme`: the space's popover. `theme <source> <dither> <two-tone> <grain> <darkness>`: its look.
+            let v: Vec<f32> = rest.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            let space = w.test_with(|st| st.current_space()).unwrap_or(0);
+            if let [source, dither, two_tone, grain, darkness] = v[..] {
+                w.with(|st| {
+                    st.space_picture(space, source as usize);
+                    st.edit_space_theme(space, |t| (t.dither, t.two_tone, t.grain, t.darkness) = (dither as u32, two_tone > 0.0, grain, darkness));
+                });
+                wait = 2500;
+            } else {
+                w.with(|st| st.open_theme(space));
+            }
+        }
+        "pin" => drop(w.with(|st| st.edit_pin(rest.parse().unwrap_or(u32::MAX)))),
         "act" => log(format!("  there: {}", w.test_act(rest))),
         "ask" => {
             let (what, json) = rest.split_once(' ').unwrap_or((rest, "{}"));
@@ -579,7 +735,7 @@ fn run_script(w: &Win, file: &str, n: u32, shot: &dyn Fn(&Win, &str), log: &dyn 
 
 fn run_step(w: &Win, p: &Probe, n: u32) -> Option<u32> {
     let shot_of = |w: &Win, name: &str| {
-        w.frame_now();
+        w.settle();
         if real() {
             unsafe {
                 let _ = SetWindowPos(w.hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);

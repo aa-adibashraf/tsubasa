@@ -1567,7 +1567,13 @@ impl Tsubasa {
             return;
         }
         let now = self.tick_clock();
+        let state = self.m.space().page(id).map(|p| p.state);
         self.m.focus(id, now);
+        // Going to it isn't waking it: the browser says so once it loads. (At launch it goes to the first
+        // page it has back, asleep: called awake with nothing in it, that one was blank.)
+        if let (Some(state), Some(p)) = (state, self.m.space_mut().page_mut(id)) {
+            p.state = state;
+        }
         self.reveal_focus(false);
     }
 
@@ -2325,6 +2331,23 @@ mod tests {
             r.add_tab(blank_page(id), true, id == 1);
         }
         r
+    }
+
+    #[test]
+    fn a_page_the_browser_goes_to_wakes_when_it_loads() {
+        let mut r = tsubasa_with_tabs(2);
+        r.browser_asleep(2, true);
+        r.commands.clear();
+        r.browser_activated(2);
+        assert_eq!(r.m.space().focus, Some(2));
+        assert_eq!(r.m.space().page(2).unwrap().state, PageState::Asleep);
+        r.browser_asleep(2, false);
+        assert_eq!(r.m.space().page(2).unwrap().state, PageState::Awake);
+        assert!(r.commands.is_empty());
+        // Clicking its cover, while it's in front already, does wake it.
+        r.browser_asleep(2, true);
+        r.focus(2);
+        assert_eq!(r.commands, vec![Command::Activate(2)]);
     }
 
     #[test]

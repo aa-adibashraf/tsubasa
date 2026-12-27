@@ -110,16 +110,13 @@ pub fn preview(st: &mut State) {
     let y = if st.look.bar_top != 0 { at.bottom() + 10.0 } else { at.y - 10.0 - h };
     let c = R::new((at.cx() - w / 2.0).min(st.w - w - 8.0).max(8.0).round(), y.round(), w, h);
     st.over_pages.push(c);
-    for i in 1..=6 {
-        let f = i as f32 * 2.0;
-        st.g.round(R::new(c.x - f, c.y - f + f * 0.4, c.w + 2.0 * f, c.h + 2.0 * f), 14.0 + f, C::black(0.03));
-    }
-    st.g.round(c, 14.0, C(0.09, 0.09, 0.10, 0.985));
+    crate::draw::lift(st, c, 14.0, 0.9, 1.0);
+    st.g.round(c, 14.0, C(0.09, 0.09, 0.10, 1.0));
     st.g.stroke_round(c.inset(0.5, 0.5), 13.5, C::white(0.11), 1.0);
     let pic = R::new(c.x + 8.0, c.y + 8.0, w - 16.0, 150.0);
     st.g.round(pic, 9.0, C::white(0.07));
     if !fill(st, id, pic, 9.0, 1.0) {
-        let fav = st.tabs.get(&id).and_then(|t| t.favicon.clone());
+        let fav = st.fav(id);
         fav_tile(st, R::new(pic.cx() - 20.0, pic.cy() - 20.0, 40.0, 40.0), &p.fav_letter, p.fav_rgb, fav.as_ref(), 1.0);
     }
     let title = if !p.title.is_empty() { &p.title } else if !p.domain.is_empty() { &p.domain } else { "New page" };

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::gfx::{Align, C, Font, R};
 use crate::ui::{self, Ask};
-use crate::win::{Hit, State};
+use crate::win::{State};
 
 pub struct Import {
     /// Still looking for browsers.
@@ -111,9 +111,6 @@ pub fn draw(st: &mut State) {
     let (looking, busy, at, want) = (i.looking, i.from.clone(), i.at, i.want);
     let sources = i.sources.clone();
     let s = sources.get(at).cloned().unwrap_or(Value::Null);
-    let full = R::new(0.0, 0.0, st.w, st.h);
-    st.hits.push((full, Hit::PanelBody));
-    st.g.fill(full, C::black(0.35));
     let form = !looking && !sources.is_empty();
     let rows: Vec<usize> = if form { (0..3).filter(|k| *k < 2 || has(&s, 2)).collect() } else { vec![] };
     let w = 420.0f32.min(st.w - 40.0);

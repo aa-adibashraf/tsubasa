@@ -575,6 +575,9 @@ typedef struct TsubasaWallpaperJob TsubasaWallpaperJob;
 TsubasaWallpaperJob* tsubasa_wallpaper_job(TsubasaCore*, uint32_t w, uint32_t h, uint64_t* key);
 // Fills `rgba` (w × h × 4, straight-alpha sRGB). Any thread.
 void tsubasa_wallpaper_render(TsubasaWallpaperJob*, uint8_t* rgba);
+// The screen a job's wallpaper is for, in device pixels a point (without this, a
+// Mac's two): its dither is as fine there. Call it on a new job, before its plan.
+void tsubasa_wallpaper_scale(TsubasaWallpaperJob*, float scale);
 // How to keep a wallpaper, cheapest first that looks the same. Ask on a job at
 // the window's full device size to learn `divide`; make the job at that size
 // divided and ask again: the second call adjusts the job to match.

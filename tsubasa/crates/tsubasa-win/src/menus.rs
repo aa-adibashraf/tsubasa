@@ -356,7 +356,7 @@ impl State {
     pub fn right_click(&mut self, x: f32, y: f32, sx: i32, sy: i32) {
         use crate::win::Hit;
         let items = match self.hit_at(x, y) {
-            Hit::Dock(id) | Hit::Grip(id) | Hit::GripSite(id) | Hit::PinBack(id) | Hit::Asleep(id) => {
+            Hit::Dock(id) | Hit::DockClose(id) | Hit::Grip(id) | Hit::GripAddress(id) | Hit::GripSite(id) | Hit::PinBack(id) | Hit::Asleep(id) => {
                 if self.picked.len() > 1 && self.picked.contains(&id) {
                     self.pages_menu()
                 } else {
@@ -370,6 +370,13 @@ impl State {
                 return;
             }
             Hit::Card(k) | Hit::CardCorner(k) => self.cut_menu(k),
+            Hit::PanelPin(i) if !self.searching() => vec![
+                Item::new("Edit\u{2026}", move |st| st.edit_pin(i)),
+                Item::new("Move left", move |st| st.core.pin_move(i, i - 1)).enabled(i > 0),
+                Item::new("Move right", move |st| st.core.pin_move(i, i + 1)).enabled(i as usize + 1 < self.pins.len()),
+                Item::line(),
+                Item::new("Remove", move |st| st.core.pin_remove(i)),
+            ],
             Hit::Caption => self.bar_menu(),
             _ => return,
         };

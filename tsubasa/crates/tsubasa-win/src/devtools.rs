@@ -25,7 +25,7 @@ const HEADER: f32 = 34.0;
 pub const COLOUR: C = C(1.0, 0.62, 0.2, 1.0);
 
 /// Whose drawer.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Hash)]
 pub enum Kind {
     Tools,
     Side,
@@ -368,9 +368,7 @@ fn side_header(st: &mut State, p: &Page, h: R, shown: R) {
     if close.x >= shown.x {
         let hit = ui::act_rc(st, close, &format!("side/{id}/close"), Rc::new(move |st: &mut State| st.ask_host("side", id, serde_json::json!({"action": 0}))));
         ui::tip(st, hit, "Close side panel");
-        if ui::hover(st, hit) {
-            st.g.round(close, 7.0, C::white(0.10));
-        }
+        crate::draw::wash(st, close, 7.0, hit, 0.10);
         st.g.icon('\u{E711}', close, 11.5, C::white(0.72));
     }
     let icon = R::new(h.x + 12.0, h.y + (h.h - 16.0) / 2.0, 16.0, 16.0);
@@ -409,9 +407,7 @@ fn header(st: &mut State, p: &Page, h: R, shown: R) {
         };
         let hit = ui::act_rc(st, r, &format!("devtools/{id}/{name}"), act);
         ui::tip(st, hit, tip);
-        if ui::hover(st, hit) {
-            st.g.round(r, 7.0, C::white(0.10));
-        }
+        crate::draw::wash(st, r, 7.0, hit, 0.10);
         st.g.icon(icon, r, 11.5, C::white(0.72));
     }
     right -= 6.0;
@@ -438,6 +434,9 @@ fn header(st: &mut State, p: &Page, h: R, shown: R) {
         }
         let r = R::new(x, h.y + (h.h - 17.0) / 2.0, w, 17.0);
         st.g.round(r, 8.5, fill);
+        if fill.0 > fill.2 {
+            st.g.stroke_round(r.inset(0.25, 0.25), 8.25, C(1.0, 0.45, 0.40, 0.65), 0.5);
+        }
         st.g.text(&text, r, Font::Semi, 10.5, ink, Align::Center);
         x += w + 5.0;
     }
