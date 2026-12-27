@@ -388,6 +388,9 @@ NSMenu* TsubasaPageMenu(id<TsubasaViewsHost> host, TsubasaTab tab) {
   if (TsubasaCanCut(host, url)) {
     [menu addItem:Item(@"Cut out a piece…", @"scissors", ^{ TsubasaCutOut(tab, nil); })];
   }
+  if (TsubasaDownloadsOn(host) && [url hasPrefix:@"http"] && !asleep) {
+    [menu addItem:Item(@"Get files from this page…", @"square.and.arrow.down.on.square", ^{ [weak showPageFiles:tab]; })];
+  }
   // Boosts: the person's own changes to this site (tsubasa_boosts.mm).
   if ([url hasPrefix:@"http"]) {
     NSMenuItem* boosts = [[NSMenuItem alloc] initWithTitle:@"Boosts" action:nil keyEquivalent:@""];

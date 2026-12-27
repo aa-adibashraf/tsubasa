@@ -69,9 +69,13 @@ Chromium version.
 ## Windows
 
 There's a Windows version too: the same Rust core under an interface of its own (Rust, Direct2D and
-DirectComposition, in [`tsubasa/crates/tsubasa-win`](tsubasa/crates/tsubasa-win)). It has no
-download yet, and it doesn't have what depends on macOS: Apple Passwords, Touch ID, Sign in with
-Apple, titles by Apple Intelligence and automatic updates.
+DirectComposition, in [`tsubasa/crates/tsubasa-win`](tsubasa/crates/tsubasa-win)). It's new and
+less tried than the Mac's. It doesn't have what depends on macOS (Apple Passwords, Touch ID, Sign in
+with Apple, titles by Apple Intelligence) nor the Mac's downloads view, and it doesn't update itself.
+
+**Download:** `TsubasaSetup.exe`, for 64-bit Windows, is with the
+[releases](https://github.com/aa-adibashraf/tsubasa/releases) named "Tsubasa for Windows". Run a newer
+one to update.
 
 ```powershell
 # The interface alone, over WebView2 (minutes; needs Rust and MinGW-w64)

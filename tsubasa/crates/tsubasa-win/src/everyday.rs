@@ -56,9 +56,9 @@ pub struct Everyday {
 }
 
 impl State {
-    /// What this browser can't do isn't offered. (The Passwords app is macOS's own.)
+    /// What this browser can't do isn't offered. (The Passwords app is macOS's own, and a page's files are its downloads view's.)
     pub fn without(&self) {
-        let mut no = vec!["FillPassword", "Passwords"];
+        let mut no = vec!["FillPassword", "Passwords", "PageFiles"];
         if !self.memory_there() {
             no.extend(["Rewind", "NextChange"]);
         }

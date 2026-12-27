@@ -140,7 +140,7 @@ pub struct Pin {
 
 /// The commands' own descriptions, with this keyboard's names for the keys in them.
 fn windows_words(t: String) -> String {
-    const NAMES: [(&str, &str); 3] = [("Hold \u{2303} and tap \u{21E5}", "Hold Ctrl and tap Tab"), ("hold \u{2325}\u{2318} and scroll", "hold Ctrl+Alt and scroll"), ("(from \u{2318}L)", "(from Ctrl+L)")];
+    const NAMES: [(&str, &str); 4] = [("What’s coming down, what’s waiting and everything that has landed. Paste links there to get them.", "Files you’ve downloaded, newest first."), ("Hold \u{2303} and tap \u{21E5}", "Hold Ctrl and tap Tab"), ("hold \u{2325}\u{2318} and scroll", "hold Ctrl+Alt and scroll"), ("(from \u{2318}L)", "(from Ctrl+L)")];
     if t.is_ascii() {
         return t;
     }

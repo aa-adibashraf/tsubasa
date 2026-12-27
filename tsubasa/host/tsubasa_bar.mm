@@ -907,6 +907,23 @@ NSMenu* TsubasaBarItemsMenu(void) {
   downloads.action = ^(TsubasaControl* c) {
     [weak togglePopover:4 anchor:c];
   };
+  // Links let go on it are sent for.
+  downloads.onDrop = ^BOOL(NSPasteboard* board) {
+    TsubasaBar* me = weak;
+    NSString* links = TsubasaDroppedLinks(board);
+    if (!me || !links || !TsubasaDownloadsOn(me->_host)) return NO;
+    [me->_host addDownloads:links];
+    return YES;
+  };
+  downloads.menuProvider = ^NSMenu* {
+    TsubasaBar* me = weak;
+    if (!me || !TsubasaDownloadsOn(me->_host)) return nil;
+    NSMenu* m = [[NSMenu alloc] initWithTitle:@""];
+    [m addItem:TsubasaMenuItem(@"All downloads", @"arrow.down.circle", ^{ [weak.host showDownloads:0]; })];
+    [m addItem:TsubasaMenuItem(@"Add downloads…", @"plus", ^{ [weak.host addDownloads:nil]; })];
+    [m addItem:TsubasaMenuItem(@"Downloads settings…", @"gearshape", ^{ [weak.host showSettings:7]; })];
+    return m;
+  };
   _downloadsButton = downloads;
   // A ring round the icon while something downloads.
   _downloadRing = [CAShapeLayer layer];
@@ -1079,7 +1096,12 @@ NSMenu* TsubasaBarItemsMenu(void) {
   const TsubasaLook& look = lists.look;
   NSMutableString* key = [NSMutableString stringWithFormat:@"%u|%@|%lu", lists.memoryMb, TsubasaLookKey(look),
                                                            static_cast<unsigned long>(_right.count)];
-  for (NSDictionary* d in _host.downloads) [key appendFormat:@"|%@:%@:%@", d[@"id"], d[@"state"], d[@"progress"]];
+  for (NSDictionary* d in _host.downloads) [key appendFormat:@"|%@:%@:%@:%@:%@", d[@"id"], d[@"state"], d[@"progress"], d[@"held"], d[@"paused"]];
+  if (TsubasaDownloadsOn(_host)) {
+    double part = 0;
+    const NSUInteger air = TsubasaDownloadsInTheAir(&part);
+    [key appendFormat:@"|air:%lu:%.0f", (unsigned long)air, part * 50];
+  }
   for (NSDictionary* e in _host.extensions) [key appendFormat:@"|%@:%@", e[@"id"], e[@"pinned"]];
   [key appendFormat:@"|update:%@:%d", TsubasaUpdateReady(), TsubasaWhatsNew()];
   [key appendFormat:@"|shows:%@", [[NSUserDefaults.standardUserDefaults arrayForKey:@"TsubasaBarHidden"] componentsJoinedByString:@","]];
@@ -1238,7 +1260,13 @@ NSMenu* TsubasaBarItemsMenu(void) {
   _rightWidth = x > 2 ? x : 0;  // nothing chosen: no group
   // The downloads ring: overall progress of what's in progress.
   double done = 0, count = 0;
-  for (NSDictionary* d in _host.downloads) {
+  const BOOL ours = TsubasaDownloadsOn(_host);
+  if (ours) {
+    double part = 0;
+    count = TsubasaDownloadsInTheAir(&part);
+    done = std::max(0.05, part) * count;
+  }
+  for (NSDictionary* d in ours ? @[] : _host.downloads) {
     if ([d[@"state"] intValue] == 0) {
       done += std::max(0.05, [d[@"progress"] doubleValue]);
       count += 1;
@@ -3954,6 +3982,14 @@ static void TsubasaSpringScale(NSView* v, CGFloat scale, CGFloat stiffness, CGFl
 }
 
 - (CGFloat)fillDownloads:(NSView*)root {
+  if (TsubasaDownloadsOn(_host)) {
+    root.frameSize = NSMakeSize(368, 10);
+    __weak TsubasaBar* me = self;
+    return TsubasaFillDownloadsGlance(_host, root, ^{ [me closePopover]; }, ^{
+      TsubasaBar* bar = me;
+      if (bar->_popover.shown && bar->_popoverKind == 4) [bar fillPopover:4];
+    });
+  }
   const CGFloat W = 340;
   root.frameSize = NSMakeSize(W, 10);
   CGFloat y = 12;
@@ -3970,6 +4006,9 @@ static void TsubasaSpringScale(NSView* v, CGFloat scale, CGFloat stiffness, CGFl
   for (NSDictionary* d in [list subarrayWithRange:NSMakeRange(0, std::min<NSUInteger>(list.count, 8))]) {
     const uint32_t did = [d[@"id"] unsignedIntValue];
     const int state = [d[@"state"] intValue];
+    // Held back until the person says it may land; or on its way, to be paused.
+    const BOOL held = [d[@"held"] intValue] != 0, paused = [d[@"paused"] boolValue], more = state == 0 && d[@"held"];
+    const CGFloat words = W - 12 - 42 - 44 - (more ? 28 : 0);
     TsubasaControl* row = [[TsubasaControl alloc] initWithFrame:NSMakeRect(6, y, W - 12, 44)];
     row.hoverFill = [NSColor.labelColor colorWithAlphaComponent:0.07];
     row.pressScale = 0.985;
@@ -3978,11 +4017,11 @@ static void TsubasaSpringScale(NSView* v, CGFloat scale, CGFloat stiffness, CGFl
                                        state == 2 ? NSColor.systemRedColor : NSColor.secondaryLabelColor);
     icon.frame = NSMakeRect(8, 8, 26, 28);
     NSTextField* name = TsubasaLabel(d[@"name"] ?: @"", TsubasaFont(12.5, NSFontWeightMedium), NSColor.labelColor);
-    name.frame = NSMakeRect(42, 5, W - 12 - 42 - 44, 17);
+    name.frame = NSMakeRect(42, 5, words, 17);
     [row addSubview:icon];
     [row addSubview:name];
-    if (state == 0) {
-      NSView* track = [[NSView alloc] initWithFrame:NSMakeRect(42, 27, W - 12 - 42 - 44, 4)];
+    if (state == 0 && !held) {
+      NSView* track = [[NSView alloc] initWithFrame:NSMakeRect(42, 27, words, 4)];
       track.wantsLayer = YES;
       track.layer.cornerRadius = 2;
       track.layer.backgroundColor = [NSColor.labelColor colorWithAlphaComponent:0.1].CGColor;
@@ -3994,14 +4033,14 @@ static void TsubasaSpringScale(NSView* v, CGFloat scale, CGFloat stiffness, CGFl
       [row addSubview:track];
     } else {
       // A download Apple Intelligence named says what it was called.
-      NSString* detailText = d[@"detail"] ?: @"";
+      NSString* detailText = held ? ([d[@"held"] intValue] == 2 ? @"Its connection wasn’t secure. Keep it?" : @"It could harm the Mac. Keep it?") : d[@"detail"] ?: @"";
       if ([d[@"was"] isKindOfClass:NSString.class]) {
         detailText = detailText.length ? [NSString stringWithFormat:@"%@ · was %@", detailText, d[@"was"]] : [@"was " stringByAppendingString:d[@"was"]];
       }
       NSTextField* detail = TsubasaLabel(detailText, TsubasaFont(11, NSFontWeightRegular), NSColor.secondaryLabelColor);
       detail.lineBreakMode = NSLineBreakByTruncatingMiddle;
       detail.toolTip = d[@"was"] ? [@"Named by Apple Intelligence. It was " stringByAppendingString:d[@"was"]] : nil;
-      detail.frame = NSMakeRect(42, 23, W - 12 - 42 - 44, 15);
+      detail.frame = NSMakeRect(42, 23, words, 15);
       [row addSubview:detail];
     }
     // Cancel while it runs; show in Finder when it's done.
@@ -4017,6 +4056,17 @@ static void TsubasaSpringScale(NSView* v, CGFloat scale, CGFloat stiffness, CGFl
       [weak.host download:did action:state == 0 ? 2 : state == 1 ? 1 : 3];
     };
     [row addSubview:act];
+    if (more) {
+      TsubasaControl* also = [[TsubasaControl alloc] initWithFrame:NSOffsetRect(act.frame, -28, 0)];
+      also.cornerRadius = 13;
+      also.hoverFill = act.hoverFill;
+      NSImageView* i = TsubasaSymbolView(held ? @"checkmark" : paused ? @"play.fill" : @"pause.fill", 11, NSFontWeightSemibold, NSColor.secondaryLabelColor);
+      i.frame = also.bounds;
+      [also addSubview:i];
+      also.toolTip = held ? @"Keep it" : paused ? @"Resume" : @"Pause";
+      also.action = ^(TsubasaControl*) { [weak.host download:did action:held ? 6 : paused ? 5 : 4]; };
+      [row addSubview:also];
+    }
     row.action = ^(TsubasaControl*) {
       [weak.host download:did action:0];
     };

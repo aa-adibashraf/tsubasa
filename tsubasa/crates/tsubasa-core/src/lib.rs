@@ -6,6 +6,7 @@
 pub mod anim;
 pub mod applepw;
 pub mod cleanlink;
+pub mod downloads;
 pub mod import;
 pub mod keymap;
 pub mod layout;

@@ -124,7 +124,8 @@ typedef uint64_t TsubasaTab;
 // A picture of the tab's page, about `size` points, for the switcher,
 // Overview and hover previews. Call `done` on the main thread (nil if none).
 - (void)tsubasaSnapshotTab:(TsubasaTab)tab size:(NSSize)size done:(void (^)(NSImage* _Nullable image))done;
-// Downloads: 0 open, 1 show in Finder, 2 cancel, 3 remove from the list.
+// Downloads: 0 open, 1 show in Finder, 2 cancel, 3 remove from the list, 4 pause, 5 go on (one that's
+// paused, or failed and says it `resumes`), 6 keep one that's `held`.
 - (void)tsubasaDownload:(uint32_t)download action:(uint32_t)action;
 // Extensions: 0 run on the focused page, 1 pin to the tab bar, 2 unpin,
 // 3 open the extensions page, 4 open the Chrome Web Store.
@@ -263,8 +264,20 @@ API_AVAILABLE(macos(14.0))
 // (NSNumber 0–1, or -1 when unknown), @"state" (NSNumber 0 in progress,
 // 1 done, 2 failed or cancelled), @"detail" (e.g. "3.1 MB of 12 MB"), and
 // optionally @"url" (where it came from), @"mime" and @"page" (the title of
-// the page it was downloaded from): Tsubasa may name it from them.
+// the page it was downloaded from): Tsubasa may name it from them. And what the browser knows of it:
+// @"got", @"size" (bytes; -1 unknown), @"speed" (bytes a second), @"left" (seconds; -1 unknown),
+// @"paused", @"resumes" (failed, but can go on), @"path" (the file, or where it's to be), @"half" (what's
+// there of it so far), @"asked" (the person chose where), @"began" and @"ended" (since 1970; 0 not yet),
+// @"from" (the page's address), @"partition" (whose logins), @"why" (a failure, in words; empty when it
+// was cancelled) and @"held" (NSNumber: it's all here, or will be, but isn't let through until the person
+// says so: 1 it could be dangerous, 2 its connection wasn't secure).
 - (void)setDownloads:(NSArray<NSDictionary<NSString*, id>*>*)downloads;
+// Where a file the browser is about to save goes, by the folder and the rules set in Tsubasa (made if it
+// isn't there); nil for the browser's own. `file`: @"url", @"from" (the page's address), @"mime", @"name".
+- (nullable NSString*)folderForDownload:(NSDictionary<NSString*, NSString*>*)file;
+// The page menu's Download Link, Video and Audio: NO when it's to be the browser's (a private window, a
+// link that isn't as secure as its page). With `start`, it's begun.
+- (BOOL)downloadURL:(NSString*)url fromTab:(TsubasaTab)tab start:(BOOL)start;
 // Extensions with actions. Each: @"id", @"name", @"icon" (NSImage, optional),
 // @"pinned" (NSNumber BOOL).
 - (void)setExtensions:(NSArray<NSDictionary<NSString*, id>*>*)extensions;

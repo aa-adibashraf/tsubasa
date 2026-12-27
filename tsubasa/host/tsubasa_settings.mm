@@ -164,7 +164,7 @@ static NSString* HostOrURL(NSString* url) {
   _history = [NSMutableArray array];
   _sections = [self makeSections];
   // General, Spaces and Layout; then what Tsubasa does on the web; About on its own at the end.
-  _sideRows = @[ @0, @1, @2, @"On the web", @3, @4, @8, @5, @6, @"", @7 ];
+  _sideRows = @[ @0, @1, @2, @"On the web", @3, @4, @9, @8, @5, @6, @"", @7 ];
   return self;
 }
 
@@ -342,6 +342,7 @@ static NSString* HostOrURL(NSString* url) {
     @"Boosts" : @"Your own changes to sites, seen only in your Tsubasa. Each keeps what it's for, so an agent can repair it when the site changes.",
     @"Agents" : @"Your coding agents can use Tsubasa: they work in their own space, in the background, signed in as you.",
     @"Memory" : @"What you read, kept on this Mac for you: go back to it, search it, see what changed.",
+    @"Downloads" : @"How files come down, how many at once and how fast, and where each kind goes.",
     @"About" : @"Pages side by side on a strip. Built on ungoogled-chromium.",
   };
 
@@ -435,19 +436,6 @@ static NSString* HostOrURL(NSString* url) {
                          }] ]],
       [me group:@"Web"
              rows:[me webRows]],
-      [me group:@"Downloads"
-             rows:@[ [me row:@"Name downloads with Apple Intelligence"
-                          detail:TsubasaCanNameDownloads()
-                                     ? @"A finished download gets a short name from its page and its own name, made on this Mac."
-                                     : @"Needs Apple Intelligence on, on this Mac (macOS 26 or later)."
-                           words:@"downloads name rename apple intelligence ai file"
-                         control:^NSView* {
-                           NSSwitch* sw = static_cast<NSSwitch*>([me toggle:s.ai_names != 0 change:^(BOOL on) {
-                             [me set:12 to:on];
-                           }]);
-                           sw.enabled = TsubasaCanNameDownloads();
-                           return sw;
-                         }] ]],
       [me group:@"Look"
              rows:@[ [me row:@"App icon"
                           detail:@"Shown in the Dock while Tsubasa is open."
@@ -1228,9 +1216,154 @@ static NSString* HostOrURL(NSString* url) {
                                    }] ]]];
     return groups;
   });
-  NSArray<TsubasaSettingSection*>* all = @[ general, spaces, layout, links, passwords, boosts, agents, about, memory ];
+  // Downloads (tsubasa_downloads.mm); last, as Memory is, for the numbers' sake.
+  TsubasaSettingSection* downloads = section(@"Downloads", @"arrow.down.circle.fill", NSColor.systemCyanColor, ^NSArray* { return [weak downloadGroups]; });
+  NSArray<TsubasaSettingSection*>* all = @[ general, spaces, layout, links, passwords, boosts, agents, about, memory, downloads ];
   for (TsubasaSettingSection* x in all) x.detail = details[x.name];
   return all;
+}
+
+// Settings › Downloads: the engine's own settings (tsubasa_flights.h), kept with its list.
+- (NSArray*)downloadGroups {
+  __weak TsubasaSettingsWindow* weak = self;
+  TsubasaSettingsWindow* me = self;
+  TsubasaSettings s;
+  tsubasa_core_settings(_host.core, &s);
+  auto number = ^(NSString* key) {
+    id v = TsubasaDownloadsSetting(key);
+    return [v isKindOfClass:NSNumber.class] ? [v doubleValue] : 0.0;
+  };
+  // A switch for a setting that's on unless it was turned off, or off unless it was turned on.
+  auto flag = ^NSView* (NSString* key, BOOL usually) {
+    id v = TsubasaDownloadsSetting(key);
+    return [me toggle:v ? [v boolValue] : usually change:^(BOOL on) { TsubasaSetDownloadsSetting(key, @(on)); }];
+  };
+  auto pick = ^NSView* (NSString* key, NSArray<NSNumber*>* values, NSArray<NSString*>* titles) {
+    NSMutableArray<NSNumber*>* v = [values mutableCopy];
+    NSMutableArray<NSString*>* t = [titles mutableCopy];
+    const double now = number(key);
+    NSUInteger at = [v indexOfObject:@(now)];
+    if (at == NSNotFound) {
+      // One set in the Downloads view that isn't a round number.
+      [v addObject:@(now)];
+      [t addObject:[key.lowercaseString hasSuffix:@"limit"] ? [NSString stringWithFormat:@"%g MB/s", now / 1e6] : [NSString stringWithFormat:@"%g", now]];
+      at = v.count - 1;
+    }
+    return [me menu:t selected:static_cast<NSInteger>(at) change:^(NSInteger i) { TsubasaSetDownloadsSetting(key, v[static_cast<NSUInteger>(i)]); }];
+  };
+  auto folder = ^(void (^chosen)(NSString* path)) {
+    NSOpenPanel* p = [NSOpenPanel openPanel];
+    p.canChooseDirectories = p.canCreateDirectories = YES;
+    p.canChooseFiles = NO;
+    p.prompt = @"Choose";
+    [p beginSheetModalForWindow:me->_window completionHandler:^(NSModalResponse r) {
+      if (r == NSModalResponseOK) chosen(p.URL.path);
+    }];
+  };
+  auto hour = ^NSView* (NSString* key) {
+    NSMutableArray* titles = [NSMutableArray array];
+    for (int i = 0; i < 48; ++i) [titles addObject:[NSString stringWithFormat:@"%02d:%02d", i / 2, i % 2 * 30]];
+    return [me menu:titles selected:std::clamp(static_cast<NSInteger>(number(key) / 30), NSInteger{0}, NSInteger{47}) change:^(NSInteger i) { TsubasaSetDownloadsSetting(key, @(i * 30)); }];
+  };
+  NSMutableArray* groups = [NSMutableArray array];
+  [groups addObject:[me group:@"How they come down" rows:@[
+    [me row:@"Connections for each file" detail:@"A large file comes down in parts, several at once. More isn’t always faster, and some servers mind."
+      words:@"downloads connections parallel segments parts speed wings" control:^NSView* { return pick(@"wings", @[ @1, @2, @4, @6, @8, @12, @16 ], @[ @"1", @"2", @"4", @"6", @"8", @"12", @"16" ]); }],
+    [me row:@"Files at once" detail:@"The rest wait their turn on the wire." words:@"downloads queue simultaneous at once many"
+      control:^NSView* { return pick(@"most", @[ @1, @2, @3, @5, @8, @12, @20 ], @[ @"1", @"2", @"3", @"5", @"8", @"12", @"20" ]); }],
+    [me row:@"Take large downloads over from the page" detail:@"One you start on a page comes down Tsubasa’s way: in parts, and it can be paused and picked up again. Only when its server can send parts."
+      words:@"downloads take over browser chrome accelerate resume" control:^NSView* { return flag(@"takeOver", YES); }],
+    [me row:@"Carry on after a restart" detail:nil words:@"downloads resume restart launch continue" control:^NSView* { return flag(@"carryOn", YES); }],
+  ]]];
+  [groups addObject:[me group:@"How fast, and when" rows:@[
+    [me row:@"Speed limit" detail:@"For all of them together." words:@"downloads speed limit throttle bandwidth slow"
+      control:^NSView* { return pick(@"limit", @[ @0, @500000, @1000000, @2000000, @5000000, @10000000, @25000000 ], @[ @"None", @"0.5 MB/s", @"1 MB/s", @"2 MB/s", @"5 MB/s", @"10 MB/s", @"25 MB/s" ]); }],
+    [me row:@"Only at certain hours" detail:@"Outside them, downloads wait. One you start with “Start now” doesn’t." words:@"downloads schedule hours night quiet time"
+      control:^NSView* { return HStack(@[ hour(@"from"), hour(@"to"), flag(@"hours", NO) ]); }],
+    [me row:@"Wait while on a hotspot" detail:@"Your phone’s, or another network that says it costs." words:@"downloads hotspot tether metered mobile data" control:^NSView* { return flag(@"hotspot", NO); }],
+  ]]];
+  NSString* usual = TsubasaDownloadsSetting(@"folder");
+  if (![usual isKindOfClass:NSString.class]) usual = @"";
+  NSMutableArray* where = [NSMutableArray arrayWithObject:[me row:@"The usual folder" detail:nil words:@"downloads folder location where save directory" control:^NSView* {
+    return [me menu:@[ usual.length ? usual.lastPathComponent : @"Downloads", @"Choose…", @"Downloads (as macOS has it)" ] selected:0 change:^(NSInteger i) {
+      if (i == 1) folder(^(NSString* path) {
+        TsubasaSetDownloadsSetting(@"folder", path);
+        [weak rebuild];
+      });
+      if (i == 2) TsubasaSetDownloadsSetting(@"folder", nil);
+      if (i) [weak rebuild];
+    }];
+  }]];
+  NSArray* rules = TsubasaDownloadsSetting(@"rules");
+  if (![rules isKindOfClass:NSArray.class]) rules = @[];
+  // Sets, or with nil drops, the rule for `match`. Sites come before kinds: the first that fits counts.
+  auto set = ^(NSString* match, NSString* path) {
+    NSMutableArray* next = [NSMutableArray array];
+    for (NSDictionary* r in rules) {
+      if (![r[@"match"] isEqual:match]) [next addObject:r];
+    }
+    if (path) [next insertObject:@{@"match" : match, @"folder" : path} atIndex:[match hasPrefix:@"kind:"] ? next.count : 0];
+    TsubasaSetDownloadsSetting(@"rules", next);
+    [weak rebuild];
+  };
+  NSArray* kinds = @[ @[ @"picture", @"Pictures" ], @[ @"film", @"Films" ], @[ @"music", @"Music" ], @[ @"paper", @"Documents" ], @[ @"archive", @"Archives" ], @[ @"app", @"Apps" ] ];
+  for (NSArray* k in kinds) {
+    NSString *match = [@"kind:" stringByAppendingString:k[0]], *now = nil;
+    for (NSDictionary* r in rules) {
+      if ([r[@"match"] isEqual:match]) now = r[@"folder"];
+    }
+    [where addObject:[me row:k[1] detail:nil words:[@"downloads folder rule kind " stringByAppendingString:k[1]] control:^NSView* {
+      return [me menu:now ? @[ now.lastPathComponent, @"Choose…", @"The usual folder" ] : @[ @"The usual folder", @"Choose…" ] selected:0 change:^(NSInteger i) {
+        if (i == 1) {
+          folder(^(NSString* path) { set(match, path); });
+          [weak rebuild];
+        }
+        if (i == 2) set(match, nil);
+      }];
+    }]];
+  }
+  for (NSDictionary* r in rules) {
+    NSString* match = r[@"match"];
+    if (![match isKindOfClass:NSString.class] || [match hasPrefix:@"kind:"]) continue;
+    [where addObject:[me row:[@"From " stringByAppendingString:match] detail:[@"To " stringByAppendingString:[r[@"folder"] stringByAbbreviatingWithTildeInPath]] words:[@"downloads folder rule site " stringByAppendingString:match] control:^NSView* {
+      return [me button:@"Remove" press:^(NSButton*) { set(match, nil); }];
+    }]];
+  }
+  [where addObject:[me row:@"A folder for a site’s files" detail:@"A site (github.com), or an extension (*.psd)." words:@"downloads folder rule site extension add" control:^NSView* {
+    NSTextField* field = [NSTextField textFieldWithString:@""];
+    field.controlSize = NSControlSizeSmall;
+    field.font = TsubasaFont(12.5, NSFontWeightRegular);
+    field.bezelStyle = NSTextFieldRoundedBezel;
+    field.placeholderString = @"github.com";
+    field.frameSize = NSMakeSize(170, 22);
+    field.target = [me action:^(NSTextField* from) {
+      NSString* t = [from.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].lowercaseString;
+      if (!t.length) return;
+      if (![t hasPrefix:@"*."]) {
+        t = [NSURL URLWithString:[t containsString:@"://"] ? t : [@"https://" stringByAppendingString:t]].host;
+        if ([t hasPrefix:@"www."]) t = [t substringFromIndex:4];
+        if (![t containsString:@"."]) return NSBeep();
+      }
+      folder(^(NSString* path) { set(t, path); });
+    }];
+    field.action = @selector(fire:);
+    return field;
+  }]];
+  [groups addObject:[me group:@"Where they go" rows:where]];
+  [groups addObject:[me group:@"When one has landed" rows:@[
+    [me row:@"Tell me" detail:@"A notification, when you’re in another app." words:@"downloads notification notify done finished" control:^NSView* { return flag(@"notify", YES); }],
+    [me row:@"Unpack archives" detail:@"With Archive Utility, beside the archive." words:@"downloads unzip unpack extract archive zip" control:^NSView* { return flag(@"unpack", NO); }],
+    [me row:@"Name downloads with Apple Intelligence"
+          detail:TsubasaCanNameDownloads() ? @"A finished download gets a short name from its page and its own name, made on this Mac."
+                                           : @"Needs Apple Intelligence on, on this Mac (macOS 26 or later)."
+           words:@"downloads name rename apple intelligence ai file"
+         control:^NSView* {
+           NSSwitch* sw = static_cast<NSSwitch*>([me toggle:s.ai_names != 0 change:^(BOOL on) { [me set:12 to:on]; }]);
+           sw.enabled = TsubasaCanNameDownloads();
+           return sw;
+         }],
+  ]]];
+  return groups;
 }
 
 // One row each for what the bar's right group can show (also a right-click on the group).
@@ -2076,10 +2209,10 @@ static NSString* HostOrURL(NSString* url) {
 
 - (void)show:(int)tab {
   if (!_window) [self build];
-  // 0 this space, 1 layout, 2 behaviour (the old tabs' numbers), 3 passwords, 4 boosts, 5 about, 6 memory.
-  const NSInteger sections[] = {1, 2, 0, 4, 5, 7, 8};
+  // 0 this space, 1 layout, 2 behaviour (the old tabs' numbers), 3 passwords, 4 boosts, 5 about, 6 memory, 7 downloads.
+  const NSInteger sections[] = {1, 2, 0, 4, 5, 7, 8, 9};
   _search.stringValue = @"";
-  [self select:sections[std::clamp(tab, 0, 6)]];
+  [self select:sections[std::clamp(tab, 0, 7)]];
   NSWindow* host = _host.window;
   const NSRect hf = host.frame;
   if (!_window.visible) {

@@ -42,6 +42,7 @@ few lines: keep it that way.
   puts it back (leaving mobile reloads the page).
 - `wait 800` · `wait "Order placed"` · `wait gone "Loading"`: until the page says it (or stops)
 - `download <ref | url>`: clicks the download and waits; answers with the file's path
+- `downloads …`: large files, or several, in the background (below)
 - `history [words]`: pages the person has visited (newest first)
 - `open --peek <url>`: shows the person a page in Peek over what they're looking at. Only when they
   asked to see something; for work, `open` (a real page in the Agents space).
@@ -77,6 +78,25 @@ Tsubasa checks it from then on by itself (no agent, no tokens) and notifies them
    what it says; a rule that finds nothing is refused.
 3. Tell the person what you're watching and what it says now. `tsubasa watches` lists them;
    `tsubasa unwatch w12` stops one.
+
+## Downloads
+
+`download` is for one small file you need now: it clicks and waits. For large files, several, or ones for
+the person, use Tsubasa's own downloads: several connections a file, and they go on after a dropped line
+or a restart.
+
+- `tsubasa downloads add e12 e15` (links or pictures on your page) or `downloads add <url>…`: answers in a
+  few seconds with a line each, `d12 3% ubuntu.iso · 150 MB of 5 GB · 31 MB/s · 2 min left`; they come down
+  by themselves from there, with the page's logins. `--sum <checksum>` checks the file against the one the
+  site gives (use it when there is one), `--name <name>` names it, `--at 02:00` starts it then.
+- `downloads wait` waits for those you just added (`downloads wait d12 300`: that one, 5 minutes at most;
+  10 without a number) and answers with each file's path. Don't poll the list. If the person only wants the
+  file, don't wait at all: say it's on its way, and Tsubasa tells them when it has landed.
+- `downloads` lists them, what's coming first; `downloads <words>` finds one. `(the person's)` marks theirs.
+- `downloads pause d12` · `resume d12` · `cancel d12` (what has come of it goes too), or `all`. Pause or
+  resume the person's only when they ask; cancelling theirs is refused.
+- One that's `held back` isn't yours to keep: tell the person why, they decide in Downloads (⌥⌘L).
+- A link that only works by a click (a form, a `blob:`): `download <ref>`.
 
 ## Boosts: changing a site for the person
 
