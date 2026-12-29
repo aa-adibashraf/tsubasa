@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tsubasa-core", "crates/tsubasa-cli"]
+members = ["crates/tsubasa-core", "crates/tsubasa-cli", "crates/tsubasa-win"]
 
 [workspace.package]
 edition = "2024"

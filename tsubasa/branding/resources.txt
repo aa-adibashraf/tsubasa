@@ -36,3 +36,11 @@ generated/product_icon/32x32.png chrome/app/theme/default_100_percent/chromium/l
 
 mac/Assets.car chrome/app/theme/chromium/mac/Assets.car
 mac/app.icns chrome/app/theme/chromium/mac/app.icns
+
+win/app.ico chrome/app/theme/chromium/win/chromium.ico
+win/page.ico chrome/app/theme/chromium/win/chromium_doc.ico
+win/pdf.ico chrome/app/theme/chromium/win/chromium_pdf.ico
+win/app.ico chrome/installer/setup/setup.ico
+win/app.ico chrome/installer/mini_installer/mini_installer.ico
+win/Logo.png chrome/app/theme/chromium/win/tiles/Logo.png
+win/SmallLogo.png chrome/app/theme/chromium/win/tiles/SmallLogo.png

@@ -1157,6 +1157,7 @@ mod tests {
                 0o600
             );
         }
+        drop(d);  // Windows deletes no file that's open.
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

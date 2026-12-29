@@ -684,6 +684,8 @@ pub struct Model {
     next_id: u64,
     /// The browser's memory as last measured (MB); None until it is.
     pub measured_mb: Option<u32>,
+    /// Commands this browser can't do: not listed, and their keys go on to the page.
+    pub without: Vec<crate::panel::Cmd>,
 }
 
 impl Model {
@@ -704,6 +706,7 @@ impl Model {
             archive: Vec::new(),
             next_id,
             measured_mb: None,
+            without: Vec::new(),
         };
         for s in &mut m.spaces {
             s.normalise();

@@ -1,0 +1,11 @@
+{
+  "name": "Tsubasa Translate",
+  "description": "Translates pages on this computer. Their text goes nowhere.",
+  "version": "1.0",
+  "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsbB2eTdCKt6qqyQIVV44Lz+UYitQPeEMoLzcfvH0fupXi+xIWiVqE1UkaS54WtJeA28xjA/bqISbSvmUNUgzb2M62EVPIczF3NWQDAO0oP9MaQJl9tGpMzzdyc/UOy58X6ONQCIuxqyClwMRVqIN2Q+dW9yHNJnv6F8whyPfiq3+mB908GSP9+U6x5/6A5rAIMcRIsmEqR6m3/DWuLEF1Rt/Y5DJZo6p60JdOsDpeNylzcKww/Dp/mhCop9rey8RRciNygl3LDDSEH49xYb7ux6/6Rd13ttWZXPNS0o0gq4ltns74G1XNoI4RAGtASs4pXemwowWr+JU1/AnnLrjPwIDAQAB",
+  "host_permissions": [ "https://storage.googleapis.com/moz-fx-translations-data--303e-prod-translations-data/*" ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'"
+  }
+}

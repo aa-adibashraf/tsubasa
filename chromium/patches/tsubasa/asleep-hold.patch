@@ -6,7 +6,7 @@ Index: src/chrome/browser/resource_coordinator/tab_lifecycle_unit.cc
  #include "chrome/browser/ui/tabs/tab_change_type.h"
  #include "chrome/browser/ui/tabs/tab_strip_model.h"
  #include "chrome/browser/web_applications/web_app_tab_helper.h"
-+#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +#include "content/public/browser/tsubasa_ca_context_mac.h"
 +#endif
  #include "components/device_event_log/device_event_log.h"
@@ -16,7 +16,7 @@ Index: src/chrome/browser/resource_coordinator/tab_lifecycle_unit.cc
  }
  
  bool TabLifecycleUnitSource::TabLifecycleUnit::MaybeLoad() {
-+#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +  // Tsubasa: its asleep pages wake when Tsubasa says (Settings › Asleep pages wake: When clicked
 +  // keeps one asleep while it's only switched to). Activating a discarded tab would load it here.
 +  // The page stays marked discarded until it loads (DidStartLoading).

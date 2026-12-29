@@ -12,6 +12,7 @@ Everything that makes the Helium build show up as Tsubasa, apart from the code p
 | `logo.svg` | The small monochrome mark (three feathers) for Chromium's vector icons and wordmarks. Still the placeholder: it doesn't follow the wing yet. |
 | `icon.json` | The macOS 26 app icon's layout (Icon Composer): the blue fill, then `icons/art/sky.png` as one flat full-bleed layer (no glass, no shadow); macOS rounds it. |
 | `make.py` | Builds everything in `out/`: app icon PNGs from `icons/art/sky.png`, product logos and wordmarks from `logo.svg` (Geist, SIL OFL), Chromium vector icons, and the macOS `AppIcon.icon`, `Assets.car` and `app.icns` (through Chromium's `tools/mac/icons/compile_car.py`, Xcode 26's actool). |
+| `win.py` | Windows' icons (`out/win/`: the app, a web page, a PDF, the Start menu's tiles) from `icons/sky.png`, with Pillow. |
 | `out/` | The generated files, kept in the repo so a build doesn't need Xcode's actool. |
 | `resources.txt` | Where each file in `out/` goes in Chromium's `src` (the branding part of Helium's `helium_resources.txt`). |
 | `apply.sh <src>` | Copies them in. Run after `he setup` or `he resources`, which put Helium's back. |

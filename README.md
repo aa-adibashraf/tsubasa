@@ -66,6 +66,28 @@ Chromium version.
 (`com.adibashraf.tsubasa`), the update feed and its key (`chromium/package.sh`,
 `chromium/sparkle-public-key.txt`), and the name and icons, so it isn't mistaken for Tsubasa.
 
+## Windows
+
+There's a Windows version too: the same Rust core under an interface of its own (Rust, Direct2D and
+DirectComposition, in [`tsubasa/crates/tsubasa-win`](tsubasa/crates/tsubasa-win)). It's new and
+less tried than the Mac's. It doesn't have what depends on macOS (Apple Passwords, Touch ID, Sign in
+with Apple, titles by Apple Intelligence) nor the Mac's downloads view, and it doesn't update itself.
+
+**Download:** `TsubasaSetup.exe`, for 64-bit Windows, is with the
+[releases](https://github.com/aa-adibashraf/tsubasa/releases) named "Tsubasa for Windows". Run a newer
+one to update.
+
+```powershell
+# The interface alone, over WebView2 (minutes; needs Rust and MinGW-w64)
+powershell -ExecutionPolicy Bypass -File tsubasa\scripts\win.ps1 run
+
+# The browser, with Chromium (most of a day the first time; needs Visual Studio and 120 GB)
+powershell -ExecutionPolicy Bypass -File chromium\ungoogled-build-win.ps1 -Root D:\tsubasa-chromium
+```
+
+[`tsubasa/docs/handoff-windows.md`](tsubasa/docs/handoff-windows.md) covers how it's put together,
+what's been checked and what's left.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Contributions are accepted under the same terms as the rest

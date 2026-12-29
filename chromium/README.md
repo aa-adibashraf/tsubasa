@@ -31,6 +31,27 @@ any script at another tree, such as a new Chromium version prepared beside the c
 | `hidden-chrome` | Chrome's own tab strip, covered by Tsubasa's window, isn't laid out or painted, and the window's title waits until page switching settles: with many pages, both were done on every switch. |
 | `extension-signin` | Extensions' sign-ins (`identity.launchWebAuthFlow`) with the real redirect address, which ungoogled's domain substitution rewrites. |
 | `test-offscreen` | With `TSUBASA_TEST_OFFSCREEN` set, no window can leave the bench display (below). |
+| `windows-host` | Tsubasa on Windows (last in `series`): `page_host_win.{h,cc}` (Tsubasa's window, `tsubasa_win.dll`, over a never-shown browser whose tabs it shows; each page in a frameless widget whose window goes into Tsubasa's column), `tsubasa_win.h`, Tsubasa's `BUILD.gn` split into macOS and Windows source sets, and the two hooks (`chrome_browser_main.cc`, `ui/tabs/BUILD.gn`). What the interface asks of it beyond that: `extras_win` (`tsubasa/docs/windows-extras.md`), `media_win`, `importer_win`, `shield_win`. See `tsubasa/docs/handoff-windows.md`. |
+
+## Windows
+
+`chromium/ungoogled-build-win.ps1` clones ungoogled-chromium-windows (Chromium 159; for 158,
+`patches/chromium-158` has the versions of the patches that differ), appends this `series` to its own,
+puts in Tsubasa's name and icons (below), runs its `build.py`, puts `tsubasa_win.dll` and
+`tsubasa.exe` beside `chrome.exe`, and makes the installer. Needs Visual
+Studio 2022's C++ tools and about 120 GB, on a fast disk if there is one (linking `chrome.dll` reads
+all of it). The interface itself is `tsubasa/crates/tsubasa-win` (`tsubasa/scripts/win.ps1`): a
+change to it alone needs only its DLL copied again.
+
+`chromium/installer-win.ps1` makes `TsubasaSetup.exe` from a built tree: Chromium's own installer, with
+Tsubasa's files (`chrome.release`) and an identity of its own (`install_static/chromium_install_modes.h`:
+`TsubasaHTM`, `%LOCALAPPDATA%\Tsubasa`), so it never shares a folder, a profile or a default-browser
+entry with another Chromium. It installs for one person, without an administrator, and shows up in
+Settings > Apps > Default apps; run a newer one to update: it asks for Tsubasa to be closed, and opens
+it when it's done (`--do-not-launch-chrome` does neither, and shows nothing). It isn't signed.
+
+After editing the Chromium tree, `python chromium/sync-windows-patch.py <src>` writes the edits back
+to `patches/tsubasa/windows-host.patch` (`--save-base <file>` before a Chromium file's first edit).
 
 ## Outside the patches
 
@@ -47,8 +68,15 @@ these in place):
 3. **Built-in extensions.** These aren't compiled in. `chrome/browser/tsubasa/builtin_extensions.mm`
    loads them as component extensions from the app's `Contents/Resources/tsubasa-extensions/`, or,
    for a dev build, from `$TSUBASA_EXTENSIONS_DIR` (`ug run` sets it to
-   `$TSUBASA_WORK/chromium/tsubasa-extensions`):
+   `$TSUBASA_WORK/chromium/tsubasa-extensions`). On Windows, `builtin_extensions_win.cc` loads
+   `webstore`, `pip` and `translate` from `tsubasa-extensions` beside `chrome.dll` (no uBlock: the
+   shield does that):
    - `webstore/` and `pip/`: this repo's `chromium/extensions/`. Link them into the folder.
+   - `translate/` (Windows only; the Mac has Apple's translator): the same, page translation on
+     this computer. Its engine is Firefox's (`bergamot-translator.js` from
+     `toolkit/components/translations` in Firefox's source, the `.wasm` from Mozilla's
+     `translations-wasm-v2` list or its predecessor; take both of the same release when updating).
+     An extension built in needs its id in `component_extensions_allowlist/allowlist.cc`.
    - `ublock/`: uBlock Origin (GPL-3.0), a release of imputnet's fork, with the filter lists'
      update addresses pointing at uBlock's own sources. Keep the manifest's `key` when updating it,
      so the id stays the same. It's optional: without it, the app ships without an ad blocker.

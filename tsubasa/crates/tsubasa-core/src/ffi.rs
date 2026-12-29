@@ -32,6 +32,7 @@ pub struct TsubasaRgb {
 fn rgb(c: [f32; 3]) -> TsubasaRgb { TsubasaRgb { r: c[0], g: c[1], b: c[2] } }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct TsubasaLook {
     pub gap: f32,
     pub pad: f32,
@@ -566,6 +567,17 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
     // SAFETY: a valid pointer from the caller.
     unsafe { out.write(TsubasaCommand { kind, id, text, partition, title }) };
     kind
+}
+
+/// Commands this browser can't do, by name ("Rewind,CutOut", `panel::Cmd`'s): not listed in ⌘T, and
+/// their keys go on to the page. Each call replaces the last.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_core_without(p: *mut TsubasaCore, commands: *const c_char) {
+    if let Some(c) = core(p) {
+        let names: Vec<&str> = cstr(commands).unwrap_or("").split(',').map(str::trim).collect();
+        c.r.m.without = COMMANDS.iter().map(|x| x.cmd).filter(|x| names.contains(&format!("{x:?}").as_str())).collect();
+        c.r.changed = true;
+    }
 }
 
 /// ⇧⌘T: what the person closed last comes back.
@@ -2069,6 +2081,25 @@ pub unsafe extern "C" fn tsubasa_wallpaper_job(p: *mut TsubasaCore, w: u32, h: u
     Box::into_raw(Box::new(TsubasaWallpaperJob { theme, w: w.max(2), h: h.max(2), image }))
 }
 
+/// A dither cell for a screen of `scale` device pixels a point: the theme counts them in a Mac's
+/// (two a point), so on a coarser screen there are fewer to a cell, and it looks as fine as there.
+/// Bayer and noise cells stay whole pixels; a halftone keeps enough of them to draw a dot with.
+fn cell_at(d: &crate::model::Dither, scale: f32) -> f32 {
+    let c = d.cell * scale / 2.0;
+    if d.pattern == DitherPattern::Halftone { c.max(1.34) } else { c.round().max(1.0) }
+}
+
+/// The screen the job's wallpaper is for, in device pixels a point (without this, a Mac's two).
+/// Call it on a new job, before its plan.
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_wallpaper_scale(job: *mut TsubasaWallpaperJob, scale: f32) {
+    // SAFETY: a job from tsubasa_wallpaper_job, or null.
+    let Some(j) = (unsafe { job.as_mut() }) else { return };
+    if scale > 0.0 {
+        j.theme.dither.cell = cell_at(&j.theme.dither, scale);
+    }
+}
+
 /// How the view layer should keep a wallpaper, cheapest first that looks the same.
 #[repr(C)]
 #[derive(Default)]
@@ -2302,6 +2333,21 @@ mod tests {
         assert_eq!(plan_of(&t, true).kind, 0);
         t.source = Source::Gradient;
         assert_eq!(plan_of(&t, false).divide, 4);
+    }
+
+    #[test]
+    fn dither_cells_are_as_fine_on_any_screen() {
+        let mut d = Dither { on: true, pattern: DitherPattern::Bayer, palette: DitherPalette::Colour, cell: 2.0, contrast: 1.2, exposure: 0.0 };
+        // A point is a point: one pixel at 100%, two at 200% (a Mac's), never none.
+        assert_eq!((cell_at(&d, 1.0), cell_at(&d, 1.5), cell_at(&d, 2.0), cell_at(&d, 3.0)), (1.0, 2.0, 2.0, 3.0));
+        d.cell = 1.0;
+        assert_eq!(cell_at(&d, 1.0), 1.0);
+        d.cell = 6.0;
+        assert_eq!((cell_at(&d, 1.0), cell_at(&d, 2.0)), (3.0, 6.0));
+        d.pattern = DitherPattern::Halftone;
+        d.cell = 2.0;
+        assert_eq!(cell_at(&d, 2.0), 2.0);
+        assert!(cell_at(&d, 1.0) * 3.0 >= 4.0);
     }
 
     #[test]
