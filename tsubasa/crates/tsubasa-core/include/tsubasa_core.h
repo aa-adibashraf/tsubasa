@@ -143,7 +143,7 @@ enum {
                          // 23 bookmark the focused page (or take it away), 24 Reader
                          // on/off for it, 25 print it, 26 a new private window,
                          // 27 Rewind, 28 the next change on it, 29 cut a piece out of it, 30 no board here,
-                         // 31 the files the focused page links to, to pick from
+                         // 31 the files the focused page links to, to pick from, 32 the tour
   kTsubasaCmdOpenMini = 11, // text (may be empty): a new tab for the mini window
   // The History scope: pages from history matching text (empty: all), newest first, visited
   // before id (milliseconds since the Unix epoch; 0: now). Answer with tsubasa_core_panel_history

@@ -87,6 +87,7 @@ NS_ASSUME_NONNULL_BEGIN
 // tsubasaImportFrom:…): the sources found, and importing one. `spaces`: Arc's spaces and pinned
 // tabs (Tsubasa makes those). `done` gets a sentence saying what came in.
 - (void)importSources:(void (^)(NSArray<NSDictionary<NSString*, id>*>* sources))done;
+- (void)showTour;
 // The agent at work (tsubasa_agent.mm): nil when there's none; @"title" (its page), @"busy" (a
 // command running), @"needs" (a handoff's words), @"tab" (its page). The bar shows it.
 @property(readonly, nullable) NSDictionary<NSString*, id>* agentState;
@@ -215,6 +216,21 @@ NSMenu* TsubasaPagesMenu(id<TsubasaViewsHost> host, NSArray<NSNumber*>* tabs, vo
 NSMenu* TsubasaFolderMenu(id<TsubasaViewsHost> host, TsubasaId folder, NSView* _Nullable anchor);
 // Asks for a folder's name: a popover by `anchor`, else a sheet on the window.
 void TsubasaRenameFolder(id<TsubasaViewsHost> host, TsubasaId folder, NSView* _Nullable anchor);
+// The tour (tsubasa_tour.mm): the first minute in Tsubasa, over the whole screen. Tests: an act in one that has
+// no window ("open 1512 982 2", "step 1", "key cmd+t", "snap /path.png"), and how it stands.
+NSString* TsubasaTourTest(NSString* act);
+// On `browser`'s screen, over everything; `done` once it has gone back into that window. `aside`: a test's, on a
+// display of its own, without taking the keyboard. `sources` and `bring`: what other browsers have, brought over.
+void TsubasaShowTour(NSWindow* browser, BOOL aside, void (^sources)(void (^found)(NSArray<NSDictionary*>* sources)),
+                     void (^bring)(NSDictionary* source, void (^done)(NSString* summary)), BOOL (^isDefault)(void),
+                     void (^makeDefault)(void (^done)(void)), void (^done)(void));
+BOOL TsubasaTourShown(void);
+void TsubasaTourAnywhere(void);              // ⌥⇧Space was pressed while it's shown
+BOOL TsubasaTourPicture(NSString* path);     // tests: the one that's shown, as it is now
+// The browser macOS opens links with (tsubasa_settings.mm).
+BOOL TsubasaIsDefaultBrowser(void);
+void TsubasaMakeDefaultBrowser(void (^done)(void));  // macOS asks the person
+
 // Apple's Passwords app, opened (or brought forward).
 void TsubasaOpenPasswordsApp(void);
 // Apple Passwords in the page (tsubasa_passwords.mm), through the Passwords app's helper: the
@@ -232,6 +248,8 @@ id TsubasaMakeLoginAssist(TsubasaWindowController* controller);
 void TsubasaLoginAssistTab(id assist, TsubasaTab tab, NSString* url, float loading);
 void TsubasaLoginAssistTabClosed(id assist, TsubasaTab tab);
 void TsubasaLoginAssistFill(id assist);
+BOOL TsubasaLoginAssistPasskeys(id assist, NSArray<NSDictionary*>* passkeys, TsubasaTab tab, BOOL (^use)(NSInteger index));
+NSString* TsubasaLoginAssistTest(id assist);
 extern NSString* const kTsubasaFocusPasswordField;
 // The tab bar's own (bar position, layout, settings).
 NSMenu* TsubasaBandMenu(id<TsubasaViewsHost> host);

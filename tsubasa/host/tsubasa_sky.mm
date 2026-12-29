@@ -274,7 +274,70 @@ CGImageRef Body(Pose pose, NSColor* tint, NSArray<NSNumber*>* slices, CGFloat sc
   });
 }
 
+// The wings about the shoulder, `angle` up (0: level): seen from the side, up and down is their height;
+// down, they're drawn back. The far one is a little behind the near one.
+void LayWings(CALayer* near, CALayer* far, double angle) {
+  CATransform3D w = CATransform3DIdentity;
+  w.m22 = std::cos(angle);
+  w.m21 = 0.42 * std::sin(angle) * (angle > 0 ? 1 : -1);
+  near.transform = w;
+  CATransform3D v = w;
+  v.m22 = std::cos(angle - 0.22) * 0.94;
+  v.m21 = w.m21 - 0.16;
+  far.transform = v;
+  near.position = CGPointMake(0, 1);
+  far.position = CGPointMake(7, -1);
+}
+double WingAngle(double wave, double effort) {
+  return 0.86 - 0.98 * wave * effort - (1 - effort) * 0.25;
+}
+
 }  // namespace
+
+@implementation TsubasaBirdLayer {
+  CALayer *_body, *_near, *_far;
+  CGFloat _scale;
+}
+- (instancetype)initWithScale:(CGFloat)scale {
+  if (!(self = [super init])) return nil;
+  _scale = scale;
+  _pose = -1;
+  _body = [CALayer layer];
+  _near = [CALayer layer];
+  _far = [CALayer layer];
+  NSMutableArray* whole = [NSMutableArray array];
+  for (int i = 0; i < 9; ++i) [whole addObject:@1];
+  id wing = CFBridgingRelease(Wing(whole, TsubasaKindColor(@"paper"), scale));
+  for (CALayer* w in @[ _far, _near ]) {
+    w.anchorPoint = CGPointMake(kShoulderX / kWingW, kShoulderY / kWingH);
+    w.bounds = CGRectMake(0, 0, kWingW, kWingH);
+    w.contents = wing;
+  }
+  _far.opacity = 0.62f;
+  _body.bounds = CGRectMake(0, 0, kBodyW, kBodyH);
+  _body.anchorPoint = CGPointMake(kBodyShoulderX / kBodyW, kBodyShoulderY / kBodyH);
+  for (CALayer* l in @[ _far, _body, _near ]) [self addSublayer:l];
+  self.pose = 0;
+  return self;
+}
+- (instancetype)initWithLayer:(id)layer {
+  return [super initWithLayer:layer];
+}
+- (id<CAAction>)actionForKey:(NSString*)event {
+  return nil;
+}
+- (void)setPose:(int)pose {
+  if (pose == _pose) return;
+  _pose = pose;
+  NSMutableArray* whole = [NSMutableArray array];
+  for (int i = 0; i < 9; ++i) [whole addObject:@1];
+  _body.contents = CFBridgingRelease(Body(pose == 2 ? kSleeps : pose == 1 ? kSits : kFlies, TsubasaKindColor(@"paper"), whole, _scale));
+  _near.hidden = _far.hidden = pose != 0;
+}
+- (void)flap:(double)phase effort:(double)effort {
+  LayWings(_near, _far, WingAngle(std::sin(phase), effort));
+}
+@end
 
 NSColor* TsubasaKindColor(NSString* kind) {
   static NSDictionary<NSString*, NSColor*>* colors;
@@ -909,18 +972,7 @@ NSArray<NSNumber*>* TsubasaSlices(NSArray* parts, NSUInteger slices, double whol
     CATransform3D m = CATransform3DMakeScale(back ? -s : s, s, 1);
     b->layer.transform = CATransform3DConcat(m, CATransform3DMakeRotation(turn, 0, 0, 1));
     b->layer.opacity = static_cast<float>(alpha);
-    // The wing about the shoulder: seen from the side, up and down is its height; down, it's drawn back.
-    const double angle = calm ? 0.35 : 0.86 - 0.98 * wave * effort - (1 - effort) * 0.25;
-    CATransform3D w = CATransform3DIdentity;
-    w.m22 = std::cos(angle);
-    w.m21 = 0.42 * std::sin(angle) * (angle > 0 ? 1 : -1);
-    b->near.transform = w;
-    CATransform3D v = w;
-    v.m22 = std::cos(angle - 0.22) * 0.94;
-    v.m21 = w.m21 - 0.16;
-    b->far.transform = v;
-    b->near.position = CGPointMake(0, 1);
-    b->far.position = CGPointMake(7, -1);
+    LayWings(b->near, b->far, calm ? 0.35 : WingAngle(wave, effort));
     const CGFloat run = flies ? std::clamp(24 + 46 * (b->beat - 1), 10.0, 170.0) * b->scale : 0;
     b->trail.bounds = CGRectMake(0, 0, run, 2);
     b->trail.position = CGPointMake(at.x - 42 * s - run / 2, at.y + 5 * s);

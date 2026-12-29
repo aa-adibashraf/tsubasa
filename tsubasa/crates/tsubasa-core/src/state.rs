@@ -135,6 +135,8 @@ pub enum Show {
     CutOut,
     /// The board was asked for, and the space has none.
     NoBoard,
+    /// The tour of Tsubasa.
+    Tour,
 }
 
 /// Seconds since the Unix epoch.
@@ -2189,6 +2191,7 @@ impl Tsubasa {
                 return true;
             }
             Cmd::Rewind => self.commands.push(Command::Show(Show::Rewind)),
+            Cmd::Tour => self.commands.push(Command::Show(Show::Tour)),
             Cmd::PrivateWindow => self.commands.push(Command::Show(Show::PrivateWindow)),
             Cmd::Bookmark | Cmd::Reader | Cmd::Print | Cmd::NextChange | Cmd::CutOut | Cmd::PageFiles => {
                 if focus.is_none() {

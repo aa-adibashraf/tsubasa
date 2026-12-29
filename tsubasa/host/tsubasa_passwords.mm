@@ -11,6 +11,8 @@
 //   or password field lists the site's logins (only that site's); a new-password field offers a
 //   strong password; a code field offers one-time codes (Passwords' own, Messages, Mail). Picking
 //   a login asks the helper for its password (macOS may ask for Touch ID) and fills the form.
+// - A page waiting for a passkey in that field: the browser hands its passkeys over instead of
+//   showing a menu of its own on top (showPasskeys:forTab:use:), and they're in the same list.
 // - A sign-in goes through (↩ or a click with a password typed, then the page moves on or the field
 //   goes): the login goes to the helper, which asks the person whether to save it (its own prompt,
 //   the only one). A strong password Tsubasa made is saved at once.
@@ -108,6 +110,26 @@ NSString* HelperPath() {
   return [NSFileManager.defaultManager isExecutableFileAtPath:known] ? known : nil;
 }
 
+// Debugging: TSUBASA_TEST_LOGINS="a@b.c d@e.f" answers for the Passwords app (no helper, no code), with
+// these for any site.
+NSArray<NSString*>* TestLogins() {
+  const char* logins = getenv("TSUBASA_TEST_LOGINS");
+  return logins ? [@(logins) componentsSeparatedByString:@" "] : nil;
+}
+
+// What was picked last on each site. A test's stays in memory: its browser has the person's defaults.
+NSDictionary<NSString*, NSString*>* g_test_last_used;
+NSDictionary<NSString*, NSString*>* LastUsed() {
+  return (TestLogins() ? g_test_last_used : [NSUserDefaults.standardUserDefaults dictionaryForKey:kLastUsedKey]) ?: @{};
+}
+void SetLastUsed(NSDictionary<NSString*, NSString*>* last) {
+  if (TestLogins()) {
+    g_test_last_used = last;
+  } else {
+    [NSUserDefaults.standardUserDefaults setObject:last forKey:kLastUsedKey];
+  }
+}
+
 NSString* JSONString(id value) {
   NSData* d = [NSJSONSerialization dataWithJSONObject:@[ value ?: @"" ] options:0 error:nil];
   NSString* s = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : @"[\"\"]";
@@ -156,11 +178,17 @@ NSString* const kHelpers =
     @" e.dispatchEvent(new Event('change', { bubbles: true })); flash(e); };\n";
 
 // What has the keyboard: a login form's username, password or new-password field, or a one-time
-// code field, and where (CSS pixels); {iframe: true} when an embedded frame has it.
+// code field, and where (CSS pixels); {iframe: true} when an embedded frame has it, with where that
+// frame's page starts in this one and its scale (a transform's).
 NSString* DescribeScript() {
   return [NSString stringWithFormat:@"(() => {\n%@%@", kHelpers, @R"JS(
   const el = document.activeElement;
-  if (el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME')) return { iframe: true };
+  if (el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME')) {
+    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    const k = el.offsetWidth ? r.width / el.offsetWidth : 1;
+    return { iframe: true, scale: k, x: r.left + k * (el.clientLeft + parseFloat(s.paddingLeft)),
+             y: r.top + k * (el.clientTop + parseFloat(s.paddingTop)) };
+  }
   if (!el || el.tagName !== 'INPUT' || el.disabled || el.readOnly || !document.hasFocus()) return null;
   const type = (el.getAttribute('type') || 'text').toLowerCase();
   const scope = el.form || document;
@@ -211,7 +239,7 @@ NSString* DescribeScript() {
   const cs = getComputedStyle(el);
   if (cs.backgroundImage && cs.backgroundImage !== 'none' && !/gradient/.test(cs.backgroundImage)) reserve = Math.max(reserve, 30);
   return { kind, host: location.host, url: location.href, x: r.left, y: r.top, w: r.width, h: r.height,
-           dpr: devicePixelRatio, value: kind === 'user' ? el.value : '', reserve };
+           dpr: devicePixelRatio, value: kind === 'user' ? el.value : '', reserve, passkey: /\bwebauthn\b/.test(ac) };
 })())JS"];
 }
 
@@ -540,6 +568,7 @@ NSString* StillThereScript(NSString* password) {
 }
 
 - (BOOL)paired {
+  if (TestLogins()) return YES;
   return _core && _task.running && tsubasa_applepw_paired(_core);
 }
 
@@ -942,6 +971,16 @@ static NSArray<NSValue*>* CodeWindows(void) {
 }
 
 - (void)logins:(NSString*)host {
+  if (NSArray<NSString*>* test = TestLogins()) {
+    NSMutableArray* logins = [NSMutableArray array];
+    for (NSString* user in test) {
+      if (user.length) [logins addObject:@{@"user" : user, @"site" : host}];
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      [self tell:@{@"kind" : @"logins", @"host" : host, @"logins" : logins, @"auth" : @YES}];
+    });
+    return;
+  }
   if ([self launch] && _core) [self apply:tsubasa_applepw_logins(_core, host.UTF8String)];
 }
 
@@ -1075,7 +1114,12 @@ static NSArray<NSValue*>* CodeWindows(void) {
 - (void)setRows:(NSArray<NSDictionary*>*)rows width:(CGFloat)width header:(NSString*)site {
   const CGFloat rowH = 46, footH = 32, headH = 30, pad = 6;
   CGFloat H = headH + 2 * pad;
-  for (NSDictionary* r in rows) H += [r[@"footer"] boolValue] ? footH + 7 : rowH;
+  BOOL foot = NO;  // the footers go together, under one line
+  for (NSDictionary* r in rows) {
+    const BOOL footer = [r[@"footer"] boolValue];
+    H += footer ? footH + (foot ? 0 : 7) : rowH;
+    foot = footer;
+  }
   NSVisualEffectView* glass = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, width, H)];
   glass.material = NSVisualEffectMaterialMenu;
   glass.state = NSVisualEffectStateActive;
@@ -1108,9 +1152,12 @@ static NSArray<NSValue*>* CodeWindows(void) {
     [glass addSubview:where];
   }
   [_rows removeAllObjects];
+  foot = NO;
   for (NSDictionary* r in rows) {
     const BOOL footer = [r[@"footer"] boolValue];
-    if (footer) {
+    const BOOL first = footer && !foot;
+    foot = footer;
+    if (first) {
       y -= 7;
       NSBox* line = [[NSBox alloc] initWithFrame:NSMakeRect(12, y + 3, width - 24, 1)];
       line.boxType = NSBoxSeparator;
@@ -1179,6 +1226,20 @@ static NSArray<NSValue*>* CodeWindows(void) {
   const NSInteger n = static_cast<NSInteger>(_rows.count);
   _selected = _selected < 0 ? (by > 0 ? 0 : n - 1) : (_selected + by + n) % n;
   [_rows[_selected] setSelected:YES];
+}
+
+// For tests: each row's words, the chosen one's in brackets.
+- (NSString*)said {
+  NSMutableArray* all = [NSMutableArray array];
+  for (TsubasaLoginRow* row in _rows) {
+    NSMutableArray* words = [NSMutableArray array];
+    for (NSView* v in row.subviews) {
+      if ([v isKindOfClass:NSTextField.class]) [words addObject:((NSTextField*)v).stringValue];
+    }
+    NSString* said = [words componentsJoinedByString:@" / "];
+    [all addObject:row.selected ? [NSString stringWithFormat:@"[%@]", said] : said];
+  }
+  return [all componentsJoinedByString:@" | "];
 }
 
 - (BOOL)pickSelected {
@@ -1288,7 +1349,16 @@ static NSArray<NSValue*>* CodeWindows(void) {
 - (void)tab:(TsubasaTab)tab url:(NSString*)url loading:(float)loading;
 - (void)tabClosed:(TsubasaTab)tab;
 - (void)fillPassword;
+- (BOOL)passkeys:(NSArray<NSDictionary*>*)passkeys tab:(TsubasaTab)tab use:(BOOL (^)(NSInteger index))use;
+- (NSString*)test;
 @end
+
+// What a passkey's row says under its name: that it's a passkey, and where it's kept when the browser
+// says (it can also say what to press, "Use device sign-in", which the row's fingerprint does already).
+static NSString* PasskeyDetail(NSString* said) {
+  if (!said.length || [said hasPrefix:@"Use "]) return @"Passkey";
+  return [said rangeOfString:@"passkey" options:NSCaseInsensitiveSearch].length ? said : [@"Passkey • " stringByAppendingString:said];
+}
 
 @implementation TsubasaLoginAssist {
   __weak TsubasaWindowController* _controller;
@@ -1329,6 +1399,12 @@ static NSArray<NSValue*>* CodeWindows(void) {
   BOOL _asked;
   // Scrolling: the list and key go, and come back when it stops.
   NSTimer* _scrollEnd;
+  // Being looked at again, in case it moved.
+  BOOL _following;
+  // The passkeys a page waits for one of (see showPasskeys:forTab:use:), and its tab.
+  TsubasaTab _passkeyTab;
+  NSArray<NSDictionary*>* _passkeys;
+  BOOL (^_usePasskey)(NSInteger index);
 }
 
 - (instancetype)initWithController:(TsubasaWindowController*)controller {
@@ -1473,65 +1549,103 @@ static NSArray<NSValue*>* CodeWindows(void) {
     return;
   }
   __weak TsubasaLoginAssist* weak = self;
-  [self run:DescribeScript()
-        tab:tab
-      frame:-1
-       done:^(id result) {
-         TsubasaLoginAssist* me = weak;
-         if ([result isKindOfClass:NSDictionary.class] && [result[@"iframe"] boolValue]) {
-           [me lookInFrames:tab];
-         } else {
-           [me described:result tab:tab frame:-1];
-         }
-       }];
+  [self fieldIn:tab
+           done:^(NSDictionary* field, NSInteger frame) {
+             [weak described:field tab:tab frame:frame];
+           }];
 }
 
-// An embedded frame has the keyboard: ask each in turn (a sign-in box from another site).
-- (void)lookInFrames:(TsubasaTab)tab {
-  id<TsubasaWindowDelegate> d = _controller.delegate;
-  if (![d respondsToSelector:@selector(tsubasaFramesInTab:)]) return;
-  NSArray* frames = [d tsubasaFramesInTab:tab];
-  [self lookInFrames:tab from:0 count:std::min<NSInteger>(static_cast<NSInteger>(frames.count), 24)];
+// The login field that has the keyboard in a page, or in a frame of it (a sign-in box from another
+// site, or another part of this one), placed in the page's own CSS pixels; nil: none has.
+- (void)fieldIn:(TsubasaTab)tab done:(void (^)(NSDictionary* field, NSInteger frame))done {
+  [self fieldIn:tab frame:-1 x:0 y:0 scale:1 done:done];
 }
 
-- (void)lookInFrames:(TsubasaTab)tab from:(NSInteger)i count:(NSInteger)n {
-  if (i >= n) {
-    [self hideList];
-    [self hideKey];
-    return;
-  }
+// The page, then each frame in turn: those on the way to the field (each says its next one has the
+// keyboard) come before it, and add up to where its own page starts. The browser can't say: it only
+// places frames that have a process of their own (tsubasaPoint:inFrame:tab:).
+- (void)fieldIn:(TsubasaTab)tab
+          frame:(NSInteger)frame
+              x:(double)x
+              y:(double)y
+          scale:(double)scale
+           done:(void (^)(NSDictionary* field, NSInteger frame))done {
   __weak TsubasaLoginAssist* weak = self;
   [self run:DescribeScript()
         tab:tab
-      frame:i
+      frame:frame
        done:^(id result) {
          TsubasaLoginAssist* me = weak;
-         if ([result isKindOfClass:NSDictionary.class] && result[@"kind"]) {
-           [me described:result tab:tab frame:i];
-         } else {
-           [me lookInFrames:tab from:i + 1 count:n];
+         if (!me) return;
+         NSDictionary* r = [result isKindOfClass:NSDictionary.class] ? result : nil;
+         const double left = x + scale * [r[@"x"] doubleValue], top = y + scale * [r[@"y"] doubleValue];
+         if (r[@"kind"]) {
+           NSMutableDictionary* field = [r mutableCopy];
+           field[@"x"] = @(left);
+           field[@"y"] = @(top);
+           for (NSString* size in @[ @"w", @"h", @"reserve" ]) field[size] = @(scale * [r[size] doubleValue]);
+           done(field, frame);
+           return;
          }
+         const BOOL inside = [r[@"iframe"] boolValue];
+         id<TsubasaWindowDelegate> d = me->_controller.delegate;
+         const NSUInteger frames = [d respondsToSelector:@selector(tsubasaFramesInTab:)] ? [d tsubasaFramesInTab:tab].count : 0;
+         if ((frame < 0 && !inside) || frame + 1 >= std::min<NSInteger>(static_cast<NSInteger>(frames), 24)) {
+           done(nil, -1);
+           return;
+         }
+         [me fieldIn:tab
+               frame:frame + 1
+                   x:inside ? left : x
+                   y:inside ? top : y
+               scale:inside ? scale * [r[@"scale"] doubleValue] : scale
+                done:done];
        }];
 }
 
-// Where a field is on screen (CSS pixels of its page or frame).
-- (NSRect)screenRectOf:(NSDictionary*)field tab:(TsubasaTab)tab frame:(NSInteger)frame {
+// Where a field is on screen.
+- (NSRect)screenRectOf:(NSDictionary*)field tab:(TsubasaTab)tab {
   NSView* page = [self pageOf:tab];
   NSWindow* window = page.window;
   if (!page || !window) return NSZeroRect;
   const CGFloat backing = window.backingScaleFactor ?: 2;
   const CGFloat zoom = [field[@"dpr"] doubleValue] > 0 ? [field[@"dpr"] doubleValue] / backing : 1;
-  NSPoint a = NSMakePoint([field[@"x"] doubleValue] * zoom, [field[@"y"] doubleValue] * zoom);
-  NSPoint b = NSMakePoint(a.x + [field[@"w"] doubleValue] * zoom, a.y + [field[@"h"] doubleValue] * zoom);
-  id<TsubasaWindowDelegate> d = _controller.delegate;
-  if (frame >= 0 && [d respondsToSelector:@selector(tsubasaPoint:inFrame:tab:)]) {
-    a = [d tsubasaPoint:a inFrame:frame tab:tab];
-    b = [d tsubasaPoint:b inFrame:frame tab:tab];
-  }
+  const CGFloat w = [field[@"w"] doubleValue] * zoom, h = [field[@"h"] doubleValue] * zoom;
   // Chrome's page view isn't flipped: the field's top is from its top edge.
-  const CGFloat H = page.bounds.size.height;
-  const NSRect inPage = NSMakeRect(a.x, H - b.y, b.x - a.x, b.y - a.y);
+  const NSRect inPage = NSMakeRect([field[@"x"] doubleValue] * zoom, page.bounds.size.height - [field[@"y"] doubleValue] * zoom - h, w, h);
   return [window convertRectToScreen:[page convertRect:inPage toView:nil]];
+}
+
+// The field moved (its page still settling, a banner gone): the key and the list go with it.
+- (void)follow {
+  if (_following) return;
+  _following = YES;
+  const TsubasaTab tab = _listTab;
+  __weak TsubasaLoginAssist* weak = self;
+  [self fieldIn:tab
+           done:^(NSDictionary* field, NSInteger frame) {
+             TsubasaLoginAssist* me = weak;
+             if (!me) return;
+             me->_following = NO;
+             if (!field || tab != me->_listTab || frame != me->_listFrame || ![field[@"host"] isEqual:me->_listHost] ||
+                 ![field[@"kind"] isEqual:me->_field[@"kind"]]) {
+               return;
+             }
+             const NSRect was = me->_fieldOnScreen, now = [me screenRectOf:field tab:tab];
+             const BOOL still = std::abs(NSMinX(was) - NSMinX(now)) < 1 && std::abs(NSMinY(was) - NSMinY(now)) < 1 &&
+                                std::abs(was.size.width - now.size.width) < 1 && std::abs(was.size.height - now.size.height) < 1;
+             if (still || NSIsEmptyRect(now)) return;
+             me->_field = field;
+             me->_fieldOnScreen = now;
+             NSView* page = [me pageOf:tab];
+             if (!NSIntersectsRect(now, [page.window convertRectToScreen:[page convertRect:page.bounds toView:nil]])) {
+               [me hideList];
+               [me hideKey];
+               return;
+             }
+             if (me->_key.visible) [me showKey];
+             if (me->_list.visible) [me placeList];
+           }];
 }
 
 - (void)described:(NSDictionary*)field tab:(TsubasaTab)tab frame:(NSInteger)frame {
@@ -1548,8 +1662,8 @@ static NSArray<NSValue*>* CodeWindows(void) {
   _listFrame = frame;
   _listHost = host;
   _field = field;
-  _fieldOnScreen = [self screenRectOf:field tab:tab frame:frame];
-  if (!TsubasaPasswordHelper.shared.unavailable) [self showKey];
+  _fieldOnScreen = [self screenRectOf:field tab:tab];
+  if (!TsubasaPasswordHelper.shared.unavailable || self.passkeysHere.count) [self showKey];
   if ([kind isEqualToString:@"new"]) {
     [self offerStrongPassword];
     return;
@@ -1558,14 +1672,15 @@ static NSArray<NSValue*>* CodeWindows(void) {
   helper.window = _controller.window;
   helper.anchor = _fieldOnScreen;
   if (helper.unavailable) {
-    [self hideList];
+    [self showPasskeysAlone];
     return;
   }
   if (!helper.paired) {
     // The first login field of a launch pairs at once (the code panel comes under it); after a
     // "Not Now", the list offers it instead.
     if (helper.declined) {
-      [self showRows:@[ [self pairRow] ]];
+      NSArray* passkeys = self.passkeysHere.count ? [self passkeyRows] : @[];
+      [self showRows:[[passkeys arrayByAddingObject:[self pairRow]] arrayByAddingObjectsFromArray:[self otherDeviceRow]]];
     } else {
       [self hideList];
       [helper pair];
@@ -1584,6 +1699,107 @@ static NSArray<NSValue*>* CodeWindows(void) {
     _asking[host] = @(now);
     [helper logins:host];
   }
+  if (_asking[host] && self.passkeysHere.count) {
+    // The Passwords app is slow to answer, or doesn't: the passkeys come by themselves.
+    __weak TsubasaLoginAssist* weak = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      TsubasaLoginAssist* me = weak;
+      if (me && me->_asking[host] && [host isEqualToString:me->_listHost] && !me->_list.visible) [me showPasskeysAlone];
+    });
+  }
+}
+
+// --- Passkeys ---
+
+// A page waits for a passkey in its field, and has these (the browser's word, each time the field
+// gets the keyboard). NO: no list of Tsubasa's there, so the browser shows its own menu.
+- (BOOL)passkeys:(NSArray<NSDictionary*>*)passkeys tab:(TsubasaTab)tab use:(BOOL (^)(NSInteger index))use {
+  if (!self.on || tab != [self focusedPageTab]) return NO;
+  _passkeys = [passkeys copy];
+  _passkeyTab = tab;
+  _usePasskey = [use copy];
+  // The list may be up already, without them.
+  if (_list.visible && _asked) _askedNext = YES;
+  [self lookSoon];
+  return YES;
+}
+
+// Those for the field in hand, if its page still waits for one.
+- (NSArray<NSDictionary*>*)passkeysHere {
+  if (!_usePasskey || _passkeyTab != _listTab || ![_field[@"passkey"] boolValue]) return @[];
+  return _usePasskey(-1) ? _passkeys : @[];
+}
+
+- (NSString*)typedName {
+  return [_field[@"kind"] isEqualToString:@"user"] ? [_field[@"value"] lowercaseString] ?: @"" : @"";
+}
+
+- (NSArray<NSDictionary*>*)passkeyRows {
+  NSMutableArray* rows = [NSMutableArray array];
+  __weak TsubasaLoginAssist* weak = self;
+  NSString* typed = [self typedName];
+  [self.passkeysHere enumerateObjectsUsingBlock:^(NSDictionary* p, NSUInteger i, BOOL*) {
+    NSString* user = p[@"title"] ?: @"";
+    if ([p[@"kind"] intValue] != 0 || (typed.length && ![user.lowercaseString hasPrefix:typed])) return;
+    NSString* last = [@"passkey " stringByAppendingString:user];
+    [rows addObject:@{
+      @"title" : user.length ? user : @"Passkey",
+      @"subtitle" : PasskeyDetail(p[@"detail"]),
+      @"symbol" : @"person.badge.key.fill",
+      @"auth" : @YES,
+      @"last" : last,
+      @"pick" : ^{
+        [weak usePasskey:static_cast<NSInteger>(i) last:last];
+      }
+    }];
+  }];
+  return rows;
+}
+
+// The last row for a passkey on a phone or a security key (none: @[]).
+- (NSArray<NSDictionary*>*)otherDeviceRow {
+  __weak TsubasaLoginAssist* weak = self;
+  NSArray<NSDictionary*>* here = self.passkeysHere;
+  for (NSUInteger i = 0; i < here.count; ++i) {
+    if ([here[i][@"kind"] intValue] != 1) continue;
+    return @[ @{
+      @"title" : @"Passkey from Another Device…",
+      @"footer" : @YES,
+      @"pick" : ^{
+        [weak usePasskey:static_cast<NSInteger>(i) last:nil];
+      }
+    } ];
+  }
+  return @[];
+}
+
+// With no word from the Passwords app.
+- (void)showPasskeysAlone {
+  NSArray* rows = [self passkeyRows];
+  const BOOL any = rows.count > 0;
+  rows = [rows arrayByAddingObjectsFromArray:[self otherDeviceRow]];
+  if (!any && !(rows.count && _asked)) {
+    [self hideList];
+    return;
+  }
+  [self showRows:rows];
+  if (any) [_list moveSelection:1];
+}
+
+- (void)usePasskey:(NSInteger)index last:(NSString*)last {
+  [self hideList];
+  if (last) [self usedLast:last];
+  _quietUntil = CFAbsoluteTimeGetCurrent() + 1.0;
+  if (_usePasskey) _usePasskey(index);
+}
+
+// What was picked on this site, first in its list the next time.
+- (void)usedLast:(NSString*)what {
+  if (!_listHost.length) return;
+  NSMutableDictionary* last = [LastUsed() mutableCopy];
+  last[_listHost] = what;
+  if (last.count > 500) [last removeObjectForKey:last.allKeys.firstObject];
+  SetLastUsed(last);
 }
 
 - (NSDictionary*)pairRow {
@@ -1610,19 +1826,11 @@ static NSArray<NSValue*>* CodeWindows(void) {
 
 - (void)showLogins:(NSArray<NSDictionary*>*)logins host:(NSString*)host {
   if (![host isEqualToString:_listHost]) return;
-  NSMutableArray* rows = [NSMutableArray array];
+  // Passkeys first, as Safari has them.
+  NSMutableArray* rows = [[self passkeyRows] mutableCopy];
   __weak TsubasaLoginAssist* weak = self;
-  NSString* typed = [_field[@"kind"] isEqualToString:@"user"] ? [_field[@"value"] lowercaseString] : @"";
+  NSString* typed = [self typedName];
   const BOOL auth = [_logins[host][@"auth"] boolValue];
-  // The one used last on this site first (already chosen: ↩ fills it).
-  NSString* last = [[NSUserDefaults.standardUserDefaults dictionaryForKey:kLastUsedKey] objectForKey:host];
-  if (last) {
-    logins = [logins sortedArrayWithOptions:NSSortStable
-                            usingComparator:^NSComparisonResult(NSDictionary* a, NSDictionary* b) {
-                              const BOOL la = [a[@"user"] isEqualToString:last], lb = [b[@"user"] isEqualToString:last];
-                              return la == lb ? NSOrderedSame : (la ? NSOrderedAscending : NSOrderedDescending);
-                            }];
-  }
   for (NSDictionary* l in logins) {
     NSString* user = l[@"user"];
     if (typed.length && ![[user lowercaseString] hasPrefix:typed]) continue;
@@ -1632,10 +1840,20 @@ static NSArray<NSValue*>* CodeWindows(void) {
       @"subtitle" : [l[@"title"] length] ? l[@"title"] : site,
       @"image" : [self siteIcon] ?: NSNull.null,
       @"auth" : @(auth),
+      @"last" : user ?: @"",
       @"pick" : ^{
         [weak fill:user site:site];
       }
     }];
+  }
+  // The one used last on this site first (already chosen: ↩ fills it).
+  NSString* last = LastUsed()[host];
+  if (last) {
+    [rows sortWithOptions:NSSortStable
+          usingComparator:^NSComparisonResult(NSDictionary* a, NSDictionary* b) {
+            const BOOL la = [a[@"last"] isEqualToString:last], lb = [b[@"last"] isEqualToString:last];
+            return la == lb ? NSOrderedSame : (la ? NSOrderedAscending : NSOrderedDescending);
+          }];
   }
   const NSUInteger logins_ = rows.count;
   if (!rows.count) {
@@ -1655,6 +1873,7 @@ static NSArray<NSValue*>* CodeWindows(void) {
       }
     }];
   }
+  [rows addObjectsFromArray:[self otherDeviceRow]];
   [rows addObject:@{
     @"title" : @"Open Passwords…",
     @"hint" : logins_ ? @"↑↓ to choose  ↩ to fill" : @"",
@@ -1734,19 +1953,23 @@ static NSArray<NSValue*>* CodeWindows(void) {
   NSWindow* window = _controller.window;
   if (!window || NSIsEmptyRect(_fieldOnScreen)) return;
   if (!_list) _list = [[TsubasaLoginList alloc] init];
-  const NSRect field = _fieldOnScreen;
-  [_list setRows:rows width:std::max<CGFloat>(std::min<CGFloat>(field.size.width, 380), 300) header:_listHost];
-  const NSSize size = _list.frame.size;
-  NSPoint origin = NSMakePoint(NSMinX(field), NSMinY(field) - 4 - size.height);
-  const NSRect visible = window.screen.visibleFrame;
-  if (origin.y < NSMinY(visible)) origin.y = NSMaxY(field) + 4;
-  origin.x = std::min(origin.x, NSMaxX(visible) - size.width);
-  [_list setFrameOrigin:origin];
+  [_list setRows:rows width:std::max<CGFloat>(std::min<CGFloat>(_fieldOnScreen.size.width, 380), 300) header:_listHost];
+  [self placeList];
   if (_list.parentWindow != window) {
     [_list.parentWindow removeChildWindow:_list];
     [window addChildWindow:_list ordered:NSWindowAbove];
   }
   [_list orderFront:nil];
+}
+
+- (void)placeList {
+  const NSRect field = _fieldOnScreen;
+  const NSSize size = _list.frame.size;
+  NSPoint origin = NSMakePoint(NSMinX(field), NSMinY(field) - 4 - size.height);
+  const NSRect visible = _controller.window.screen.visibleFrame;
+  if (origin.y < NSMinY(visible)) origin.y = NSMaxY(field) + 4;
+  origin.x = std::min(origin.x, NSMaxX(visible) - size.width);
+  [_list setFrameOrigin:origin];
 }
 
 - (void)hideList {
@@ -1814,13 +2037,16 @@ static NSArray<NSValue*>* CodeWindows(void) {
                                                       !NSEqualRects([p convertRect:p.bounds toView:nil], me->_keyPage)) {
                                                     [me hideKey];
                                                     [me hideList];
+                                                    return;
                                                   }
+                                                  [me follow];
                                                 }];
 }
 
 - (void)hideKey {
   [_keyWatch invalidate];
   _keyWatch = nil;
+  _following = NO;
   if (!_key.visible) return;
   [_key.parentWindow removeChildWindow:_key];
   [_key orderOut:nil];
@@ -1828,12 +2054,7 @@ static NSArray<NSValue*>* CodeWindows(void) {
 
 - (void)fill:(NSString*)user site:(NSString*)site {
   [self hideList];
-  if (_listHost.length) {
-    NSMutableDictionary* last = [[NSUserDefaults.standardUserDefaults dictionaryForKey:kLastUsedKey] mutableCopy] ?: [NSMutableDictionary dictionary];
-    last[_listHost] = user ?: @"";
-    if (last.count > 500) [last removeObjectForKey:last.allKeys.firstObject];
-    [NSUserDefaults.standardUserDefaults setObject:last forKey:kLastUsedKey];
-  }
+  [self usedLast:user ?: @""];
   _fillTab = _listTab;
   _fillFrame = _listFrame;
   _fillHost = _listHost;
@@ -2029,6 +2250,11 @@ static NSArray<NSValue*>* CodeWindows(void) {
 - (void)tabClosed:(TsubasaTab)tab {
   [_sending removeObjectForKey:@(tab)];
   [_watching removeObjectForKey:@(tab)];
+  if (tab == _passkeyTab) {
+    _passkeyTab = 0;
+    _passkeys = nil;
+    _usePasskey = nil;
+  }
   if (tab == _listTab) {
     [self hideList];
     [self hideKey];
@@ -2071,10 +2297,30 @@ static NSArray<NSValue*>* CodeWindows(void) {
          }];
   } else if ([kind isEqualToString:@"saved"]) {
     [_logins removeObjectForKey:e[@"host"] ?: @""];
-  } else if ([kind isEqualToString:@"gone"]) {
+  } else if ([kind isEqualToString:@"gone"] || [kind isEqualToString:@"unavailable"]) {
     [self hideList];
-    [self hideKey];
+    if (_listTab && _listTab == [self focusedPageTab] && self.passkeysHere.count) {
+      [self showPasskeysAlone];
+    } else {
+      [self hideKey];
+    }
+  } else if ([kind isEqualToString:@"pin-cancelled"]) {
+    // "Not Now" to the code: the page's passkeys don't need it.
+    if (_listTab && _listTab == [self focusedPageTab] && self.passkeysHere.count) [self described:_field tab:_listTab frame:_listFrame];
   }
+}
+
+// For tests: where the field, the list and the key are, in the page's points from its top left, and
+// what the list says.
+- (NSString*)test {
+  NSView* page = [self pageOf:_listTab];
+  if (!page.window) return @"nothing";
+  const NSRect in = [page.window convertRectToScreen:[page convertRect:page.bounds toView:nil]];
+  auto at = ^NSString*(NSRect r) {
+    return [NSString stringWithFormat:@"%.0f %.0f %.0f %.0f", NSMinX(r) - NSMinX(in), NSMaxY(in) - NSMaxY(r), r.size.width, r.size.height];
+  };
+  return [NSString stringWithFormat:@"field %@; key %@; list %@; %@", at(_fieldOnScreen), _key.visible ? at(_key.frame) : @"no",
+                                    _list.visible ? at(_list.frame) : @"no", _list.visible ? _list.said : @""];
 }
 
 @end
@@ -2118,6 +2364,14 @@ void TsubasaLoginAssistTabClosed(id assist, TsubasaTab tab) {
 
 void TsubasaLoginAssistFill(id assist) {
   [(TsubasaLoginAssist*)assist fillPassword];
+}
+
+BOOL TsubasaLoginAssistPasskeys(id assist, NSArray<NSDictionary*>* passkeys, TsubasaTab tab, BOOL (^use)(NSInteger index)) {
+  return [(TsubasaLoginAssist*)assist passkeys:passkeys tab:tab use:use];
+}
+
+NSString* TsubasaLoginAssistTest(id assist) {
+  return [(TsubasaLoginAssist*)assist test];
 }
 
 // Focuses the visible password field nearest the top of the page (a sign-in form's), else its

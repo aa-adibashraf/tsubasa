@@ -1,0 +1,208 @@
+Index: src/chrome/browser/tsubasa/BUILD.gn
+===================================================================
+--- src.orig/chrome/browser/tsubasa/BUILD.gn
++++ src/chrome/browser/tsubasa/BUILD.gn
+@@ -28,6 +28,7 @@ source_set("tsubasa") {
+     "page_host.mm",
+     "devtools_hook.h",
+     "download_hook.h",
++    "passkeys_hook.h",
+     "permission_hook.h",
+     "shield.h",
+     "side_panel.h",
+@@ -45,6 +46,7 @@ source_set("tsubasa") {
+   deps = [
+     "//base",
+     "//chrome/browser/profiles:profile",
++    "//components/autofill/core/browser",
+     "//components/bookmarks/browser",
+     "//components/favicon/content",
+     "//components/find_in_page",
+Index: src/chrome/browser/tsubasa/DEPS
+===================================================================
+--- src.orig/chrome/browser/tsubasa/DEPS
++++ src/chrome/browser/tsubasa/DEPS
+@@ -1,4 +1,5 @@
+ include_rules = [
++  "+components/autofill/core/browser",
+   "+components/bookmarks/browser",
+   "+components/omnibox/browser",
+   "+components/search_engines",
+Index: src/chrome/browser/tsubasa/page_host.mm
+===================================================================
+--- src.orig/chrome/browser/tsubasa/page_host.mm
++++ src/chrome/browser/tsubasa/page_host.mm
+@@ -23,8 +23,13 @@
+ #include "base/strings/string_split.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/bookmarks/bookmark_model_factory.h"
++#include "chrome/browser/password_manager/chrome_webauthn_credentials_delegate.h"
++#include "chrome/browser/password_manager/chrome_webauthn_credentials_delegate_factory.h"
+ #include "chrome/browser/prefs/incognito_mode_prefs.h"
+ #include "chrome/browser/printing/print_view_manager_common.h"
++#include "components/autofill/core/browser/suggestions/suggestion.h"
++#include "components/autofill/core/browser/suggestions/suggestion_type.h"
++#include "components/autofill/core/browser/ui/autofill_suggestion_delegate.h"
+ #include "components/policy/core/common/policy_pref_names.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/tsubasa/side_panel.h"
+@@ -81,6 +86,7 @@
+ #include "chrome/browser/tsubasa/apple_signin.h"
+ #include "chrome/browser/tsubasa/extension_popup.h"
+ #include "chrome/browser/tsubasa/extension_window_hook.h"
++#include "chrome/browser/tsubasa/passkeys_hook.h"
+ #include "chrome/browser/tsubasa/permission_hook.h"
+ #include "base/types/optional_util.h"
+ #include "chrome/browser/external_protocol/external_protocol_handler.h"
+@@ -3162,6 +3168,67 @@ void PageHost::AttachToBrowser(Profile*
+       }
+       return std::make_unique<TsubasaPermissionPrompt>(owner->controller_, tab, delegate);
+     };
++    // A page waiting for a passkey: Tsubasa's list has them (showPasskeys:forTab:use:).
++    tsubasa::g_passkeys_hook = [](content::WebContents* contents, const autofill::AutofillClient::PopupOpenArgs& args,
++                                  base::WeakPtr<autofill::AutofillSuggestionDelegate> delegate) -> bool {
++      BrowserStrip* owner = StripOf(contents);
++      const TsubasaTab tab = IdOf(contents);
++      if (!owner || !tab) {
++        return false;
++      }
++      TsubasaWindowController* own = owner->controller_;
++      if (![own respondsToSelector:@selector(showPasskeys:forTab:use:)]) {
++        return false;
++      }
++      std::vector<autofill::Suggestion> passkeys;
++      NSMutableArray* rows = [NSMutableArray array];
++      for (const autofill::Suggestion& s : args.suggestions) {
++        const bool other_device = s.type == autofill::SuggestionType::kWebauthnSignInWithAnotherDevice;
++        if (s.type == autofill::SuggestionType::kSeparator || s.type == autofill::SuggestionType::kAllSavedPasswordsEntry) {
++          continue;  // a line, and "Manage Passwords and Passkeys…" (Tsubasa's list has its own)
++        }
++        if (!other_device && s.type != autofill::SuggestionType::kWebauthnCredential) {
++          return false;  // something Tsubasa has no row for (a password Chrome keeps): Chrome's menu
++        }
++        const bool labelled = !s.labels.empty() && !s.labels[0].empty();
++        [rows addObject:@{
++          @"title" : base::SysUTF16ToNSString(s.main_text.value),
++          @"detail" : labelled ? base::SysUTF16ToNSString(s.labels[0][0].value) : @"",
++          @"kind" : @(other_device ? 1 : 0),
++        }];
++        passkeys.push_back(s);
++      }
++      if (passkeys.empty()) {
++        return false;
++      }
++      const base::WeakPtr<content::WebContents> page = contents->GetWeakPtr();
++      const autofill::FormGlobalId form = args.form_id;
++      const autofill::FieldGlobalId field = args.field_id;
++      return [own showPasskeys:rows
++                        forTab:tab
++                           use:^BOOL(NSInteger index) {
++                             if (!page || !delegate) {
++                               return NO;
++                             }
++                             // Whether the field's frame still waits for one (it can stop at any time).
++                             bool waits = false;
++                             page->ForEachRenderFrameHost([&](content::RenderFrameHost* rfh) {
++                               if (rfh->GetFrameToken().value() != field.frame_token.value()) {
++                                 return;
++                               }
++                               ChromeWebAuthnCredentialsDelegate* asked =
++                                   ChromeWebAuthnCredentialsDelegateFactory::GetFactory(page.get())->GetDelegateForFrame(rfh);
++                               waits = asked && asked->GetPasskeys().has_value();
++                             });
++                             if (!waits || index >= static_cast<NSInteger>(passkeys.size())) {
++                               return NO;
++                             }
++                             if (index >= 0) {
++                               delegate->DidAcceptSuggestion(passkeys[index], {.multi_index = {static_cast<size_t>(index)}}, form, field);
++                             }
++                             return YES;
++                           }];
++    };
+     tsubasa::g_external_protocol_hook = [](content::WebContents* contents, const GURL& url,
+                                            const std::u16string& program_name,
+                                            const std::optional<url::Origin>& origin,
+Index: src/chrome/browser/tsubasa/passkeys_hook.h
+===================================================================
+--- /dev/null
++++ src/chrome/browser/tsubasa/passkeys_hook.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 The Tsubasa Authors
++// Use of this source code is governed by a GPL-3.0 license.
++//
++// The passkeys a page waits for in its sign-in field (WebAuthn's conditional UI): Tsubasa lists them
++// with the site's logins (tsubasa_passwords.mm). Chrome's menu of them would open over that list.
++
++#ifndef CHROME_BROWSER_TSUBASA_PASSKEYS_HOOK_H_
++#define CHROME_BROWSER_TSUBASA_PASSKEYS_HOOK_H_
++
++#include "base/memory/weak_ptr.h"
++#include "components/autofill/core/browser/foundations/autofill_client.h"
++
++namespace autofill {
++class AutofillSuggestionDelegate;
++}
++namespace content {
++class WebContents;
++}
++
++namespace tsubasa {
++
++// Chrome is about to show `args` in a menu under a field. True when Tsubasa has them in its own list
++// (Chrome's menu then doesn't show): passkeys only, in a page of Tsubasa's.
++using PasskeysHook = bool (*)(content::WebContents* contents,
++                              const autofill::AutofillClient::PopupOpenArgs& args,
++                              base::WeakPtr<autofill::AutofillSuggestionDelegate> delegate);
++inline PasskeysHook g_passkeys_hook = nullptr;
++
++}  // namespace tsubasa
++
++#endif  // CHROME_BROWSER_TSUBASA_PASSKEYS_HOOK_H_
+Index: src/chrome/browser/tsubasa/tsubasa_window.h
+===================================================================
+--- src.orig/chrome/browser/tsubasa/tsubasa_window.h
++++ src/chrome/browser/tsubasa/tsubasa_window.h
+@@ -317,6 +317,14 @@ API_AVAILABLE(macos(14.0))
+ - (void)setApplePasswords:(NSDictionary<NSString*, id>*)status;
+ // Fill: whether the page had a login field to focus.
+ - (void)applePasswordsFocusedField:(BOOL)found;
++// A page waits for a passkey in its sign-in field, where the browser would show a menu of them over
++// Tsubasa's own list: they go in that list instead, with the site's logins. Each: @"title" (whose),
++// @"detail" (where it's kept: "Passkey • Apple Passwords") and @"kind" (NSNumber: 0 a passkey, 1 one
++// on another device). `use` takes the index of the one picked; -1 only asks whether the page still
++// waits for one (NO: not any more). NO: Tsubasa has no list there, and the browser's menu shows.
++- (BOOL)showPasskeys:(NSArray<NSDictionary<NSString*, id>*>*)passkeys
++              forTab:(TsubasaTab)tab
++                 use:(BOOL (^)(NSInteger index))use;
+ // Sign in with Apple (the browser shows macOS's sheet over the window): the page under it goes
+ // quiet under a veil from where the person clicked, until it ends. `signedIn`: Apple's answer went
+ // to the page.
+Index: src/chrome/browser/ui/autofill/chrome_autofill_client.cc
+===================================================================
+--- src.orig/chrome/browser/ui/autofill/chrome_autofill_client.cc
++++ src/chrome/browser/ui/autofill/chrome_autofill_client.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "chrome/browser/tsubasa/passkeys_hook.h"
+ #include "chrome/browser/ui/autofill/chrome_autofill_client.h"
+ 
+ #include <utility>
+@@ -1568,6 +1569,16 @@ void ChromeAutofillClient::ShowAutofillS
+     return;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  // Tsubasa: passkeys go in its own list under the field, with the site's
++  // logins, instead of a menu over it.
++  if (tsubasa::g_passkeys_hook &&
++      tsubasa::g_passkeys_hook(web_contents(), open_args, delegate)) {
++    HideSuggestions(SuggestionHidingReason::kNoSuggestions, std::nullopt);
++    return;
++  }
++#endif  // BUILDFLAG(IS_MAC)
++
+   // Convert element_bounds to be in screen space.
+   const gfx::Rect client_area = web_contents()->GetContainerBounds();
+   const gfx::RectF element_bounds_in_screen_space =

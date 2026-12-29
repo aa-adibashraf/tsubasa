@@ -7,6 +7,7 @@
 #define TSUBASA_SKY_H_
 
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 
 #import "tsubasa_style.h"
 
@@ -33,6 +34,15 @@ NS_ASSUME_NONNULL_BEGIN
 @property(readonly) CGFloat wire;
 // Tests: how many birds, and where they are.
 - (NSString*)test;
+@end
+
+// One of those birds by itself, for the tour. Its place is its shoulder's; it's 92 points long.
+// `scale`: pixels a point it's drawn with (more for a large one).
+@interface TsubasaBirdLayer : CALayer
+- (instancetype)initWithScale:(CGFloat)scale;
+@property(nonatomic) int pose;  // 0 flies, 1 sits, 2 sleeps
+// The wings, somewhere in their beat (radians); `effort` 0 glides, 1 beats fully.
+- (void)flap:(double)phase effort:(double)effort;
 @end
 
 // A kind of file's colour (its wingtips, its dot in the list) and symbol.
