@@ -550,6 +550,7 @@ pub extern "C" fn tsubasa_core_command(p: *mut TsubasaCore, out: *mut TsubasaCom
                 Show::CutOut => 29,
                 Show::NoBoard => 30,
                 Show::PageFiles => 31,
+                Show::Tour => 32,
             },
             std::ptr::null(),
         ),

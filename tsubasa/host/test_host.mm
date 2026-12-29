@@ -423,6 +423,74 @@ static NSView* FakePage(NSUInteger i, NSString* title) {
 }
 @end
 
+// --tourtest: the tour from end to end, by its keys and clicks, with no window and a clock of its own (it needs
+// no display either). Pictures of every hour beside `snap`.
+static int TourCheck(void* lib, NSString* snap) {
+  auto act = reinterpret_cast<NSString* (*)(NSString*)>(dlsym(lib, "_Z15TsubasaTourTestP8NSString"));
+  if (!act) return 1;
+  __block int failed = 0;
+  auto see = ^(NSArray<NSString*>* acts, NSString* want) {
+    NSString* said = @"";
+    for (NSString* a in acts) said = act(a);
+    const BOOL ok = [said rangeOfString:want options:NSRegularExpressionSearch].location != NSNotFound;
+    if (!ok) ++failed;
+    fprintf(stderr, "test_host: %s %s: %s\n", ok ? "ok" : "FAIL", [acts componentsJoinedByString:@", "].UTF8String, ok ? want.UTF8String : [NSString stringWithFormat:@"wanted %@, got %@", want, said].UTF8String);
+  };
+  auto shot = ^(NSString* name) {
+    if (snap) see(@[ [NSString stringWithFormat:@"snap %@-%@.png", snap, name] ], @"^1$");
+  };
+  // Hour by hour, with the keys each asks for.
+  see(@[ @"open 1512 945 1", @"step 6" ], @"^dark.0 hour 5.0 .*Take off.* bird sleeps");
+  shot(@"0-dark");
+  see(@[ @"key return", @"step 5" ], @"^start.0 hour 8.2 .*Start anywhere.* bird sits");
+  shot(@"1-start");
+  see(@[ @"key cmd+t", @"step 1" ], @"^start.1 .*asking \"\"");
+  see(@[ @"type wi" ], @"asking \"wi\"\\+\"kipedia.org\"");
+  see(@[ @"key x" ], @"^not taken$");  // the field's
+  see(@[ @"key cmd+w" ], @"^start.1 ");  // not the browser's
+  see(@[ @"key cmd+q" ], @"^not taken$");  // the app's
+  shot(@"2-asking");
+  see(@[ @"key return", @"step 2" ], @"^start.2 .* page 0 of 6 .*There it is");
+  see(@[ @"step 5" ], @"^strip.0 hour 12.7 .* page 0 of 6");
+  shot(@"3-strip");
+  see(@[ @"key opt+cmd+left" ], @" page 0 of 6");
+  see(@[ @"key opt+cmd+right", @"step 1", @"key opt+cmd+right" ], @" page 2 of 6");
+  see(@[ @"scroll 300", @"step 0.05", @"scroll 200", @"step 0.05" ], @" page 3 of 6");
+  see(@[ @"step 3" ], @"^strip.1 .*Give one more room");
+  see(@[ @"key opt+cmd+=" ], @" wide 1 ");
+  see(@[ @"key opt+cmd+=", @"key opt+cmd+=" ], @" wide 2 ");
+  see(@[ @"key opt+cmd+-" ], @" wide 1 ");
+  see(@[ @"key opt+cmd+o", @"step 1" ], @" overview ");
+  shot(@"4-overview");
+  see(@[ @"key return", @"step 3" ], @"^spaces.0 hour 16.4 space 0 ");
+  see(@[ @"key ctrl+2", @"step 3" ], @"hour 18.5 space 1 .*you’re home");
+  shot(@"5-home");
+  see(@[ @"key opt+cmd+down", @"step 3" ], @"hour 22.8 space 2 .*Look up.* bird sleeps");
+  shot(@"6-reading");
+  see(@[ @"key return", @"step 5" ], @"^stars.0 .* lit 0 ");
+  see(@[ @"key cmd+l", @"key ctrl+tab", @"key opt+cmd+o", @"key shift+cmd+t", @"anywhere", @"key cmd+f", @"key cmd+y", @"key opt+cmd+r", @"key opt+cmd+l" ], @" lit 9 ");
+  see(@[ @"key shift+cmd+n", @"step 4" ], @" lit 10 .*That’s the wing");
+  shot(@"7-stars");
+  see(@[ @"key return", @"step 5" ], @"^dawn.0 hour 30.2 .*Safari \\| .*Google Chrome \\| .*Arc \\| Make Tsubasa the default browser \\| Start browsing");
+  see(@[ @"press Bring bookmarks and history from Safari", @"step 1", @"brought 214 bookmarks", @"press Make Tsubasa the default browser", @"step 1" ], @"^dawn");
+  shot(@"8-dawn");
+  see(@[ @"key return", @"step 2" ], @"^gone");
+  // ↩ all the way through at once, without waiting for anything.
+  see(@[ @"open 1280 800 1 bare", @"key return", @"key return", @"key return", @"key return", @"key return", @"step 0.1" ], @"^dawn");
+  see(@[ @"step 6" ], @"^dawn.0 hour 30.2 .*know your way around.*\\[Make Tsubasa the default browser \\| Start browsing\\]");
+  // esc: the end, from anywhere; and by the pointer alone.
+  see(@[ @"open 1024 640 2", @"step 1", @"key esc", @"step 5" ], @"^dawn");
+  see(@[ @"key esc", @"step 2" ], @"^gone");
+  see(@[ @"open 1512 945 1", @"step 6", @"press Take off", @"step 4", @"press Command T: where to?", @"step 1", @"press github.com", @"step 8", @"press Option Command Right: the next page" ], @"^strip.0 .* page 1 of 6");
+  // By the keyboard alone: tab to what's there, space.
+  see(@[ @"open 1512 945 1", @"step 6", @"key tab", @"key space", @"step 1" ], @"^start.0");
+  // Another screen, halfway; and with Reduce Motion.
+  see(@[ @"open 1512 945 1", @"step 6", @"key return", @"step 0.5", @"size 2560 1440", @"step 4" ], @"^start.0 hour 8.2");
+  see(@[ @"open 1512 945 1 calm", @"step 6", @"key return", @"step 2", @"key return", @"step 2", @"key opt+cmd+right", @"step 0.1" ], @"^strip.0 hour .* page 1 of 6");
+  fprintf(stderr, "test_host: tour %s\n", failed ? "FAILED" : "ok");
+  return failed ? 1 : 0;
+}
+
 int main(int argc, const char** argv) {
   @autoreleasepool {
     if (@available(macOS 14, *)) {
@@ -434,7 +502,7 @@ int main(int argc, const char** argv) {
       NSString* snap = nil;
       BOOL folderTest = NO, peekTest = NO, spacesPopTest = NO, unreadTest = NO, pinAwayTest = NO;
       BOOL anywhereTest = NO, settingsTest = NO, manyTabsTest = NO, tabWidthTest = NO, fullscreenTest = NO, cornerTest = NO;
-      BOOL completeTest = NO, bookmarkTest = NO, privateTest = NO;
+      BOOL completeTest = NO, bookmarkTest = NO, privateTest = NO, tourTest = NO;
       BOOL onMain = NO, script = NO, clicks = NO, typing = NO, m5 = NO, sleeps = NO, spaces = NO, themes = NO, panelKeys = NO, segments = NO, overviewSpaces = NO, historyTest = NO, moveTest = NO, findTest = NO, downloadTest = NO, mediaTest = NO, passwordsTest = NO, popupTest = NO, linkTest = NO, pickerTest = NO, renameTest = NO, loginsTest = NO, devTest = NO, closeTest = NO, edgeTest = NO, themeType = NO, deleteSpace = NO, pickFolders = NO, copyLink = NO, appIcons = NO, miniKeys = NO, sideTest = NO, gripTest = NO, axTest = NO, crashTest = NO, rewindTest = NO;
       for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--snap") && i + 1 < argc) snap = @(argv[++i]);
@@ -488,6 +556,7 @@ int main(int argc, const char** argv) {
         else if (!strcmp(argv[i], "--pickertest")) pickerTest = YES;
         else if (!strcmp(argv[i], "--renametest")) renameTest = YES;
         else if (!strcmp(argv[i], "--loginstest")) loginsTest = YES;
+        else if (!strcmp(argv[i], "--tourtest")) tourTest = YES;
       }
       NSApplication* app = NSApplication.sharedApplication;
       app.activationPolicy = onMain ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory;
@@ -504,6 +573,7 @@ int main(int argc, const char** argv) {
         fprintf(stderr, "test_host: dlopen: %s\n", dlerror());
         return 1;
       }
+      if (tourTest) return TourCheck(dlopen(dylib.fileSystemRepresentation, RTLD_NOW | RTLD_NOLOAD), snap);
       TsubasaWindowController* tsubasa = [[NSClassFromString(@"TsubasaWindowController") alloc] initWithDylib:dylib
                                                                                     contentSize:size
                                                                                           error:&error];

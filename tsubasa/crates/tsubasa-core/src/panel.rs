@@ -123,6 +123,7 @@ pub enum Cmd {
     CutOut,
     Board,
     PageFiles,
+    Tour,
 }
 
 pub struct CmdInfo {
@@ -157,6 +158,7 @@ pub const COMMANDS: &[CmdInfo] = &[
     CmdInfo { cmd: Cmd::Archive, name: "Archive", about: "Pages swept from the strip. Searchable here; open one to bring it back." },
     CmdInfo { cmd: Cmd::NewSpace, name: "New space", about: "A new space with its own pages, colours and wallpaper." },
     CmdInfo { cmd: Cmd::History, name: "History", about: "Pages you’ve visited, by day. Open one, look in Peek, or delete it from history." },
+    CmdInfo { cmd: Cmd::Tour, name: "Take the tour", about: "A minute through Tsubasa and its shortcuts, over the whole screen." },
     CmdInfo { cmd: Cmd::Rewind, name: "Rewind", about: "Your pages as they were: scroll back through the day, or search what you read. Also hold ⌥⌘ and scroll." },
     CmdInfo { cmd: Cmd::CutOut, name: "Cut out a piece", about: "Keeps a piece of the page on this space’s board, and shows it as it is now each time you look." },
     CmdInfo { cmd: Cmd::Board, name: "Cuttings", about: "This space’s board, before its first page: the pieces you cut out of pages." },
@@ -962,6 +964,8 @@ mod tests {
         };
         let cmd = |c: Cmd| Item::Cmd(COMMANDS.iter().position(|x| x.cmd == c).unwrap());
         assert_eq!(first(&mut p, "settings"), cmd(Cmd::Settings));
+        assert_eq!(first(&mut p, "tour"), cmd(Cmd::Tour));
+        assert_eq!(first(&mut p, "take the tour"), cmd(Cmd::Tour));
         assert_eq!(first(&mut p, "downl"), cmd(Cmd::Downloads));
         assert_eq!(first(&mut p, "close tab"), cmd(Cmd::ClosePage));
         assert_eq!(first(&mut p, "new tab"), cmd(Cmd::NewPage));

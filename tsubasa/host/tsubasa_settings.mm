@@ -134,6 +134,24 @@ static NSString* HostOrURL(NSString* url) {
   return h.length ? ([h hasPrefix:@"www."] ? [h substringFromIndex:4] : h) : (url ?: @"a page");
 }
 
+BOOL TsubasaIsDefaultBrowser() {
+  NSURL* now = [NSWorkspace.sharedWorkspace URLForApplicationToOpenURL:[NSURL URLWithString:@"https://example.com"]];
+  return now && [now.URLByStandardizingPath isEqual:NSBundle.mainBundle.bundleURL.URLByStandardizingPath];
+}
+
+// `done` once macOS has asked and been answered, whatever the answer was.
+void TsubasaMakeDefaultBrowser(void (^done)(void)) {
+  NSURL* app = NSBundle.mainBundle.bundleURL;
+  NSWorkspace* ws = NSWorkspace.sharedWorkspace;
+  void (^finish)(NSError*) = ^(NSError*) { dispatch_async(dispatch_get_main_queue(), done); };
+  [ws setDefaultApplicationAtURL:app
+            toOpenURLsWithScheme:@"http"
+               completionHandler:^(NSError* error) {
+                 if (error) return finish(error);
+                 [ws setDefaultApplicationAtURL:app toOpenURLsWithScheme:@"https" completionHandler:finish];
+               }];
+}
+
 @implementation TsubasaSettingsWindow {
   __weak id<TsubasaViewsHost> _host;
   NSWindow* _window;
@@ -1073,6 +1091,17 @@ static NSString* HostOrURL(NSString* url) {
     };
     TsubasaSettingGroup* project = [me group:@"Open source"
                                         rows:@[
+                                          [me row:@"The tour"
+                                               detail:@"A minute through Tsubasa and its shortcuts, over the whole screen."
+                                                words:@"tour onboarding welcome introduction getting started tutorial learn shortcuts help"
+                                              control:^NSView* {
+                                                return [me button:@"Take the Tour" press:^(NSButton*) {
+                                                  TsubasaSettingsWindow* m = weak;
+                                                  if (!m) return;
+                                                  [m->_window orderOut:nil];
+                                                  [m->_host showTour];
+                                                }];
+                                              }],
                                           [me row:@"What's new"
                                                detail:@"Every version of Tsubasa and what changed in it."
                                                 words:@"changelog what's new whats new changes release notes version history"
@@ -1687,8 +1716,7 @@ static NSString* HostOrURL(NSString* url) {
   __weak TsubasaSettingsWindow* weak = self;
   NSWorkspace* ws = NSWorkspace.sharedWorkspace;
   NSURL* app = NSBundle.mainBundle.bundleURL;
-  NSURL* current = [ws URLForApplicationToOpenURL:[NSURL URLWithString:@"https://example.com"]];
-  const BOOL isDefault = current && [current.URLByStandardizingPath isEqual:app.URLByStandardizingPath];
+  const BOOL isDefault = TsubasaIsDefaultBrowser();
   NSMutableArray* rows = [NSMutableArray array];
   [rows addObject:[self row:@"Default browser"
                      detail:isDefault ? @"Tsubasa is your default browser. Links from other apps open in the mini window."
@@ -1697,20 +1725,7 @@ static NSString* HostOrURL(NSString* url) {
                     control:^NSView* {
                       if (isDefault) return nil;
                       return [weak button:@"Make Default"
-                                    press:^(NSButton* b) {
-                                      [NSWorkspace.sharedWorkspace setDefaultApplicationAtURL:app
-                                               toOpenURLsWithScheme:@"http"
-                                                  completionHandler:^(NSError* error) {
-                                                    if (error) return;
-                                                    [NSWorkspace.sharedWorkspace setDefaultApplicationAtURL:app
-                                                             toOpenURLsWithScheme:@"https"
-                                                                completionHandler:^(NSError*) {
-                                                                  dispatch_async(dispatch_get_main_queue(), ^{
-                                                                    [weak rebuild];
-                                                                  });
-                                                                }];
-                                                  }];
-                                    }];
+                                    press:^(NSButton*) { TsubasaMakeDefaultBrowser(^{ [weak rebuild]; }); }];
                     }]];
   // PDFs: Tsubasa says it can view them, but macOS keeps whichever app had them until asked.
   UTType* pdf = UTTypePDF;

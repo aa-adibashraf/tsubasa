@@ -317,6 +317,14 @@ API_AVAILABLE(macos(14.0))
 - (void)setApplePasswords:(NSDictionary<NSString*, id>*)status;
 // Fill: whether the page had a login field to focus.
 - (void)applePasswordsFocusedField:(BOOL)found;
+// A page waits for a passkey in its sign-in field, where the browser would show a menu of them over
+// Tsubasa's own list: they go in that list instead, with the site's logins. Each: @"title" (whose),
+// @"detail" (where it's kept: "Passkey • Apple Passwords") and @"kind" (NSNumber: 0 a passkey, 1 one
+// on another device). `use` takes the index of the one picked; -1 only asks whether the page still
+// waits for one (NO: not any more). NO: Tsubasa has no list there, and the browser's menu shows.
+- (BOOL)showPasskeys:(NSArray<NSDictionary<NSString*, id>*>*)passkeys
+              forTab:(TsubasaTab)tab
+                 use:(BOOL (^)(NSInteger index))use;
 // Sign in with Apple (the browser shows macOS's sheet over the window): the page under it goes
 // quiet under a veil from where the person clicked, until it ends. `signedIn`: Apple's answer went
 // to the page.

@@ -24,6 +24,7 @@ any script at another tree, such as a new Chromium version prepared beside the c
 | `downloads` | Downloads: what Chromium's own are up to, pausing and keeping them, their folder, and Download Link in a page's menu |
 | `boosts`, `panel-history`, `duplicate-page` | Boosts (your own changes to sites), history for the ⌘T panel, and Duplicate Page (a copy beside the page, with its history). |
 | `passkeys`, `apple-signin` | Passkeys from iCloud Keychain with Touch ID (the page's window found in Tsubasa's own windows), and Sign in with Apple with macOS's own sheet (`apple_signin`: Apple's sign-in runs in a WebKit view, which hands it to macOS; Apple's answer goes back to the page). Both need Apple's web browser passkey entitlement (below). |
+| `one-login-list` | The passkeys a page waits for go in Tsubasa's list under the sign-in field, with the site's logins, instead of a menu of Chromium's over it (`passkeys_hook.h`). |
 | `printing`, `bookmarks`, `private-windows` | macOS's own print panel; Chrome's bookmarks behind ⌘D and ⌘T › Bookmarks; and private windows: Tsubasa's window over an off-the-record profile, with nothing kept. |
 | `one-window`, `side-panels`, `no-tips` | Only Tsubasa's windows: whatever would open a Chrome window (an extension's `windows.create`, a menu, a tab "moved to a new window") uses Tsubasa's, and Chrome-only menu items are gone. An extension's side panel is a drawer beside its page. No Chrome tips, tutorials or first-run page. |
 | `cuttings` | Loads a page out of sight, with a space's logins, finds one piece of it, pictures that and lets the page go: for the pieces on a space's board. |
@@ -238,6 +239,28 @@ width, name, folder and pin come from the core (`Gone` in `state.rs`, for this r
 Chromium's list of closed tabs (`undo-close.patch`), its logins from its space. Pages closed together come
 back together, and one still closing just opens again. Agents' pages aren't in either list. The page that
 comes in front says so in its grip the first few times. `node tsubasa/host/reopen-test.mjs APP LIB` checks it.
+
+## Sign-in fields
+
+`node tsubasa/host/passwords/browser-test.mjs APP LIB [OUT]` checks the list under a sign-in field in a browser: its place in
+every kind of frame, and the page's passkeys in it (Chromium's virtual authenticator). `TSUBASA_TEST_LOGINS="a@b.c d@e.f"`
+answers for the Passwords app, so no code is asked for and nothing is remembered in your preferences.
+
+## The tour
+
+The first time Tsubasa opens on a Mac it shows itself: a day told by the sky, over the whole screen, each hour with
+one thing to do and the keys that really do it. ⌘T, "tour", or Settings › About, for it again.
+`tsubasa/host/tsubasa_tour.mm` is the day, its keys, pages, stars and bird, and the window it's in;
+`tsubasa_tour_sky.mm` draws the sky and clouds with `tour/sky.metal` (compiled as a tour begins; without Metal it's
+a gradient); `tsubasa_tour_art.mm` draws the pages. Everything moves by springs on one clock, so a test can go to
+any moment of it and take its picture without a window (`TsubasaTourTest`).
+
+It comes by itself only when there's nothing in the store and no version has run before (`TsubasaLastBuild`,
+`TsubasaTourSeen`), and never in a test unless `TSUBASA_TEST_TOUR=1`. An empty space's ⌘T waits till it's over.
+With Reduce Motion the hours fade into each other and nothing flies.
+
+    tsubasa/scripts/checks.sh OUT tourtest                 every hour, by its keys and by clicks
+    node tsubasa/host/tour/browser-test.mjs APP LIB [OUT]  in a new profile; TSUBASA_TOUR_GPU=1 VERBOSE=1 for its frames
 
 ## Checks off-screen
 

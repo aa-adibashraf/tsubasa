@@ -666,6 +666,8 @@ static void TsubasaSilenceChromeTooltips(NSWindow* host) {
 
 - (void)searchFromAnywhere {
   if (!_core) return;
+  // In the tour it's one of the stars.
+  if (TsubasaTourShown() && NSApp.isActive) return TsubasaTourAnywhere();
   // Pressed again: it closes.
   if (_panel.shown) {
     tsubasa_core_panel_close(_core);
@@ -1044,6 +1046,10 @@ static NSString* TsubasaFavSite(NSString* url) {
 
 - (NSDictionary<NSString*, id>*)applePasswords {
   return _applePasswords;
+}
+
+- (BOOL)showPasskeys:(NSArray<NSDictionary<NSString*, id>*>*)passkeys forTab:(TsubasaTab)tab use:(BOOL (^)(NSInteger index))use {
+  return TsubasaLoginAssistPasskeys(_logins, passkeys, tab, use);
 }
 
 - (void)applePasswords:(uint32_t)action {
@@ -2196,6 +2202,19 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
             said = [said stringByAppendingFormat:@"[%@ | %@ | %@]", mark[@"folder"], mark[@"title"], mark[@"url"]];
           }
         }
+      } else if ([what isEqualToString:@"tour"]) {
+        [me showTourAside:YES];
+      } else if ([what hasPrefix:@"tour="]) {
+        // An act in the one that's shown ("tour=key cmd+t"), or its picture: drawn again ("tour=picture
+        // /path.png") or as it is on the screen ("tour=screen /path.png").
+        NSString* it = [what substringFromIndex:5];
+        if ([it hasPrefix:@"screen "]) {
+          for (NSWindow* w in NSApp.windows) {
+            if (w.visible && [w.className isEqualToString:@"TourWindow"]) said = @([me snapshot:w to:[it substringFromIndex:7]]).stringValue;
+          }
+        } else said = !TsubasaTourShown() ? (me->_panel.shown ? @"no tour, and ⌘T" : @"no tour")
+               : [it hasPrefix:@"picture "] ? @(TsubasaTourPicture([it substringFromIndex:8])).stringValue
+                                            : TsubasaTourTest(it);
       } else if ([what isEqualToString:@"reader"]) {
         [me toggleReaderForTab:tab];
       } else if ([what isEqualToString:@"readeron"]) {
@@ -2361,6 +2380,37 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
           for (int i = 1; i <= 8; ++i) send(NSEventTypeLeftMouseDragged, at(x0 + (x1 - x0) * i / 8, y0 + (y1 - y0) * i / 8));
           send(NSEventTypeLeftMouseUp, at(x1, y1));
         }
+      } else if ([what hasPrefix:@"click="]) {
+        // "x y": a click in the page in front, in its points from its top left.
+        NSArray<NSString*>* n = [[what substringFromIndex:6] componentsSeparatedByString:@" "];
+        NSView* page = [me pageViewOfTab:tab];
+        if (n.count == 2 && page) {
+          [me->_window makeFirstResponder:page];
+          const NSPoint p = [page convertPoint:NSMakePoint(n[0].doubleValue, page.bounds.size.height - n[1].doubleValue) toView:nil];
+          // Off-screen the window isn't key, and AppKit keeps a first click from its views.
+          NSView* under = me->_window.isKeyWindow ? nil : [page hitTest:[page.superview convertPoint:p fromView:nil]];
+          for (NSEventType t : {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp}) {
+            const BOOL up = t == NSEventTypeLeftMouseUp;
+            NSEvent* e = [NSEvent mouseEventWithType:t location:p modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                        windowNumber:me->_window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:up ? 0 : 1];
+            [NSApp sendEvent:e];
+            if (up) [under mouseUp:e];
+            else [under mouseDown:e];
+          }
+        }
+      } else if ([what hasPrefix:@"passkeys="]) {
+        // As the browser hands them over: "a@b.c d@e.f", and one on another device.
+        NSMutableArray* passkeys = [NSMutableArray array];
+        for (NSString* user in [[what substringFromIndex:9] componentsSeparatedByString:@" "]) {
+          [passkeys addObject:@{@"title" : user, @"detail" : @"Passkey • Apple Passwords", @"kind" : @0}];
+        }
+        [passkeys addObject:@{@"title" : @"Use Passkey from Another Device", @"detail" : @"", @"kind" : @1}];
+        said = @([me showPasskeys:passkeys forTab:tab use:^BOOL(NSInteger index) {
+          if (index >= 0) fprintf(stderr, "tsubasa: passkey picked: %ld\n", (long)index);
+          return YES;
+        }]).stringValue;
+      } else if ([what isEqualToString:@"logins"]) {
+        said = TsubasaLoginAssistTest(me->_logins);
       } else if ([what hasPrefix:@"js="]) {
         // An expression (no commas), and what it gives.
         [me.delegate tsubasaRunScript:[what substringFromIndex:3] inTab:tab done:^(id v) { NSLog(@"tsubasa: js %@", v); }];
@@ -2393,6 +2443,11 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
           if (!w.visible || ![w.className containsString:@"Popover"]) continue;
           said = @([me snapshot:w to:[what substringFromIndex:8]]).stringValue;
           break;
+        }
+      } else if ([what hasPrefix:@"snaplogins="]) {
+        // The list under a sign-in field, as a picture.
+        for (NSWindow* w in NSApp.windows) {
+          if (w.visible && [w.className isEqualToString:@"TsubasaLoginList"]) said = @([me snapshot:w to:[what substringFromIndex:11]]).stringValue;
         }
       } else if ([what hasPrefix:@"popover="]) {
         [me->_bar showPopover:[what substringFromIndex:8].intValue];
@@ -2451,10 +2506,64 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
   [self wake];
 }
 
+// The tour (tsubasa_tour.mm), over the whole screen this window is on.
+- (void)showTour {
+  if (!_core || TsubasaTourShown()) return;
+  if (_private) return [self privateBeep];
+  [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"TsubasaTourSeen"];
+  [self showTourAside:NO];
+}
+
+- (void)showTourAside:(BOOL)aside {
+  // An empty space's ⌘T waits till it's over.
+  tsubasa_core_hold_panel(_core, 1);
+  __weak TsubasaWindowController* weak = self;
+  TsubasaShowTour(_window, aside,
+                  ^(void (^found)(NSArray<NSDictionary*>*)) { [weak importSources:found]; },
+                  ^(NSDictionary* source, void (^done)(NSString*)) {
+                    [weak importFrom:source
+                           bookmarks:[source[@"bookmarks"] boolValue]
+                             history:[source[@"history"] boolValue]
+                              spaces:[source[@"arcSidebar"] length] > 0
+                                done:done];
+                  },
+                  ^BOOL { return TsubasaIsDefaultBrowser(); },
+                  ^(void (^done)(void)) { aside ? done() : TsubasaMakeDefaultBrowser(done); },
+                  ^{
+                    TsubasaWindowController* me = weak;
+                    if (!me) return;
+                    // Under it, until it has cleared.
+                    if (!aside) [me->_window makeKeyWindow];
+                    if (me->_core) tsubasa_core_hold_panel(me->_core, 0);
+                    [me wake];
+                  });
+}
+
+// Tsubasa opened on this Mac for the first time: the tour comes first, as soon as there's a window for it
+// to end in.
+- (void)tourWhenReady:(int)tries {
+  if (!_window.isVisible && tries > 0) {
+    __weak TsubasaWindowController* weak = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 20), dispatch_get_main_queue(), ^{ [weak tourWhenReady:tries - 1]; });
+    return;
+  }
+  if (_window.isVisible) return getenv("TSUBASA_TEST_TOUR") ? [self showTourAside:YES] : [self showTour];
+  if (_core) tsubasa_core_hold_panel(_core, 0);
+}
+
 - (void)openStore:(NSString*)path {
-  if (tsubasa_core_open_store(_core, path.fileSystemRepresentation)) {
+  const BOOL opened = tsubasa_core_open_store(_core, path.fileSystemRepresentation);
+  if (opened) {
     _needsLists = YES;
     [self wake];
+  }
+  // Nothing kept here, and no version of Tsubasa has run on this Mac (TsubasaStartUpdates, below, notes
+  // this one). Tests have a display of their own, and ask for it: TSUBASA_TEST_TOUR=1.
+  NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
+  if (!opened && (TsubasaBenchScreen() ? getenv("TSUBASA_TEST_TOUR") != nullptr
+                                       : ![defaults objectForKey:@"TsubasaLastBuild"] && ![defaults objectForKey:@"SULastCheckTime"] && ![defaults boolForKey:@"TsubasaTourSeen"])) {
+    tsubasa_core_hold_panel(_core, 1);
+    [self tourWhenReady:200];
   }
   _favDir = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Tsubasa Favicons"];
   // Short tab titles (Apple Intelligence) too: a page keeps its short name from one launch to the next.
@@ -3394,6 +3503,7 @@ void TsubasaAgentHistory(NSString* query, void (^done)(NSArray<NSDictionary*>* i
     case 25: _focused ? [self printTab:_focused] : NSBeep(); return;
     case 27: [self rewind]; return;
     case 31: _focused ? [self showPageFiles:_focused] : NSBeep(); return;
+    case 32: [self showTour]; return;
     case 29: {
       NSString* url = _focused ? [self addressOfTab:_focused] : nil;
       if (_private) return [self privateBeep];

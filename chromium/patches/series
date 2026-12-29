@@ -48,4 +48,5 @@ tsubasa/hidden-chrome.patch
 tsubasa/cuttings.patch
 tsubasa/undo-close.patch
 tsubasa/downloads.patch
+tsubasa/one-login-list.patch
 tsubasa/windows-host.patch
