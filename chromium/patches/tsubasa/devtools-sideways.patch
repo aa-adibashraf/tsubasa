@@ -1,0 +1,36 @@
+Index: src/third_party/devtools-frontend/src/front_end/panels/elements/domTreeWidget.css
+===================================================================
+--- src.orig/third_party/devtools-frontend/src/front_end/panels/elements/domTreeWidget.css
++++ src/third_party/devtools-frontend/src/front_end/panels/elements/domTreeWidget.css
+@@ -464,6 +464,18 @@ li.shadow-root + ol.children {
+   display: inline-block;
+ }
+ 
++/* Tsubasa: in a narrow drawer (this is its width) lines wrap, and deep levels step in less, so
++   the tree doesn't scroll sideways. Word wrap off: as it was. */
++@media (width <= 700px) {
++  :host(:not(.elements-tree-nowrap)) .tree-outline-disclosure ol ol ol ol ol ol ol ol ol ol ol {
++    padding-inline-start: 4px;
++  }
++
++  :host(:not(.elements-tree-nowrap)) .tree-outline-disclosure li {
++    min-width: 100px;
++  }
++}
++
+ .tree-outline-disclosure li.in-clipboard .highlight {
+   outline: 1px dotted var(--sys-color-divider);
+ }
+Index: src/third_party/devtools-frontend/src/front_end/ui/settings/SourcesSettings.ts
+===================================================================
+--- src.orig/third_party/devtools-frontend/src/front_end/ui/settings/SourcesSettings.ts
++++ src/third_party/devtools-frontend/src/front_end/ui/settings/SourcesSettings.ts
+@@ -87,7 +87,7 @@ export const showWhitespacesInEditorSett
+ export const sourcesWordWrapSettingDescriptor: Common.Settings.SettingDescriptor<boolean> = {
+   name: 'sources.word-wrap',
+   type: Common.Settings.SettingType.BOOLEAN,
+-  defaultValue: false,
++  defaultValue: true,
+   storageType: Common.Settings.SettingStorageType.SYNCED,
+ };
+ 

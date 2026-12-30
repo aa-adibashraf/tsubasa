@@ -30,6 +30,7 @@ any script at another tree, such as a new Chromium version prepared beside the c
 | `cuttings` | Loads a page out of sight, with a space's logins, finds one piece of it, pictures that and lets the page go: for the pieces on a space's board. |
 | `hidden-chrome` | Chrome's own tab strip, covered by Tsubasa's window, isn't laid out or painted, and the window's title waits until page switching settles: with many pages, both were done on every switch. |
 | `extension-signin` | Extensions' sign-ins (`identity.launchWebAuthFlow`) with the real redirect address, which ungoogled's domain substitution rewrites. |
+| `devtools-sideways` | DevTools beside a page don't scroll sideways: code wraps in Sources (Word wrap is on until it's turned off), and deep levels of the Elements tree step in less in a narrow drawer. |
 | `test-offscreen` | With `TSUBASA_TEST_OFFSCREEN` set, no window can leave the bench display (below). |
 | `windows-host` | Tsubasa on Windows (last in `series`): `page_host_win.{h,cc}` (Tsubasa's window, `tsubasa_win.dll`, over a never-shown browser whose tabs it shows; each page in a frameless widget whose window goes into Tsubasa's column), `tsubasa_win.h`, Tsubasa's `BUILD.gn` split into macOS and Windows source sets, and the two hooks (`chrome_browser_main.cc`, `ui/tabs/BUILD.gn`). What the interface asks of it beyond that: `extras_win` (`tsubasa/docs/windows-extras.md`), `media_win`, `importer_win`, `shield_win`. See `tsubasa/docs/handoff-windows.md`. |
 
