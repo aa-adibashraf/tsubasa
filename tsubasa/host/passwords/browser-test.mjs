@@ -96,11 +96,41 @@ async function place(name, path, [x, y], ...real) {
 // is filled as it is then.
 async function codes() {
   const value = "js=document.querySelector('#u').value";
-  const r = await run(['/code'], [...click(200, 60), ...snap('codes'), '5:code=125', '5.2:logins', '5.4:code=36', '6.2:logins', `6.4:${value}`]);
+  const r = await run(['/code'], [...click(200, 60), ...snap('codes'), '5.4:code=36', '6.2:logins', `6.4:${value}`]);
   under('a code field', r.said[0], 60, 40);
-  check('the verification codes, by account', /^\[?a@b\.c \/ Verification code · www\.site\.localhost\]? \| \[?d@e\.f \/ Verification code/.test(r.said[0]?.rows), r.said[0]?.rows);
-  check('↩ fills the chosen one’s code, and the list goes', /js 10000[12]/.test(r.err) && r.said[2]?.list === 'no', `${r.said[1]?.rows} → ${(r.err.match(/tsubasa: (js|act js).*/g) || []).at(-1)}; list ${r.said[2]?.list}`);
+  check('the verification codes, by account, the first chosen', /^\[a@b\.c \/ Verification code · www\.site\.localhost\] \| d@e\.f \/ Verification code/.test(r.said[0]?.rows), r.said[0]?.rows);
+  check('↩ fills the chosen one’s code, and the list goes', /js 100001/.test(r.err) && r.said[1]?.list === 'no', `${r.said[0]?.rows} → ${(r.err.match(/tsubasa: (js|act js).*/g) || []).at(-1)}; list ${r.said[1]?.list}`);
 }
+// Off-screen the mini window never has the keyboard, and its page would say it isn't focused: it's told it is.
+async function focused(address) {
+  const ws = new WebSocket(address);
+  await new Promise((r, no) => { ws.onopen = r; ws.onerror = () => no(new Error('no DevTools')); });
+  let id = 0;
+  const calls = new Map();
+  ws.onmessage = ({ data }) => { const m = JSON.parse(data); calls.get(m.id)?.(m.result); };
+  const send = (method, params = {}, sessionId) => new Promise((ok) => { calls.set(++id, ok); ws.send(JSON.stringify({ id, method, params, sessionId })); });
+  await sleep(3000);
+  for (const t of (await send('Target.getTargets')).targetInfos.filter((t) => t.type === 'page' && t.url.includes('site.localhost'))) {
+    const { sessionId } = await send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
+    await send('Emulation.setFocusEmulationEnabled', { enabled: true }, sessionId);
+  }
+}
+// A page in Peek or the mini window (the strip's page is another): the list, esc for the list alone, a code.
+async function over(name, act) {
+  const during = act === 'mini' ? focused : undefined;
+  const [logins, code] = await Promise.all([
+    run(['/plain'], [`3.6:${act}`, '6.4:over click=200 60', '7.3:logins', ...(out ? [`7.4:snaplogins=${join(out, act)}.png`] : []), '7.6:over code=53', '8:logins', '8.2:over click=200 60', '9.1:logins', '9.3:over code=125', '9.5:logins'], {}, during),
+    run(['/code'], [`3.6:${act}`, '6.4:over click=200 60', '7.3:logins', '7.6:over code=36', '8.4:logins', "8.6:over js=document.querySelector('#u').value"], {}, during),
+  ]);
+  check(`${name}: ran to the end`, !logins.early && !code.early, `died ${logins.early} ${code.early}`);
+  const [first, shut, again, down] = logins.said;
+  under(name, first, 60, 40);
+  check(`${name}: the site’s logins, the first chosen`, /^\[a@b\.c \/ .*\] \| d@e\.f \/ .* \| Open Passwords/.test(first?.rows), first?.rows);
+  check(`${name}: esc closes the list, not the page`, shut?.list === 'no' && again?.list && again.list !== 'no', `${shut?.list}, then ${again?.list}`);
+  check(`${name}: ↓ chooses the next`, /^a@b\.c.*\[d@e\.f/.test(down?.rows), down?.rows);
+  check(`${name}: a verification code, filled with ↩`, /Verification code/.test(code.said[0]?.rows) && /js 100001/.test(code.err) && code.said[1]?.list === 'no', `${code.said[0]?.rows} → ${(code.err.match(/tsubasa: js .*/g) || []).at(-1)}`);
+}
+const peek = () => over('in Peek', 'peek'), mini = () => over('in the mini window', 'mini');
 async function moves() {
   const r = await run(['/moves'], [...click(200, 105), "4.7:js=document.querySelector('iframe').style.top='190px'", '5.8:logins', '5.9:code=53', '6.2:logins']);
   under('before it moves', r.said[0], 60, 80);
@@ -165,7 +195,7 @@ const parts = {
   other: () => place('in a frame from another site, with a border', '/other', [200, 200], 100, 170),
   nested: () => place('in a frame in a frame', '/nested', [200, 200], 90, 180),
   half: () => place('in a frame drawn smaller', '/half', [250, 145], 145, 130, 300, 37.5),
-  codes, moves, handed, passkeys, passkeysInFrame, alone,
+  codes, peek, mini, moves, handed, passkeys, passkeysInFrame, alone,
 };
 // Each has its own browser and profile: five at a time.
 const only = process.env.ONLY?.split(',');

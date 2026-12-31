@@ -249,6 +249,7 @@ void TsubasaLoginAssistTab(id assist, TsubasaTab tab, NSString* url, float loadi
 void TsubasaLoginAssistTabClosed(id assist, TsubasaTab tab);
 void TsubasaLoginAssistFill(id assist);
 BOOL TsubasaLoginAssistPasskeys(id assist, NSArray<NSDictionary*>* passkeys, TsubasaTab tab, BOOL (^use)(NSInteger index));
+BOOL TsubasaLoginAssistListShown(id assist);  // the list is up (it has the arrows, ↩ and esc)
 NSString* TsubasaLoginAssistTest(id assist);
 extern NSString* const kTsubasaFocusPasswordField;
 // The tab bar's own (bar position, layout, settings).

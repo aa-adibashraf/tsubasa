@@ -1062,6 +1062,18 @@ static NSString* TsubasaFavSite(NSString* url) {
   return _focused;
 }
 
+- (TsubasaTab)peekedTab {
+  return _overlays.peekTab;
+}
+
+- (TsubasaTab)miniTab {
+  return _overlays.miniTab;
+}
+
+- (NSWindow*)miniWindow {
+  return _overlays.miniWindow;
+}
+
 - (NSView*)pageViewOfTab:(TsubasaTab)tab {
   return TsubasaKeyViewIn([_strip columnOf:tab]);
 }
@@ -2187,11 +2199,15 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
     NSRange colon = [act rangeOfString:@":"];
     if (colon.location == NSNotFound) continue;
     const double at = [act substringToIndex:colon.location].doubleValue;
-    NSString* what = [act substringFromIndex:NSMaxRange(colon)];
+    // "over click=…": to the page in Peek or the mini window (click, code, type and js only).
+    NSString* whole = [act substringFromIndex:NSMaxRange(colon)];
+    const BOOL over = [whole hasPrefix:@"over "];
+    NSString* what = over ? [whole substringFromIndex:5] : whole;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(at * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
       TsubasaWindowController* me = weak;
       if (!me) return;
-      const TsubasaTab tab = me->_focused;
+      const TsubasaTab tab = over ? (me->_overlays.miniTab ?: me->_overlays.peekTab) : me->_focused;
+      NSWindow* window = over ? ([me pageViewOfTab:tab].window ?: me->_window) : me->_window;
       NSString* said = @"";
       if ([what isEqualToString:@"bookmark"]) {
         [me toggleBookmarkForTab:tab];
@@ -2385,14 +2401,14 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
         NSArray<NSString*>* n = [[what substringFromIndex:6] componentsSeparatedByString:@" "];
         NSView* page = [me pageViewOfTab:tab];
         if (n.count == 2 && page) {
-          [me->_window makeFirstResponder:page];
+          [window makeFirstResponder:page];
           const NSPoint p = [page convertPoint:NSMakePoint(n[0].doubleValue, page.bounds.size.height - n[1].doubleValue) toView:nil];
           // Off-screen the window isn't key, and AppKit keeps a first click from its views.
-          NSView* under = me->_window.isKeyWindow ? nil : [page hitTest:[page.superview convertPoint:p fromView:nil]];
+          NSView* under = window.isKeyWindow ? nil : [page hitTest:[page.superview convertPoint:p fromView:nil]];
           for (NSEventType t : {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp}) {
             const BOOL up = t == NSEventTypeLeftMouseUp;
             NSEvent* e = [NSEvent mouseEventWithType:t location:p modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
-                                        windowNumber:me->_window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:up ? 0 : 1];
+                                        windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:up ? 0 : 1];
             [NSApp sendEvent:e];
             if (up) [under mouseUp:e];
             else [under mouseDown:e];
@@ -2471,13 +2487,16 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
         for (NSUInteger i = 0; i < (code ? 1 : t.length); ++i) {
           NSString* ch = code ? @"" : [t substringWithRange:NSMakeRange(i, 1)];
           [NSApp sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:held
-                                                 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:me->_window.windowNumber context:nil
+                                                 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber context:nil
                                                 characters:ch charactersIgnoringModifiers:ch isARepeat:NO keyCode:code ? (unsigned short)t.intValue : 0]];
         }
       } else if ([what isEqualToString:@"title"]) {
         said = me->_window.title;
       } else if ([what isEqualToString:@"peek"]) {
         [me peekTab:tab];
+      } else if ([what isEqualToString:@"mini"]) {
+        tsubasa_core_tab_float(me->_core, tab, 2);
+        [me wake];
       } else if ([what isEqualToString:@"sideclose"]) {
         for (NSNumber* t in [me->_sides copy]) [me closeSideOfTab:t.unsignedLongLongValue];
       } else if ([what isEqualToString:@"next"]) {
@@ -4515,7 +4534,8 @@ static NSString* TsubasaClipboardText(void) {
     [_strip setOverview:NO look:_look];
     return YES;
   }
-  if (!panel && key == kKeyEscape && _overlays.peekShown) {
+  // The list under a sign-in field in the peeked page takes the first Esc.
+  if (!panel && key == kKeyEscape && _overlays.peekShown && !TsubasaLoginAssistListShown(_logins)) {
     [_overlays closePeek];
     return YES;
   }
