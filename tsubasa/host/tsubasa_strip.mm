@@ -757,9 +757,21 @@ NSColor* AuroraColour(int i) {
 @interface TsubasaPromptCard : TsubasaPassView
 @property(copy) void (^onAnswer)(uint32_t answer);
 - (instancetype)initWithPrompt:(NSDictionary*)prompt ui:(CGFloat)ui favicon:(nullable NSImage*)favicon;
+- (void)place;  // under its page's grip, in the middle
 - (void)appear;
 - (void)disappear;
 @end
+
+// Words in the card, on as many lines as they need (at most `lines`): how tall they are.
+static CGFloat TsubasaWrap(NSTextField* t, CGFloat width, NSInteger lines) {
+  t.usesSingleLineMode = NO;
+  t.lineBreakMode = NSLineBreakByWordWrapping;
+  t.cell.wraps = YES;
+  t.cell.truncatesLastVisibleLine = YES;
+  t.maximumNumberOfLines = lines;
+  t.preferredMaxLayoutWidth = width;
+  return ceil(t.intrinsicContentSize.height);
+}
 
 @implementation TsubasaPromptCard {
   CGFloat _ui;
@@ -790,8 +802,9 @@ NSColor* AuroraColour(int i) {
                                        attributes:@{NSFontAttributeName : TsubasaFont(13.5 * ui, NSFontWeightRegular),
                                                     NSForegroundColorAttributeName : TsubasaFg(look, 0.6)}]];
   NSTextField* title = [NSTextField labelWithAttributedString:head];
-  title.lineBreakMode = NSLineBreakByTruncatingMiddle;
-  title.frame = NSMakeRect(pad + round(26 * ui), y, W - 2 * pad - round(26 * ui) - round(24 * ui), round(18 * ui));
+  // A long address goes on a line of its own.
+  const CGFloat tw = W - 2 * pad - round(26 * ui) - round(24 * ui), titleH = std::max(round(18 * ui), TsubasaWrap(title, tw, 3));
+  title.frame = NSMakeRect(pad + round(26 * ui), y, tw, titleH);
   [content addSubview:title];
   __weak TsubasaPromptCard* weak = self;
   TsubasaControl* close = [[TsubasaControl alloc] initWithFrame:NSMakeRect(W - pad - round(18 * ui), y - 1, round(20 * ui), round(20 * ui))];
@@ -806,7 +819,7 @@ NSColor* AuroraColour(int i) {
     if (me.onAnswer) me.onAnswer(3);
   };
   [content addSubview:close];
-  y += round(30 * ui);
+  y += titleH + round(12 * ui);
   // What it asks for.
   NSArray* items = [prompt[@"items"] isKindOfClass:NSArray.class] ? prompt[@"items"] : @[];
   for (NSDictionary* item in items) {
@@ -820,11 +833,10 @@ NSColor* AuroraColour(int i) {
     [well addSubview:icon];
     [content addSubview:well];
     NSTextField* text = TsubasaLabel(item[@"text"] ?: @"", TsubasaFont(13 * ui, NSFontWeightMedium), TsubasaFg(look, 0.9));
-    text.lineBreakMode = NSLineBreakByTruncatingTail;
-    const CGFloat th = text.intrinsicContentSize.height;
-    text.frame = NSMakeRect(pad + round(38 * ui), y + (round(28 * ui) - th) / 2, W - 2 * pad - round(38 * ui), th);
+    const CGFloat iw = W - 2 * pad - round(38 * ui), th = TsubasaWrap(text, iw, 6), ih = std::max(round(28 * ui), th);
+    text.frame = NSMakeRect(pad + round(38 * ui), y + (ih - th) / 2, iw, th);
     [content addSubview:text];
-    y += round(34 * ui);
+    y += ih + round(6 * ui);
   }
   y += round(8 * ui);
   // The answers, right to left: Allow (the accent), Allow This Time (when it can), Block.
@@ -879,6 +891,17 @@ NSColor* AuroraColour(int i) {
   self.layer.shadowOffset = CGSizeMake(0, -round(6 * ui));
   self.layer.masksToBounds = NO;
   return self;
+}
+
+// Under the grip (7 pt from the top, 20 pt tall), centred. Its page may have no size yet (one opened by an
+// agent, in a space not shown since), so it's placed again each time the page gets one: margins that
+// stretch would keep it as far off the middle as it began.
+- (void)place {
+  const CGFloat W = self.superview.bounds.size.width;
+  self.frameOrigin = NSMakePoint(round(std::max<CGFloat>(0, (W - self.frame.size.width) / 2)), round(37 * _ui));
+}
+- (void)resizeWithOldSuperviewSize:(NSSize)old {
+  [self place];
 }
 
 // Grows out of the grip above it: from a pill's size at the top centre, on a spring.
@@ -2997,10 +3020,8 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
     [weak closePromptForTab:tab];
     done(answer == 3 ? 0 : answer);  // the ×: as Stop
   };
-  const CGFloat W = column.bounds.size.width;
-  card.frameOrigin = NSMakePoint(round(std::max<CGFloat>(8, (W - card.frame.size.width) / 2)), round(7 * ui + 20 * ui + 10 * ui));
-  card.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin;
   [column addSubview:card];
+  [card place];
   _prompts[@(tab)] = card;
   [card appear];
 }
@@ -3014,13 +3035,31 @@ static void TsubasaMoveColumn(NSView* v, NSRect frame, CATransform3D transform, 
   card.onAnswer = ^(uint32_t answer) {
     [host permissionForTab:tab answer:answer];
   };
-  // Under the grip (7 pt from the top, 20 pt tall), centred; it stays centred as the page resizes.
-  const CGFloat W = column.bounds.size.width;
-  card.frameOrigin = NSMakePoint(round(std::max<CGFloat>(8, (W - card.frame.size.width) / 2)), round(7 * ui + 20 * ui + 10 * ui));
-  card.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin;
   [column addSubview:card];
+  [card place];
   _prompts[@(tab)] = card;
   [card appear];
+}
+
+- (NSString*)promptSaid:(TsubasaTab)tab {
+  TsubasaPromptCard* card = _prompts[@(tab)];
+  if (!card) return @"none";
+  NSMutableString* said = [NSMutableString string];
+  NSMutableArray<NSView*>* left = [NSMutableArray arrayWithObject:card];
+  while (left.count) {
+    NSView* v = left.firstObject;
+    [left removeObjectAtIndex:0];
+    [left addObjectsFromArray:v.subviews];
+    if (![v isKindOfClass:NSTextField.class]) continue;
+    NSTextField* t = (NSTextField*)v;
+    // Whether all of it shows, laid out in the room it has.
+    NSMutableAttributedString* words = [t.attributedStringValue mutableCopy];
+    [words removeAttribute:NSParagraphStyleAttributeName range:NSMakeRange(0, words.length)];
+    const NSRect whole = [words boundingRectWithSize:NSMakeSize(t.bounds.size.width - 4, 10000) options:NSStringDrawingUsesLineFragmentOrigin];
+    [said appendFormat:@" | %@%@", t.stringValue, whole.size.height > t.bounds.size.height + 1 ? @" (cut)" : @""];
+  }
+  const NSRect f = card.frame;
+  return [NSString stringWithFormat:@"%.0f %.0f %.0f %.0f of %.0f%@", f.origin.x, f.origin.y, f.size.width, f.size.height, card.superview.bounds.size.width, said];
 }
 
 - (void)closePromptForTab:(TsubasaTab)tab {

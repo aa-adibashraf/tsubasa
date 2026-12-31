@@ -343,6 +343,8 @@ struct TsubasaLists {
              prompt:(nullable NSDictionary*)prompt
                done:(void (^)(uint32_t answer))done;
 - (void)closePromptForTab:(TsubasaTab)tab;
+// For tests: a page's card, and the page, in points: "x y w h of W", then what it says.
+- (NSString*)promptSaid:(TsubasaTab)tab;
 - (void)endFindIn:(TsubasaTab)tab;
 // A short word in a page's grip (it widens into a toast and settles back); NO if it has none showing.
 - (void)setNews:(int)count forTab:(TsubasaTab)tab;

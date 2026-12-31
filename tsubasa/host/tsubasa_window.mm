@@ -2492,6 +2492,10 @@ static NSView* TsubasaKeyViewIn(NSView* view) {
         }
       } else if ([what isEqualToString:@"title"]) {
         said = me->_window.title;
+      } else if ([what isEqualToString:@"needs"]) {
+        [me showAgentPage];  // the bar's button
+      } else if ([what isEqualToString:@"asks"]) {
+        said = [me->_strip promptSaid:tab];
       } else if ([what isEqualToString:@"peek"]) {
         [me peekTab:tab];
       } else if ([what isEqualToString:@"mini"]) {
