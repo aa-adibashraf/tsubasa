@@ -266,7 +266,11 @@ pub enum Event {
     /// Passwords is off, or the person must sign in to iCloud again.
     Unavailable(&'static str),
     /// One-time codes for a page: from Passwords (`source` "totp", for `domain`), Messages or Mail.
-    Codes { codes: Vec<Code> },
+    /// Passwords' own may come without the code itself, only whose it is: `current_code` gets it
+    /// (`auth`: for Touch ID).
+    Codes { codes: Vec<Code>, auth: bool },
+    /// The codes as they are now, asked for with `current_code`.
+    CurrentCode { codes: Vec<Code> },
     /// The helper answered a request with an error (its status, for the log).
     Failed { cmd: i64, status: i64 },
 }
@@ -346,7 +350,7 @@ impl ApplePasswords {
     fn request(&mut self, cmd: u32, qid: &str, body: Value, extra: Value) -> Vec<String> {
         self.next_id += 1;
         let site = extra.get("url").and_then(Value::as_str).unwrap_or("").to_string();
-        if matches!(cmd, 4 | 5 | 16) {
+        if matches!(cmd, 4 | 5 | 16 | 17) {
             self.asked.push_back((i64::from(cmd), self.next_id, site));
             // Never answered (the helper went quiet on some): the oldest go.
             while self.asked.len() > 64 {
@@ -399,6 +403,16 @@ impl ApplePasswords {
     /// One-time codes for the page at `url` (from Passwords, Messages or Mail).
     pub fn one_time_codes(&mut self, url: &str) -> Vec<String> {
         self.request(16, "CmdGetOneTimeCodes", json!({"ACT": 5, "TYPE": "oneTimeCodes", "frameURLs": [url]}), json!({}))
+    }
+
+    /// Passwords' verification code for the page at `url` as it is now, to fill (once the person has
+    /// picked it: macOS may ask for Touch ID).
+    pub fn current_code(&mut self, url: &str, user: &str) -> Vec<String> {
+        let mut body = json!({"ACT": 2, "TYPE": "oneTimeCodes", "frameURLs": [url]});
+        if !user.is_empty() {
+            body["username"] = Value::String(user.to_string());
+        }
+        self.request(17, "CmdDidFillOneTimeCode", body, json!({}))
     }
 
     /// Saves a login for `host` (a new one, or a new password for one there).
@@ -479,7 +493,7 @@ impl ApplePasswords {
                 self.pending.clear();
                 (vec![], vec![Event::Unavailable("Sign in to iCloud again to use your passwords")])
             }
-            16 => {
+            16 | 17 => {
                 self.answered(cmd, &m);
                 let Some(text) = self.session.as_ref().and_then(|s| s.open(payload.get("SMSG").unwrap_or(&Value::Null)).ok()) else { return (vec![], vec![]) };
                 let Ok(r) = serde_json::from_str::<Value>(&text) else { return (vec![], vec![]) };
@@ -488,12 +502,13 @@ impl ApplePasswords {
                     return (vec![], vec![Event::Failed { cmd, status }]);
                 }
                 let s = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                let codes = entries(&r)
+                let codes: Vec<Code> = entries(&r)
                     .iter()
                     .map(|e| Code { code: s(e, "code"), source: s(e, "source"), domain: s(e, "domain"), user: s(e, "username") })
-                    .filter(|c| !c.code.is_empty())
+                    .filter(|c| !c.code.is_empty() || (cmd == 16 && c.source == "totp"))
                     .collect();
-                (vec![], vec![Event::Codes { codes }])
+                let auth = r.get("RequiresUserAuthenticationToFill").and_then(Value::as_bool).unwrap_or(false);
+                (vec![], vec![if cmd == 16 { Event::Codes { codes, auth } } else { Event::CurrentCode { codes } }])
             }
             4 | 5 => {
                 let host = self.answered(cmd, &m);
@@ -717,6 +732,49 @@ mod tests {
         let (_, ev) = p.receive(r#"{"cmd":6}"#);
         assert_eq!(ev, vec![Event::Saved { host: "example.com".into(), user: "ana@example.com".into() }]);
     }
+
+    #[test]
+    fn verification_codes_are_listed_without_the_code_then_asked_for() {
+        let v = vectors();
+        let t = &v["rfc"];
+        let mut p = ApplePasswords::default();
+        let mut s = Session::with(&I, &a(), true, false);
+        s.answer(t["msg1"].as_str().unwrap(), "123456").unwrap();
+        s.finish(t["msg3"].as_str().unwrap()).unwrap();
+        p.session = Some(s);
+        // As the helper seals: its IV first.
+        let reply = |p: &ApplePasswords, cmd: i64, r: Value| {
+            let s = p.session.as_ref().unwrap();
+            let sealed = s.seal_bytes(r.to_string().as_bytes(), Some([7; 16])).unwrap();
+            let (body, iv) = sealed.split_at(sealed.len() - 16);
+            let data = s.bits(&[iv, body].concat(), false);
+            json!({"cmd": cmd, "payload": {"SMSG": {"TID": s.tid(), "SDATA": data}}}).to_string()
+        };
+        let sent = |p: &ApplePasswords, out: &[String]| {
+            let m: Value = serde_json::from_str(&out[0]).unwrap();
+            let payload: Value = serde_json::from_str(m["payload"].as_str().unwrap()).unwrap();
+            (m["cmd"].as_i64().unwrap(), payload["QID"].as_str().unwrap().to_string(), ours(p.session.as_ref().unwrap(), &payload["SMSG"]))
+        };
+        let code = |code: &str, source: &str| Code { code: code.into(), source: source.into(), domain: "github.com".into(), user: "ana".into() };
+        let url = "https://github.com/sessions/two-factor/app";
+
+        let out = p.one_time_codes(url);
+        assert_eq!(sent(&p, &out), (16, "CmdGetOneTimeCodes".into(), json!({"ACT": 5, "TYPE": "oneTimeCodes", "frameURLs": [url]})));
+        // Passwords' own says whose it is, not what it is; one from Messages without its code is no use.
+        let m = reply(&p, 16, json!({"STATUS": 0, "RequiresUserAuthenticationToFill": true, "Entries": [
+            {"source": "totp", "domain": "github.com", "username": "ana"}, {"source": "sms"}]}));
+        assert_eq!(p.receive(&m).1, vec![Event::Codes { codes: vec![code("", "totp")], auth: true }]);
+
+        let out = p.current_code(url, "ana");
+        assert_eq!(sent(&p, &out), (17, "CmdDidFillOneTimeCode".into(), json!({"ACT": 2, "TYPE": "oneTimeCodes", "frameURLs": [url], "username": "ana"})));
+        let m = reply(&p, 17, json!({"STATUS": 0, "Entries": [{"source": "totp", "domain": "github.com", "username": "ana", "code": "123456"}]}));
+        assert_eq!(p.receive(&m).1, vec![Event::CurrentCode { codes: vec![code("123456", "totp")] }]);
+        // Not let (no Touch ID), or none.
+        let m = reply(&p, 17, json!({"STATUS": 1}));
+        assert_eq!(p.receive(&m).1, vec![Event::Failed { cmd: 17, status: 1 }]);
+        let m = reply(&p, 16, json!({"STATUS": 3}));
+        assert_eq!(p.receive(&m).1, vec![Event::Codes { codes: vec![], auth: false }]);
+    }
 }
 
 // The C ABI below takes the view layer's pointers, as ffi.rs does.
@@ -729,6 +787,7 @@ pub struct TsubasaApplePasswords {
 }
 
 fn event_json(e: &Event) -> Value {
+    let list = |codes: &[Code]| codes.iter().map(|c| json!({"code": c.code, "source": c.source, "domain": c.domain, "user": c.user})).collect::<Vec<_>>();
     match e {
         Event::Ready => json!({"kind": "ready"}),
         Event::NeedPin => json!({"kind": "need-pin"}),
@@ -741,10 +800,8 @@ fn event_json(e: &Event) -> Value {
         Event::Password { host, user, password } => json!({"kind": "password", "host": host, "user": user, "password": password}),
         Event::Saved { host, user } => json!({"kind": "saved", "host": host, "user": user}),
         Event::Unavailable(why) => json!({"kind": "unavailable", "why": why}),
-        Event::Codes { codes } => json!({
-            "kind": "codes",
-            "codes": codes.iter().map(|c| json!({"code": c.code, "source": c.source, "domain": c.domain, "user": c.user})).collect::<Vec<_>>(),
-        }),
+        Event::Codes { codes, auth } => json!({"kind": "codes", "auth": auth, "count": codes.len(), "codes": list(codes)}),
+        Event::CurrentCode { codes } => json!({"kind": "current-code", "count": codes.len(), "codes": list(codes)}),
         Event::Failed { cmd, status } => json!({"kind": "failed", "cmd": cmd, "status": status}),
     }
 }
@@ -809,6 +866,12 @@ pub extern "C" fn tsubasa_applepw_open(p: *mut TsubasaApplePasswords, host: *con
 pub extern "C" fn tsubasa_applepw_codes(p: *mut TsubasaApplePasswords, url: *const std::ffi::c_char) -> *const std::ffi::c_char {
     let u = text(url).to_string();
     answer(p, |a| (a.one_time_codes(&u), vec![]))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tsubasa_applepw_current_code(p: *mut TsubasaApplePasswords, url: *const std::ffi::c_char, user: *const std::ffi::c_char) -> *const std::ffi::c_char {
+    let (u, who) = (text(url).to_string(), text(user).to_string());
+    answer(p, |a| (a.current_code(&u, &who), vec![]))
 }
 
 #[unsafe(no_mangle)]

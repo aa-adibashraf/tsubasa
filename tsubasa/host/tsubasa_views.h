@@ -249,6 +249,7 @@ void TsubasaLoginAssistTab(id assist, TsubasaTab tab, NSString* url, float loadi
 void TsubasaLoginAssistTabClosed(id assist, TsubasaTab tab);
 void TsubasaLoginAssistFill(id assist);
 BOOL TsubasaLoginAssistPasskeys(id assist, NSArray<NSDictionary*>* passkeys, TsubasaTab tab, BOOL (^use)(NSInteger index));
+BOOL TsubasaLoginAssistListShown(id assist);  // the list is up (it has the arrows, ↩ and esc)
 NSString* TsubasaLoginAssistTest(id assist);
 extern NSString* const kTsubasaFocusPasswordField;
 // The tab bar's own (bar position, layout, settings).
@@ -342,6 +343,8 @@ struct TsubasaLists {
              prompt:(nullable NSDictionary*)prompt
                done:(void (^)(uint32_t answer))done;
 - (void)closePromptForTab:(TsubasaTab)tab;
+// For tests: a page's card, and the page, in points: "x y w h of W", then what it says.
+- (NSString*)promptSaid:(TsubasaTab)tab;
 - (void)endFindIn:(TsubasaTab)tab;
 // A short word in a page's grip (it widens into a toast and settles back); NO if it has none showing.
 - (void)setNews:(int)count forTab:(TsubasaTab)tab;

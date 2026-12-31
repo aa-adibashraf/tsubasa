@@ -10,7 +10,8 @@
 //   an embedded frame): a script in Tsubasa's isolated world says what it is and where. A username
 //   or password field lists the site's logins (only that site's); a new-password field offers a
 //   strong password; a code field offers one-time codes (Passwords' own, Messages, Mail). Picking
-//   a login asks the helper for its password (macOS may ask for Touch ID) and fills the form.
+//   a login asks the helper for its password (macOS may ask for Touch ID) and fills the form;
+//   picking one of Passwords' codes asks for it as it is then.
 // - A page waiting for a passkey in that field: the browser hands its passkeys over instead of
 //   showing a menu of its own on top (showPasskeys:forTab:use:), and they're in the same list.
 // - A sign-in goes through (↩ or a click with a password typed, then the page moves on or the field
@@ -33,6 +34,9 @@
 // The window controller (tsubasa_window.mm), for its login assistant.
 @interface TsubasaWindowController (Passwords)
 - (TsubasaTab)focusedTab;
+- (TsubasaTab)peekedTab;  // 0: none
+- (TsubasaTab)miniTab;    // 0: none
+- (nullable NSWindow*)miniWindow;
 - (nullable NSView*)pageViewOfTab:(TsubasaTab)tab;
 - (nullable NSImage*)faviconForTab:(TsubasaTab)tab;
 @end
@@ -518,6 +522,7 @@ NSString* StillThereScript(NSString* password) {
 - (void)logins:(NSString*)host;
 - (void)password:(NSString*)site user:(NSString*)user;
 - (void)codes:(NSString*)url;
+- (void)currentCode:(NSString*)url user:(NSString*)user;
 // Opens the Passwords app at a site's logins, or at a new password for it.
 - (void)openPasswords:(NSString*)host newPassword:(BOOL)newPassword;
 - (void)save:(NSString*)host user:(NSString*)user password:(NSString*)password;
@@ -997,7 +1002,33 @@ static NSArray<NSValue*>* CodeWindows(void) {
 }
 
 - (void)codes:(NSString*)url {
+  if (NSArray<NSString*>* test = TestLogins()) {
+    // As Passwords gives its own: whose they are, without the code.
+    NSMutableArray* codes = [NSMutableArray array];
+    for (NSString* user in test) {
+      if (user.length) [codes addObject:@{@"code" : @"", @"source" : @"totp", @"domain" : [NSURL URLWithString:url].host ?: @"", @"user" : user}];
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      [self tell:@{@"kind" : @"codes", @"codes" : codes, @"auth" : @YES}];
+    });
+    return;
+  }
   if ([self launch] && _core) [self apply:tsubasa_applepw_codes(_core, url.UTF8String)];
+}
+
+- (void)currentCode:(NSString*)url user:(NSString*)user {
+  if (NSArray<NSString*>* test = TestLogins()) {
+    // 100001 for the first, 100002 for the second…
+    NSMutableArray* codes = [NSMutableArray array];
+    for (NSString* u in test) {
+      [codes addObject:@{@"code" : [NSString stringWithFormat:@"%lu", 100001 + (unsigned long)codes.count], @"source" : @"totp", @"domain" : [NSURL URLWithString:url].host ?: @"", @"user" : u}];
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      [self tell:@{@"kind" : @"current-code", @"codes" : codes}];
+    });
+    return;
+  }
+  if ([self launch] && _core) [self apply:tsubasa_applepw_current_code(_core, url.UTF8String, user.UTF8String)];
 }
 
 - (void)save:(NSString*)host user:(NSString*)user password:(NSString*)password {
@@ -1350,6 +1381,7 @@ static NSArray<NSValue*>* CodeWindows(void) {
 - (void)tabClosed:(TsubasaTab)tab;
 - (void)fillPassword;
 - (BOOL)passkeys:(NSArray<NSDictionary*>*)passkeys tab:(TsubasaTab)tab use:(BOOL (^)(NSInteger index))use;
+- (BOOL)listShown;
 - (NSString*)test;
 @end
 
@@ -1377,6 +1409,8 @@ static NSString* PasskeyDetail(NSString* said) {
   TsubasaTab _fillTab;
   NSInteger _fillFrame;
   NSString* _fillHost;
+  // One of Passwords' codes picked, waiting for the code as it is now: @{tab, frame, host, user, domain, code (as listed)}.
+  NSDictionary* _codeWanted;
   // What was filled per host (no "Save?" for it), and strong passwords made per host.
   NSMutableDictionary<NSString*, NSString*>* _filled;
   NSMutableDictionary<NSString*, NSString*>* _made;
@@ -1387,7 +1421,10 @@ static NSString* PasskeyDetail(NSString* said) {
   // Tabs with a login form in use (↩ and clicks there are watched), and the frame it's in.
   NSMutableDictionary<NSNumber*, NSNumber*>* _watching;
   CFAbsoluteTime _quietUntil;
-  NSString* _lastURL;
+  // Where each page was last, by tab.
+  NSMutableDictionary<NSNumber*, NSString*>* _lastURL;
+  // The last click or key was in the mini window (off-screen, no window of a test's is the key one).
+  BOOL _inMini;
   // Hosts asked for and not answered yet (and when).
   NSMutableDictionary<NSString*, NSNumber*>* _asking;
   // The key in the field, and what it was placed against (to take it away when that moves).
@@ -1417,6 +1454,7 @@ static NSString* PasskeyDetail(NSString* said) {
   _firstStep = [NSMutableDictionary dictionary];
   _watching = [NSMutableDictionary dictionary];
   _asking = [NSMutableDictionary dictionary];
+  _lastURL = [NSMutableDictionary dictionary];
   _listFrame = -1;
   [TsubasaPasswordHelper.shared addListener:self];
   __weak TsubasaLoginAssist* weak = self;
@@ -1441,11 +1479,23 @@ static NSString* PasskeyDetail(NSString* said) {
   return [_controller pageViewOfTab:tab];
 }
 
-- (TsubasaTab)focusedPageTab {
+// The page in hand: the mini window's while that has the keyboard, the one in Peek, or the strip's.
+- (TsubasaTab)frontTab {
   TsubasaWindowController* c = _controller;
-  const TsubasaTab tab = c.focusedTab;
+  if (c.miniTab && (c.miniWindow.isKeyWindow || (_inMini && !c.window.isKeyWindow))) return c.miniTab;
+  return c.peekedTab ?: c.focusedTab;
+}
+
+// The same, if the page itself has its window's keyboard (0: something else there does).
+- (TsubasaTab)focusedPageTab {
+  const TsubasaTab tab = self.frontTab;
   NSView* page = [self pageOf:tab];
-  return page && c.window.firstResponder == page ? tab : 0;
+  return page && page.window.firstResponder == page ? tab : 0;
+}
+
+// The window the page in hand is in (the mini window is one of its own).
+- (NSWindow*)windowOf:(TsubasaTab)tab {
+  return [self pageOf:tab].window ?: _controller.window;
 }
 
 - (void)run:(NSString*)script tab:(TsubasaTab)tab frame:(NSInteger)frame done:(void (^)(id result))done {
@@ -1459,12 +1509,15 @@ static NSString* PasskeyDetail(NSString* said) {
   }
 }
 
-// --- Events in this window ---
+// --- Events in this window, and in the mini window ---
 
 - (NSEvent*)handle:(NSEvent*)event {
   TsubasaWindowController* c = _controller;
-  if (!c || event.window != c.window || !self.on) return event;
-  NSNumber* watched = _watching[@(c.focusedTab)];
+  if (!c || !event.window || !self.on) return event;
+  if (event.window != c.window && (!c.miniTab || event.window != c.miniWindow)) return event;
+  if (event.type != NSEventTypeScrollWheel) _inMini = event.window != c.window;
+  const TsubasaTab front = self.frontTab;
+  NSNumber* watched = _watching[@(front)];
   switch (event.type) {
     case NSEventTypeKeyDown: {
       const unsigned short key = event.keyCode;
@@ -1481,7 +1534,7 @@ static NSString* PasskeyDetail(NSString* said) {
         // Typing in a username field narrows the list (after the key); elsewhere it goes. ⇥ moves on.
         if (key != 48 && ![_field[@"kind"] isEqualToString:@"user"]) [self hideList];
       }
-      if ((key == 36 || key == 76) && watched) [self captureIn:c.focusedTab frame:watched.integerValue];
+      if ((key == 36 || key == 76) && watched) [self captureIn:front frame:watched.integerValue];
       return event;
     }
     case NSEventTypeKeyUp: {
@@ -1489,7 +1542,7 @@ static NSString* PasskeyDetail(NSString* said) {
       if (key == 48) {  // ⇥ into a field
         _askedNext = YES;
         [self lookSoon];
-      } else if (!TsubasaPasswordHelper.shared.pairing && [_field[@"kind"] isEqualToString:@"user"] && _listTab == c.focusedTab &&
+      } else if (!TsubasaPasswordHelper.shared.pairing && [_field[@"kind"] isEqualToString:@"user"] && _listTab == front &&
                  key != 125 && key != 126 && key != 53 &&
                  key != 36 && key != 76 && !(event.modifierFlags & NSEventModifierFlagCommand)) {
         [self lookSoon];  // the list follows what's typed
@@ -1498,7 +1551,7 @@ static NSString* PasskeyDetail(NSString* said) {
     }
     case NSEventTypeLeftMouseDown:
       if (_list.visible) [self hideList];
-      if (watched) [self captureIn:c.focusedTab frame:watched.integerValue];
+      if (watched) [self captureIn:front frame:watched.integerValue];
       return event;
     case NSEventTypeLeftMouseUp:
       _askedNext = YES;
@@ -1669,7 +1722,7 @@ static NSString* PasskeyDetail(NSString* said) {
     return;
   }
   TsubasaPasswordHelper* helper = TsubasaPasswordHelper.shared;
-  helper.window = _controller.window;
+  helper.window = [self windowOf:tab];
   helper.anchor = _fieldOnScreen;
   if (helper.unavailable) {
     [self showPasskeysAlone];
@@ -1887,27 +1940,35 @@ static NSString* PasskeyDetail(NSString* said) {
   if (logins_) [_list moveSelection:1];
 }
 
-- (void)showCodes:(NSArray<NSDictionary*>*)codes {
+- (void)showCodes:(NSArray<NSDictionary*>*)codes auth:(BOOL)auth {
   if (![_field[@"kind"] isEqualToString:@"code"]) return;
   NSMutableArray* rows = [NSMutableArray array];
   __weak TsubasaLoginAssist* weak = self;
   for (NSDictionary* c in codes) {
     NSString* code = c[@"code"];
     NSString* source = c[@"source"];
-    NSString* from = [source isEqualToString:@"totp"]
-                         ? ([c[@"domain"] length] ? [NSString stringWithFormat:@"Verification code · %@", c[@"domain"]] : @"Verification code")
+    NSString* user = c[@"user"];
+    const BOOL own = [source isEqualToString:@"totp"];  // Passwords' own
+    NSString* from = own ? ([c[@"domain"] length] ? [NSString stringWithFormat:@"Verification code · %@", c[@"domain"]] : @"Verification code")
                          : ([source isEqualToString:@"mail"] ? @"From Mail" : @"From Messages");
-    if ([c[@"user"] length]) from = [from stringByAppendingFormat:@" · %@", c[@"user"]];
+    if (code.length && user.length) from = [from stringByAppendingFormat:@" · %@", user];
     [rows addObject:@{
-      @"title" : code,
+      @"title" : code.length ? code : (user.length ? user : @"Verification code"),
       @"subtitle" : from,
-      @"mono" : @YES,
-      @"symbol" : [source isEqualToString:@"totp"] ? @"key.fill" : ([source isEqualToString:@"mail"] ? @"envelope.fill" : @"message.fill"),
+      @"mono" : @(code.length > 0),
+      @"auth" : @(own && auth),
+      @"symbol" : own ? @"key.fill" : ([source isEqualToString:@"mail"] ? @"envelope.fill" : @"message.fill"),
       @"pick" : ^{
         TsubasaLoginAssist* me = weak;
         if (!me) return;
         [me hideList];
         me->_quietUntil = CFAbsoluteTimeGetCurrent() + 1.0;
+        if (own) {
+          // It changes every half a minute, and may not have come: Passwords says what it is now.
+          me->_codeWanted = @{@"tab" : @(me->_listTab), @"frame" : @(me->_listFrame), @"host" : me->_listHost ?: @"", @"user" : user ?: @"", @"domain" : c[@"domain"] ?: @"", @"code" : code ?: @""};
+          [TsubasaPasswordHelper.shared currentCode:me->_field[@"url"] ?: me->_listHost user:user ?: @""];
+          return;
+        }
         [me run:FillCodeScript(code)
               tab:me->_listTab
             frame:me->_listFrame
@@ -1918,9 +1979,35 @@ static NSString* PasskeyDetail(NSString* said) {
   }
   if (rows.count) {
     [self showRows:rows];
+    [_list moveSelection:1];
   } else {
     [self hideList];
   }
+}
+
+// The code that was picked, as it is now (else as it was listed, if it was): filled if its field is
+// still the one in hand.
+- (void)fillCode:(NSArray<NSDictionary*>*)codes {
+  NSDictionary* want = _codeWanted;
+  _codeWanted = nil;
+  if (!want || ![_field[@"kind"] isEqualToString:@"code"] || _listTab != [want[@"tab"] unsignedLongLongValue] ||
+      _listFrame != [want[@"frame"] integerValue] || ![_listHost isEqualToString:want[@"host"]]) {
+    return;
+  }
+  NSString* code = want[@"code"];
+  for (NSDictionary* c in codes) {
+    if (![c[@"code"] length] || ![c[@"user"] isEqual:want[@"user"]] || ![c[@"domain"] isEqual:want[@"domain"]]) continue;
+    code = c[@"code"];
+    break;
+  }
+  if (!code.length) return;
+  [self hideList];
+  _quietUntil = CFAbsoluteTimeGetCurrent() + 1.0;
+  [self run:FillCodeScript(code)
+        tab:_listTab
+      frame:_listFrame
+       done:^(id) {
+       }];
 }
 
 // A new-password field: a strong password, saved to Passwords once the form goes.
@@ -1950,7 +2037,7 @@ static NSString* PasskeyDetail(NSString* said) {
 
 // The list under the field (above it if there's no room below).
 - (void)showRows:(NSArray*)rows {
-  NSWindow* window = _controller.window;
+  NSWindow* window = [self windowOf:_listTab];
   if (!window || NSIsEmptyRect(_fieldOnScreen)) return;
   if (!_list) _list = [[TsubasaLoginList alloc] init];
   [_list setRows:rows width:std::max<CGFloat>(std::min<CGFloat>(_fieldOnScreen.size.width, 380), 300) header:_listHost];
@@ -1966,7 +2053,7 @@ static NSString* PasskeyDetail(NSString* said) {
   const NSRect field = _fieldOnScreen;
   const NSSize size = _list.frame.size;
   NSPoint origin = NSMakePoint(NSMinX(field), NSMinY(field) - 4 - size.height);
-  const NSRect visible = _controller.window.screen.visibleFrame;
+  const NSRect visible = [self windowOf:_listTab].screen.visibleFrame;
   if (origin.y < NSMinY(visible)) origin.y = NSMaxY(field) + 4;
   origin.x = std::min(origin.x, NSMaxX(visible) - size.width);
   [_list setFrameOrigin:origin];
@@ -1981,7 +2068,7 @@ static NSString* PasskeyDetail(NSString* said) {
 // The key at the field's right end, left of anything else there (another password manager's
 // button, the site's own eye).
 - (void)showKey {
-  NSWindow* window = _controller.window;
+  NSWindow* window = [self windowOf:_listTab];
   NSView* page = [self pageOf:_listTab];
   if (!window || !page || NSIsEmptyRect(_fieldOnScreen)) return;
   const CGFloat backing = window.backingScaleFactor ?: 2;
@@ -2063,14 +2150,13 @@ static NSString* PasskeyDetail(NSString* said) {
 
 // ⌘T › Fill Password: the page's sign-in field gets the keyboard, and the list.
 - (void)fillPassword {
-  TsubasaWindowController* c = _controller;
-  const TsubasaTab tab = c.focusedTab;
+  const TsubasaTab tab = self.frontTab;
   NSView* page = [self pageOf:tab];
   if (!page) {
     NSBeep();
     return;
   }
-  [c.window makeFirstResponder:page];
+  [page.window makeFirstResponder:page];
   if (TsubasaPasswordHelper.shared.declined) [TsubasaPasswordHelper.shared pair];
   __weak TsubasaLoginAssist* weak = self;
   [self run:kTsubasaFocusPasswordField
@@ -2116,11 +2202,11 @@ static NSString* PasskeyDetail(NSString* said) {
 }
 
 - (void)tab:(TsubasaTab)tab url:(NSString*)url loading:(float)loading {
-  if (tab == _listTab && ![url isEqualToString:_lastURL]) {
+  if (tab == _listTab && ![url isEqualToString:_lastURL[@(tab)]]) {
     [self hideList];
     [self hideKey];
   }
-  if (tab == _controller.focusedTab) _lastURL = url;
+  _lastURL[@(tab)] = url;
   if (_sending[@(tab)] && loading < 0) {
     __weak TsubasaLoginAssist* weak = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -2128,7 +2214,7 @@ static NSString* PasskeyDetail(NSString* said) {
     });
   }
   // A page loading with a login field focused (autofocus).
-  if (loading < 0 && tab == _controller.focusedTab && self.on) [self lookSoon];
+  if (loading < 0 && tab == self.frontTab && self.on) [self lookSoon];
 }
 
 // Did the login go through? The password isn't on the page any more: offer to save it.
@@ -2163,7 +2249,7 @@ static NSString* PasskeyDetail(NSString* said) {
   // A strong password Tsubasa made: saved at once, as Safari does.
   if ([_made[host] isEqualToString:pass]) {
     [_made removeObjectForKey:host];
-    helper.window = _controller.window;
+    helper.window = [self windowOf:tab];
     [helper save:host user:user password:pass];
     [self showNote:@"Saved to Passwords" tab:tab];
     return;
@@ -2173,7 +2259,7 @@ static NSString* PasskeyDetail(NSString* said) {
   // One click: the Passwords helper asks the person itself (save or update, not now, never for
   // this site), as it does for Apple's own extension, which never asks first. Tsubasa asking too
   // made two.
-  helper.window = _controller.window;
+  helper.window = [self windowOf:tab];
   helper.anchor = NSZeroRect;
   if (!helper.paired) [helper pair];
   [helper save:host user:user password:pass];
@@ -2191,7 +2277,7 @@ static NSString* PasskeyDetail(NSString* said) {
 
 - (void)placePrompt:(TsubasaSavePrompt*)p tab:(TsubasaTab)tab {
   NSView* page = [self pageOf:tab];
-  NSWindow* window = _controller.window;
+  NSWindow* window = [self windowOf:tab];
   const NSSize size = p.frame.size;
   // Top centre of the page (of the window, if the page isn't on screen).
   NSRect area = page && page.window == window ? [window convertRectToScreen:[page convertRect:page.bounds toView:nil]]
@@ -2250,6 +2336,7 @@ static NSString* PasskeyDetail(NSString* said) {
 - (void)tabClosed:(TsubasaTab)tab {
   [_sending removeObjectForKey:@(tab)];
   [_watching removeObjectForKey:@(tab)];
+  [_lastURL removeObjectForKey:@(tab)];
   if (tab == _passkeyTab) {
     _passkeyTab = 0;
     _passkeys = nil;
@@ -2272,13 +2359,16 @@ static NSString* PasskeyDetail(NSString* said) {
     _logins[host] = @{@"logins" : e[@"logins"] ?: @[], @"never" : e[@"never"] ?: @NO, @"auth" : e[@"auth"] ?: @NO, @"at" : @(CFAbsoluteTimeGetCurrent())};
     if ([host isEqualToString:_listHost] && _listTab == [self focusedPageTab]) [self showLogins:e[@"logins"] host:host];
   } else if ([kind isEqualToString:@"codes"]) {
-    if (_listTab == [self focusedPageTab]) [self showCodes:e[@"codes"]];
+    if (_listTab == [self focusedPageTab]) [self showCodes:e[@"codes"] auth:[e[@"auth"] boolValue]];
+  } else if ([kind isEqualToString:@"current-code"]) {
+    [self fillCode:e[@"codes"]];
+  } else if ([kind isEqualToString:@"failed"] && [e[@"cmd"] intValue] == 17) {
+    [self fillCode:@[]];
   } else if ([kind isEqualToString:@"paired"]) {
     // Paired from a login field: the list comes for it now.
     if (_listTab && _field) {
       NSView* page = [self pageOf:_listTab];
-      TsubasaWindowController* c = _controller;
-      if (page && page.window == c.window) [c.window makeFirstResponder:page];
+      [page.window makeFirstResponder:page];
       if (_listTab == [self focusedPageTab]) [self described:_field tab:_listTab frame:_listFrame];
     }
   } else if ([kind isEqualToString:@"password"] && _fillTab) {
@@ -2308,6 +2398,10 @@ static NSString* PasskeyDetail(NSString* said) {
     // "Not Now" to the code: the page's passkeys don't need it.
     if (_listTab && _listTab == [self focusedPageTab] && self.passkeysHere.count) [self described:_field tab:_listTab frame:_listFrame];
   }
+}
+
+- (BOOL)listShown {
+  return _list.visible;
 }
 
 // For tests: where the field, the list and the key are, in the page's points from its top left, and
@@ -2368,6 +2462,10 @@ void TsubasaLoginAssistFill(id assist) {
 
 BOOL TsubasaLoginAssistPasskeys(id assist, NSArray<NSDictionary*>* passkeys, TsubasaTab tab, BOOL (^use)(NSInteger index)) {
   return [(TsubasaLoginAssist*)assist passkeys:passkeys tab:tab use:use];
+}
+
+BOOL TsubasaLoginAssistListShown(id assist) {
+  return [(TsubasaLoginAssist*)assist listShown];
 }
 
 NSString* TsubasaLoginAssistTest(id assist) {

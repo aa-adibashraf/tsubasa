@@ -241,6 +241,11 @@ Chromium's list of closed tabs (`undo-close.patch`), its logins from its space. 
 back together, and one still closing just opens again. Agents' pages aren't in either list. The page that
 comes in front says so in its grip the first few times. `node tsubasa/host/reopen-test.mjs APP LIB` checks it.
 
+## What agents ask for
+
+`node tsubasa/host/handoff-test.mjs APP LIB CLI [PICTURE]` checks the card `tsubasa handoff` puts on a page: in the middle of it, though
+its space hasn't been shown yet, with all of its words.
+
 ## Sign-in fields
 
 `node tsubasa/host/passwords/browser-test.mjs APP LIB [OUT]` checks the list under a sign-in field in a browser: its place in
