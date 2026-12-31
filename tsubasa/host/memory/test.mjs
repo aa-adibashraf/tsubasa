@@ -13,7 +13,7 @@ import { join } from 'node:path';
 const binary = process.argv[2] || '/Volumes/Dev/chromium/ungoogled-macos/build/src/out/Release/Tsubasa.app/Contents/MacOS/Tsubasa';
 const pictures = process.argv[3];
 // The parts run side by side, each in a browser of its own (one window at a time is visible).
-const PARTS = ['changes', 'endless', 'recycled', 'table'];
+const PARTS = ['changes', 'endless', 'recycled', 'table', 'facebook', 'twice'];
 const part = process.argv[4];
 if (!part) {
   const codes = await Promise.all(PARTS.map((p) => new Promise((done) => spawn(process.execPath, [process.argv[1], binary, pictures ?? '', p], { stdio: 'inherit' }).once('exit', done))));
@@ -36,14 +36,24 @@ const recycled = (from) => page(`<div role=feed id=f style="position:relative;he
 const menu = page(`<h1>Docs</h1><ul>${Array.from({ length: 14 }, (_, i) => `<li><a href=/docs/part-${i}>Part ${i} of the documentation, all about setting it up</a></li>`).join('')}</ul>${Array.from({ length: 30 }, (_, i) => `<p>${lorem(i)}</p>`).join('')}`);
 // Replies to one post: dated, each with a link of its own, on the post's page.
 const thread = (n) => page(`<h1>A question about boats</h1><p>${lorem(1)}</p>${Array.from({ length: n }, (_, i) => `<article data-testid=reply style="height:150px"><a href="/user${i}">user${i}</a> <a href="/talk/thread/${81000 + i}"><time>${i + 1}h</time></a><p>Reply ${'abcdefghijklmnop'[i].repeat(4)} has something to say about the boats in the harbour.</p></article>`).join('')}`);
-const routes = { '/article1': article(1), '/article2': article(2), '/hn': hn(100), '/hn2': hn(92), '/endless': endless(500), '/endless2': endless(494), '/x': recycled(800), '/x2': recycled(795), '/menu': menu, '/front2': page(Array.from({ length: 20 }, (_, i) => `<p>${lorem(i + 60)}</p>`).join('')),
+// As Facebook: a post's own address is nowhere in it, its links go to people and by way of l.php, what
+// follows them is new each load, and a post far from the screen is emptied. Every third is a photo, every third a link.
+const facebook = (ids) => page(`<div role=main><div id=f></div></div><script>const ids=${JSON.stringify(ids)},cft='__cft__[0]=AZ'+Math.random().toString(36).slice(2)+'12345';
+  const who=(i)=>i<9000?i%4:i,post=(i)=>'<div><a href="/stories/'+(1000+who(i))+'/UzpfSVNDOjE1/?view_single=1&'+cft+'">o</a> <h4><a data-ad-rendering-role=profile_name href="/page'+who(i)+'?'+cft+'">Page '+who(i)+'</a></h4><a href="?'+cft+'#?abc">12 hours ago</a><div data-ad-rendering-role=story_message>Post '+i+' talks at some length about the harbour</div>'
+    +(i%3==0?'<a href="/photo/?fbid='+(700000+i)+'&set=a.'+(i*7919)+'&'+cft+'">photo</a>':i%3==1?'<a href="https://l.facebook.com/l.php?u=https%3A%2F%2Fshop'+i+'.example%2Fa&h=AT'+Math.random()+'">A long headline for whatever it is they sell here</a>':'')+'<div data-ad-rendering-role=like_button>626</div></div>';
+  f.innerHTML=ids.map(()=>'<div class=post style="height:300px;margin:12px 0;overflow:hidden"></div>').join('');
+  const draw=()=>[...f.children].forEach((c,k)=>{const q=c.getBoundingClientRect(),near=q.bottom>-900&&q.top<innerHeight+2600;if(near!==!!c.firstChild)c.innerHTML=near?post(ids[k]):''});draw();addEventListener('scroll',draw)</script>`);
+const run = (from, n) => Array.from({ length: n }, (_, i) => from + i);
+// Dated things that all lead to one address: it names none of them.
+const alike = (from) => page(`<main>${run(from, 14).map((i) => `<article data-testid=post style="height:220px;margin:12px 0"><a href="/view/photo?n=${i}">Photo</a> <time>${i % 9}h</time><p>Post ${i} talks at some length about the harbour</p></article>`).join('')}</main>`);
+const routes = { '/fb': facebook(run(400, 24)), '/fb-new': facebook([...run(9001, 3), ...run(500, 21)]), '/fb-back': facebook([...run(600, 4), ...run(400, 8), ...run(620, 14)]), '/alike': alike(900), '/alike2': alike(950), '/article1': article(1), '/article2': article(2), '/hn': hn(100), '/hn2': hn(92), '/endless': endless(500), '/endless2': endless(494), '/x': recycled(800), '/x2': recycled(795), '/menu': menu, '/front2': page(Array.from({ length: 20 }, (_, i) => `<p>${lorem(i + 60)}</p>`).join('')),
   '/talk/thread/70001': thread(9), '/talk/thread/70001?new': thread(12), '/groups/700012345': page(`<div role=feed>${Array.from({ length: 10 }, (_, i) => post(300 + i)).join('')}</div>`), '/groups/700012345?new': page(`<div role=feed>${Array.from({ length: 10 }, (_, i) => post(297 + i)).join('')}</div>`),
   '/account/login': page('<form><input type=password></form>'), '/shop/checkout': page('<p>Pay here</p>'), '/blog/passwordless-future': page('<p>Fine to read</p>') };
 const server = http.createServer((q, s) => { s.setHeader('content-type', 'text/html'); s.end(routes[q.url] ?? ''); });
 await new Promise((done) => server.listen(0, '127.0.0.1', done));
-const origin = `http://127.0.0.1:${server.address().port}`;
+const here = `http://127.0.0.1:${server.address().port}`;
 const profile = mkdtempSync(join(tmpdir(), 'tsubasa-memory-'));
-const browser = spawn(binary, ['--headless=new', `--user-data-dir=${profile}`, '--use-mock-keychain', '--no-first-run', '--remote-debugging-port=0', '--window-size=1000,900', 'about:blank'], { stdio: 'ignore' });
+const browser = spawn(binary, ['--headless=new', `--user-data-dir=${profile}`, '--use-mock-keychain', '--no-first-run', '--remote-debugging-port=0', '--window-size=1000,900', `--host-resolver-rules=MAP *.facebook.com 127.0.0.1:${server.address().port}`, '--disable-features=HttpsUpgrades,HttpsFirstBalancedMode,HttpsFirstBalancedModeAutoEnable', 'about:blank'], { stdio: 'ignore' });
 let failed = 0;
 const check = (ok, what) => { if (!ok) failed++; console.log(`memory.js ${ok ? 'ok' : 'FAIL'}  ${what}`); };
 try {
@@ -56,7 +66,7 @@ try {
   const answers = new Map();
   root.onmessage = (m) => { const d = JSON.parse(m.data); answers.get(d.id)?.(d); answers.delete(d.id); };
   const control = (method, params) => new Promise((done) => { answers.set(++asked, done); root.send(JSON.stringify({ id: asked, method, params })); });
-  const open = async (path) => {
+  const open = async (path, origin = here) => {
     // A window each: a tab behind another counts as hidden, and nothing in it as seen.
     const { targetId } = (await control('Target.createTarget', { url: origin + path, newWindow: true })).result;
     const t = { id: targetId, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${targetId}` };
@@ -157,6 +167,45 @@ try {
   if (part === 'endless') await feed('/endless', '/endless2', 6, '500m|Post 500', 'endless');
   if (part === 'recycled') await feed('/x', '/x2', 6, '800m|Post 800', 'recycled');
   if (part === 'table') await feed('/hn', '/hn2', 2, 'Story 100 ', 'hn');
+  if (part === 'facebook' || part === 'twice') {
+    const at = part === 'facebook' ? 'http://feed.facebook.com' : undefined;
+    const store = new Map();
+    const look = async (p) => {
+      const f = await p.run(`${M}.feed()`);
+      if (f?.ask.length) await p.run(`${M}.known(${JSON.stringify(f.ask)}, ${JSON.stringify(f.ask.map((k) => store.get(k) ?? 0))}, 'yesterday, 21:04')`);
+      return f;
+    };
+    // Where the lines are, all the way down: each place one was seen at, by the post under it.
+    const down = async (path, keep, shot) => {
+      const p = await open(path, at), places = new Set(), took = new Set();
+      let most = 0, feed = false, shown = false;
+      for (let i = 0; i < 16; i++) {
+        const f = await look(p);
+        feed ||= !!f;
+        await sleep(keep ? 1250 : 350);
+        const l = await p.run(`(() => { const all = [...document.querySelectorAll('tsubasa-feed-end')], e = all.find((e) => e.style.visibility === 'visible'), y = e?.getBoundingClientRect().top; return { n: all.length, under: e && y > 0 && y < innerHeight ? [...document.querySelectorAll('.post,article')].find((c) => c.getBoundingClientRect().top >= y - 1)?.textContent.match(/Post \\d+/)?.[0] : null }; })()`);
+        most = Math.max(most, l.n);
+        if (l.under) places.add(l.under);
+        if (l.under && shot && !shown) shown = true, await sleep(700), await p.picture(shot);
+        for (const k of (await look(p))?.seen ?? []) took.add(k);
+        await p.run(`scrollBy(0, 400)`);
+      }
+      p.close();
+      if (keep) for (const k of took) store.set(k, 1000);
+      return { feed, took: took.size, most, places: [...places] };
+    };
+    if (part === 'facebook') {
+      const a = await down('/fb', true);
+      check(a.feed && a.took >= 15 && !a.most, `Facebook: each post is one of its own, no line the first time (${JSON.stringify(a)})`);
+      const b = await down('/fb-new', false);
+      check(b.feed && !b.most, `Facebook: other posts by the same people, photos and links too: no line (${JSON.stringify(b)})`);
+      const c = await down('/fb-back', false, 'facebook');
+      check(c.most === 1 && c.places.join() === 'Post 400', `Facebook: one line, above the first seen one, and it stays there (${JSON.stringify(c)})`);
+    } else {
+      const a = await down('/alike', true), b = await down('/alike2', false);
+      check(a.feed && b.feed && !a.took && !b.most, `things of one name: none counts as seen, no line (${JSON.stringify([a, b])})`);
+    }
+  }
   if (part === 'changes') {
     const m = await open('/menu');
     await m.run(`${M}.feed()`);

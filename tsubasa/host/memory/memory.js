@@ -248,24 +248,55 @@
 
   // --- The end of a feed ---
 
-  let feed = null;    // {box, known: Map(key → when, 0: not), at: Map(key → times on screen), told, line}
+  let feed = null;    // {box, known: Map(key → when, 0: not), at: Map(key → times on screen), twice: Set(key), told, line}
   let grew = false, tall = 0;
   let took = new Set();
 
   const sign = (e) => `${e.tagName}|${(e.getAttribute('data-testid') || e.getAttribute('role') || e.className || '').toString().split(/\s+/).slice(0, 2).join(' ')}`;
+  // Facebook puts its feed in an order of its own, and keeps where a post leads from the page until
+  // it's pointed at: its links go to people, their stories, their groups. A post is named by its
+  // photo or video, else by who wrote it and what it says. (What isn't a post has no name.)
+  const FACEBOOK = /(^|\.)facebook\.com$/.test(location.hostname);
+  const postOf = (e) => {
+    if (!e.querySelector('[data-ad-rendering-role]')) return '';
+    let who = '';
+    for (const a of e.querySelectorAll('a[href]')) {
+      if (!/(^|\.)facebook\.com$/.test(a.hostname)) continue;
+      const id = /^\/photo/.test(a.pathname) ? new URLSearchParams(a.search).get('fbid') : a.pathname.match(/\/(?:videos|reel)\/(?:[^/]+\/)?(\d{4,})/)?.[1];
+      if (id) return `facebook:${id}`;
+      if (!who && a.pathname.length > 1 && !/^\/(stories|hashtag|l\.php)\b/.test(a.pathname)) who = a.pathname === '/profile.php' ? new URLSearchParams(a.search).get('id') || '' : a.pathname;
+    }
+    // Its start: the rest may be behind "See more".
+    const words = plain(e.querySelector('[data-ad-rendering-role=story_message]')?.textContent || '').slice(0, 80);
+    return words ? `facebook:${mark(`${who}|${words}`)}` : '';
+  };
+  // What a link carries of where it was followed from, not of where it leads.
+  const TRACK = /^(utm_|__|fbclid=|gclid=|igsh=)/i;
   // An item's name: where it leads (its own page, not a person's or a tag's), else what it says.
   const nameOf = (e) => {
+    if (FACEBOOK) return postOf(e);
     let best = '';
     for (const a of e.matches('a[href]') ? [e] : e.querySelectorAll('a[href]')) {
       if (!/^https?:$/.test(a.protocol)) continue;
+      // By way of another page (a redirect, a share button), which is the same for every item.
+      if (/[?&][^=&]+=https?(:|%3A)/i.test(a.search)) continue;
       const time = a.querySelector('time') ? 1000 : 0;
-      const v = `${a.hostname}${a.pathname}${/[?&](id|p|v|story|item|t)=/.test(a.search) ? a.search : ''}`;
+      const search = a.search.slice(1).split('&').filter((q) => !TRACK.test(q)).join('&');
+      const v = `${a.hostname}${a.pathname}${/(^|&)(id|p|v|story|item|t)=/.test(search) ? `?${search}` : ''}`;
       const w = time + a.pathname.split('/').filter(Boolean).length * 10 + (/\d{4,}/.test(a.pathname + a.search) ? 40 : 0) + Math.min(30, a.textContent.trim().length);
       if (a.pathname.length > 1 && w > (best.w || 0)) best = { v, w };
     }
     if (best) return best.v;
     const s = said(e.textContent).slice(0, 160);
     return s.length > 24 ? `#${mark(s)}` : '';
+  };
+  // Its name still, once a page has emptied it for being far from the screen.
+  const named = new WeakMap();
+  const called = (e) => {
+    if (!e.textContent.trim() && !e.querySelector('a[href]')) return named.get(e) || '';
+    const k = nameOf(e);
+    named.set(e, k);
+    return k;
   };
   // The list that is the page: the most alike, sizeable children that lead somewhere.
   // `sure`: only one that is a feed of its own, not a thread or a list.
@@ -332,7 +363,7 @@
       const q = c.getBoundingClientRect();
       if (q.top > innerHeight) break;
       if (q.bottom < (scrollY > 60 ? 60 : 10) || q.top + Math.min(q.height * 0.5, 160) > innerHeight) continue;
-      const k = nameOf(c);
+      const k = called(c);
       if (!k) continue;
       const n = (feed.at.get(k) || 0) + 1;
       feed.at.set(k, n);
@@ -349,19 +380,23 @@
       const f = h > innerHeight * 1.5 || document.querySelector('[role=feed]') ? findFeed() : null;
       if (!f) return null;
       const keep = feed;
-      feed = { ...f, known: keep?.known || new Map(), at: keep?.at || new Map(), line: null, told: keep?.told };
+      keep?.line?.remove();
+      feed = { ...f, known: keep?.known || new Map(), at: keep?.at || new Map(), twice: keep?.twice || new Set(), line: null, told: keep?.told };
       if (!keep) setInterval(look, 550);
     }
     // A list that isn't dated and doesn't grow is a menu, a table, a set of results: no feed.
     if (!feed.dated && !grew) return null;
     // Known for one only now (it grew): what was lit in it goes out.
     if (feed.many && fresh.length) M.clear();
-    const ask = [];
+    const ask = [], here = new Set();
     for (const c of items()) {
-      const k = nameOf(c);
+      const k = called(c);
+      // Two things of one name: it names neither, and says nothing of what was seen.
+      if (k && here.has(k)) feed.twice.add(k);
+      here.add(k);
       if (k && !feed.known.has(k) && ask.length < 200) ask.push(k), feed.known.set(k, 0);
     }
-    const seen = [...took];
+    const seen = [...took].filter((k) => !feed.twice.has(k));
     took = new Set();
     // More of the list may be here than when it was last looked at.
     if (feed.label !== undefined) draw(feed.label);
@@ -376,13 +411,14 @@
   };
   const draw = (label) => {
     if (!feed || feed.line?.isConnected) return feed?.told || null;
-    const all = items().map((c) => [c, feed.known.get(nameOf(c))]).filter(([, v]) => v !== undefined);
+    const all = items().map((c) => [c, called(c)]).map(([c, k]) => [c, feed.twice.has(k) ? 0 : feed.known.get(k)]).filter(([, v]) => v !== undefined);
     const old = all.map(([, v]) => v > 0);
     // From here on, all but the odd one were seen before.
     const i = old.findIndex((v, k) => v && old.slice(k, k + 5).length >= 4 && old.slice(k, k + 5).filter(Boolean).length >= 4);
     if (i < 0) return null;
-    if (i === 0) return (feed.told = feed.told || 'none');
-    feed.line = line(all[i][0], nameOf(all[i][0]), i, label);
+    // (In an order of the site's own, there may be something new further down.)
+    if (i === 0) return FACEBOOK ? null : (feed.told = feed.told || 'none');
+    feed.line = line(all[i][0], called(all[i][0]), i, label);
     return (feed.told = 'line');
   };
 
@@ -416,11 +452,11 @@
     for (const [k, v] of Object.entries({ d: 'M3 8.6l3.2 3.2L13 4.8', fill: 'none', stroke: 'currentColor', 'stroke-width': '2.2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' })) path.setAttribute(k, v);
     tick.append(path);
     const small = document.createElement('span');
-    small.textContent = `you’ve seen the rest${label ? ` · ${label}` : ''}`;
+    small.textContent = FACEBOOK ? `${label ? `${label} · ` : ''}new ones may follow` : `you’ve seen the rest${label ? ` · ${label}` : ''}`;
     const head = document.createElement('span');
     head.className = 'head';
     head.style.cssText = 'opacity:1;font-weight:600';
-    head.textContent = 'You’re all caught up';
+    head.textContent = FACEBOOK ? 'You’ve seen the next few' : 'You’re all caught up';
     pill.append(tick, head, small);
     // Rows close together have no room for it between them: a slim one, at their end.
     if (item.getBoundingClientRect().height < 56) d.classList.add('tight');
@@ -432,8 +468,8 @@
     let el = item, on = false;
     const put = () => {
       if (!host.isConnected) return stop();
-      if (!el.isConnected || nameOf(el) !== name) el = items().find((c) => nameOf(c) === name) || el;
-      const shown = el.isConnected && nameOf(el) === name;
+      if (!el.isConnected || called(el) !== name) el = items().find((c) => called(c) === name) || el;
+      const shown = el.isConnected && called(el) === name;
       host.style.visibility = shown ? 'visible' : 'hidden';
       if (!shown) return;
       const q = el.getBoundingClientRect(), up = el.previousElementSibling?.getBoundingClientRect();
