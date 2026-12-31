@@ -32,6 +32,7 @@ const pages = {
   '/middle2': () => frame(at('deep.elsewhere', '/field'), 'left:20px;top:90px;width:700px;height:300px'),
   '/half': () => frame(at('id.site', '/field'), 'left:100px;top:100px;width:900px;height:400px;transform:scale(0.75);transform-origin:0 0'),
   '/moves': () => frame(at('id.site', '/field'), 'left:0;top:40px;width:900px;height:400px'),
+  '/code': () => '<style>body{margin:0}</style><input id=u name=app_otp autocomplete=one-time-code style="position:absolute;left:60px;top:40px;width:400px;height:50px;box-sizing:border-box">',
   '/hint': () => field('autocomplete="username webauthn"'),
   '/wants': () => field('autocomplete="username webauthn"') + waits,
   '/passkeys': () => frame(at('id.site', '/wants'), 'left:0;top:150px;width:900px;height:400px'),
@@ -90,6 +91,15 @@ async function place(name, path, [x, y], ...real) {
   check(`${name}: ran to the end`, !r.early, `died ${r.early}`);
   under(name, r.said[0], ...real);
   check(`${name}: the site’s logins, the first chosen`, /^\[a@b\.c \/ .*\] \| d@e\.f \/ .* \| Open Passwords/.test(r.said[0]?.rows), r.said[0]?.rows);
+}
+// Passwords' verification codes: listed by whose they are (they come without the code), and the one picked
+// is filled as it is then.
+async function codes() {
+  const value = "js=document.querySelector('#u').value";
+  const r = await run(['/code'], [...click(200, 60), ...snap('codes'), '5:code=125', '5.2:logins', '5.4:code=36', '6.2:logins', `6.4:${value}`]);
+  under('a code field', r.said[0], 60, 40);
+  check('the verification codes, by account', /^\[?a@b\.c \/ Verification code · www\.site\.localhost\]? \| \[?d@e\.f \/ Verification code/.test(r.said[0]?.rows), r.said[0]?.rows);
+  check('↩ fills the chosen one’s code, and the list goes', /js 10000[12]/.test(r.err) && r.said[2]?.list === 'no', `${r.said[1]?.rows} → ${(r.err.match(/tsubasa: (js|act js).*/g) || []).at(-1)}; list ${r.said[2]?.list}`);
 }
 async function moves() {
   const r = await run(['/moves'], [...click(200, 105), "4.7:js=document.querySelector('iframe').style.top='190px'", '5.8:logins', '5.9:code=53', '6.2:logins']);
@@ -155,7 +165,7 @@ const parts = {
   other: () => place('in a frame from another site, with a border', '/other', [200, 200], 100, 170),
   nested: () => place('in a frame in a frame', '/nested', [200, 200], 90, 180),
   half: () => place('in a frame drawn smaller', '/half', [250, 145], 145, 130, 300, 37.5),
-  moves, handed, passkeys, passkeysInFrame, alone,
+  codes, moves, handed, passkeys, passkeysInFrame, alone,
 };
 // Each has its own browser and profile: five at a time.
 const only = process.env.ONLY?.split(',');

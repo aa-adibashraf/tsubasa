@@ -649,7 +649,7 @@ char* tsubasa_core_sync_device(TsubasaCore*);
 // Apple Passwords, through the Passwords app's browser helper (applepw.rs): the view layer runs the
 // helper and carries its messages (native messaging). Each call answers with JSON, valid until the
 // next call on it: {"send": [messages for the helper], "events": [{"kind": "ready" | "need-pin" |
-// "paired" | "pin-rejected" (why) | "codes" | "failed" (cmd, status) | "logins" (host, never, auth: fills ask for Touch ID, logins: [{user, site, title}]) | "password"
+// "paired" | "pin-rejected" (why) | "codes" | "current-code" | "failed" (cmd, status) | "logins" (host, never, auth: fills ask for Touch ID, logins: [{user, site, title}]) | "password"
 // (host, user, password) | "saved" (host, user) | "unavailable" (why)}]}. Requests made before
 // pairing wait for it (pairing asks for the code macOS shows: need-pin, then _pin).
 typedef struct TsubasaApplePasswords TsubasaApplePasswords;
@@ -662,8 +662,10 @@ const char* tsubasa_applepw_pin(TsubasaApplePasswords*, const char* pin);
 const char* tsubasa_applepw_pair(TsubasaApplePasswords*);
 const char* tsubasa_applepw_cancel_pin(TsubasaApplePasswords*);
 // One-time codes for a page (Passwords' verification codes, Messages, Mail): event "codes" (codes:
-// [{code, source, domain, user}]).
+// [{code, source, domain, user}], auth). One of Passwords' (source "totp") may have no code yet: once
+// it's picked, _current_code gets it as it is now (macOS may ask for Touch ID): event "current-code".
 const char* tsubasa_applepw_codes(TsubasaApplePasswords*, const char* url);
+const char* tsubasa_applepw_current_code(TsubasaApplePasswords*, const char* url, const char* user);
 // Opens the Passwords app at a site's logins (new: at a new password for the site); no pairing.
 const char* tsubasa_applepw_open(TsubasaApplePasswords*, const char* host, uint32_t new_password);
 const char* tsubasa_applepw_logins(TsubasaApplePasswords*, const char* host);

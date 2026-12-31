@@ -10,7 +10,8 @@
 //   an embedded frame): a script in Tsubasa's isolated world says what it is and where. A username
 //   or password field lists the site's logins (only that site's); a new-password field offers a
 //   strong password; a code field offers one-time codes (Passwords' own, Messages, Mail). Picking
-//   a login asks the helper for its password (macOS may ask for Touch ID) and fills the form.
+//   a login asks the helper for its password (macOS may ask for Touch ID) and fills the form;
+//   picking one of Passwords' codes asks for it as it is then.
 // - A page waiting for a passkey in that field: the browser hands its passkeys over instead of
 //   showing a menu of its own on top (showPasskeys:forTab:use:), and they're in the same list.
 // - A sign-in goes through (↩ or a click with a password typed, then the page moves on or the field
@@ -518,6 +519,7 @@ NSString* StillThereScript(NSString* password) {
 - (void)logins:(NSString*)host;
 - (void)password:(NSString*)site user:(NSString*)user;
 - (void)codes:(NSString*)url;
+- (void)currentCode:(NSString*)url user:(NSString*)user;
 // Opens the Passwords app at a site's logins, or at a new password for it.
 - (void)openPasswords:(NSString*)host newPassword:(BOOL)newPassword;
 - (void)save:(NSString*)host user:(NSString*)user password:(NSString*)password;
@@ -997,7 +999,33 @@ static NSArray<NSValue*>* CodeWindows(void) {
 }
 
 - (void)codes:(NSString*)url {
+  if (NSArray<NSString*>* test = TestLogins()) {
+    // As Passwords gives its own: whose they are, without the code.
+    NSMutableArray* codes = [NSMutableArray array];
+    for (NSString* user in test) {
+      if (user.length) [codes addObject:@{@"code" : @"", @"source" : @"totp", @"domain" : [NSURL URLWithString:url].host ?: @"", @"user" : user}];
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      [self tell:@{@"kind" : @"codes", @"codes" : codes, @"auth" : @YES}];
+    });
+    return;
+  }
   if ([self launch] && _core) [self apply:tsubasa_applepw_codes(_core, url.UTF8String)];
+}
+
+- (void)currentCode:(NSString*)url user:(NSString*)user {
+  if (NSArray<NSString*>* test = TestLogins()) {
+    // 100001 for the first, 100002 for the second…
+    NSMutableArray* codes = [NSMutableArray array];
+    for (NSString* u in test) {
+      [codes addObject:@{@"code" : [NSString stringWithFormat:@"%lu", 100001 + (unsigned long)codes.count], @"source" : @"totp", @"domain" : [NSURL URLWithString:url].host ?: @"", @"user" : u}];
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      [self tell:@{@"kind" : @"current-code", @"codes" : codes}];
+    });
+    return;
+  }
+  if ([self launch] && _core) [self apply:tsubasa_applepw_current_code(_core, url.UTF8String, user.UTF8String)];
 }
 
 - (void)save:(NSString*)host user:(NSString*)user password:(NSString*)password {
@@ -1377,6 +1405,8 @@ static NSString* PasskeyDetail(NSString* said) {
   TsubasaTab _fillTab;
   NSInteger _fillFrame;
   NSString* _fillHost;
+  // One of Passwords' codes picked, waiting for the code as it is now: @{tab, frame, host, user, domain, code (as listed)}.
+  NSDictionary* _codeWanted;
   // What was filled per host (no "Save?" for it), and strong passwords made per host.
   NSMutableDictionary<NSString*, NSString*>* _filled;
   NSMutableDictionary<NSString*, NSString*>* _made;
@@ -1887,27 +1917,35 @@ static NSString* PasskeyDetail(NSString* said) {
   if (logins_) [_list moveSelection:1];
 }
 
-- (void)showCodes:(NSArray<NSDictionary*>*)codes {
+- (void)showCodes:(NSArray<NSDictionary*>*)codes auth:(BOOL)auth {
   if (![_field[@"kind"] isEqualToString:@"code"]) return;
   NSMutableArray* rows = [NSMutableArray array];
   __weak TsubasaLoginAssist* weak = self;
   for (NSDictionary* c in codes) {
     NSString* code = c[@"code"];
     NSString* source = c[@"source"];
-    NSString* from = [source isEqualToString:@"totp"]
-                         ? ([c[@"domain"] length] ? [NSString stringWithFormat:@"Verification code · %@", c[@"domain"]] : @"Verification code")
+    NSString* user = c[@"user"];
+    const BOOL own = [source isEqualToString:@"totp"];  // Passwords' own
+    NSString* from = own ? ([c[@"domain"] length] ? [NSString stringWithFormat:@"Verification code · %@", c[@"domain"]] : @"Verification code")
                          : ([source isEqualToString:@"mail"] ? @"From Mail" : @"From Messages");
-    if ([c[@"user"] length]) from = [from stringByAppendingFormat:@" · %@", c[@"user"]];
+    if (code.length && user.length) from = [from stringByAppendingFormat:@" · %@", user];
     [rows addObject:@{
-      @"title" : code,
+      @"title" : code.length ? code : (user.length ? user : @"Verification code"),
       @"subtitle" : from,
-      @"mono" : @YES,
-      @"symbol" : [source isEqualToString:@"totp"] ? @"key.fill" : ([source isEqualToString:@"mail"] ? @"envelope.fill" : @"message.fill"),
+      @"mono" : @(code.length > 0),
+      @"auth" : @(own && auth),
+      @"symbol" : own ? @"key.fill" : ([source isEqualToString:@"mail"] ? @"envelope.fill" : @"message.fill"),
       @"pick" : ^{
         TsubasaLoginAssist* me = weak;
         if (!me) return;
         [me hideList];
         me->_quietUntil = CFAbsoluteTimeGetCurrent() + 1.0;
+        if (own) {
+          // It changes every half a minute, and may not have come: Passwords says what it is now.
+          me->_codeWanted = @{@"tab" : @(me->_listTab), @"frame" : @(me->_listFrame), @"host" : me->_listHost ?: @"", @"user" : user ?: @"", @"domain" : c[@"domain"] ?: @"", @"code" : code ?: @""};
+          [TsubasaPasswordHelper.shared currentCode:me->_field[@"url"] ?: me->_listHost user:user ?: @""];
+          return;
+        }
         [me run:FillCodeScript(code)
               tab:me->_listTab
             frame:me->_listFrame
@@ -1921,6 +1959,31 @@ static NSString* PasskeyDetail(NSString* said) {
   } else {
     [self hideList];
   }
+}
+
+// The code that was picked, as it is now (else as it was listed, if it was): filled if its field is
+// still the one in hand.
+- (void)fillCode:(NSArray<NSDictionary*>*)codes {
+  NSDictionary* want = _codeWanted;
+  _codeWanted = nil;
+  if (!want || ![_field[@"kind"] isEqualToString:@"code"] || _listTab != [want[@"tab"] unsignedLongLongValue] ||
+      _listFrame != [want[@"frame"] integerValue] || ![_listHost isEqualToString:want[@"host"]]) {
+    return;
+  }
+  NSString* code = want[@"code"];
+  for (NSDictionary* c in codes) {
+    if (![c[@"code"] length] || ![c[@"user"] isEqual:want[@"user"]] || ![c[@"domain"] isEqual:want[@"domain"]]) continue;
+    code = c[@"code"];
+    break;
+  }
+  if (!code.length) return;
+  [self hideList];
+  _quietUntil = CFAbsoluteTimeGetCurrent() + 1.0;
+  [self run:FillCodeScript(code)
+        tab:_listTab
+      frame:_listFrame
+       done:^(id) {
+       }];
 }
 
 // A new-password field: a strong password, saved to Passwords once the form goes.
@@ -2272,7 +2335,11 @@ static NSString* PasskeyDetail(NSString* said) {
     _logins[host] = @{@"logins" : e[@"logins"] ?: @[], @"never" : e[@"never"] ?: @NO, @"auth" : e[@"auth"] ?: @NO, @"at" : @(CFAbsoluteTimeGetCurrent())};
     if ([host isEqualToString:_listHost] && _listTab == [self focusedPageTab]) [self showLogins:e[@"logins"] host:host];
   } else if ([kind isEqualToString:@"codes"]) {
-    if (_listTab == [self focusedPageTab]) [self showCodes:e[@"codes"]];
+    if (_listTab == [self focusedPageTab]) [self showCodes:e[@"codes"] auth:[e[@"auth"] boolValue]];
+  } else if ([kind isEqualToString:@"current-code"]) {
+    [self fillCode:e[@"codes"]];
+  } else if ([kind isEqualToString:@"failed"] && [e[@"cmd"] intValue] == 17) {
+    [self fillCode:@[]];
   } else if ([kind isEqualToString:@"paired"]) {
     // Paired from a login field: the list comes for it now.
     if (_listTab && _field) {
